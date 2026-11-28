@@ -88,13 +88,19 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Verify the release tag belongs to main
+      - name: Verify the release tag (name, annotation, main)
         shell: bash
         run: |
           set -euo pipefail
           [[ "${GITHUB_REPOSITORY}" == "motrixapp/taiji" ]]
           [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
           git merge-base --is-ancestor "${GITHUB_SHA}" origin/main
+          # One naming rule for every release (docs/build.md, Release): an
+          # annotated tag whose message names the release the way the draft
+          # release is titled below. A lightweight tag, or any other message,
+          # fails here — before a platform build starts.
+          test "$(git cat-file -t "${GITHUB_REF_NAME}")" = tag
+          test "$(git tag -l --format='%(contents:subject)' "${GITHUB_REF_NAME}")" = "taiji ${GITHUB_REF_NAME}"
 
       # Pinned toolchain, aligned with local (2026-10-13): stable rollover once
       # caused two-way fmt/dead-code drift; upgrades need an explicit commit and

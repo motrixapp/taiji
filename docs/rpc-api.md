@@ -130,7 +130,8 @@ controlled living document; new entries go through PR + user approval).
   normalized 1-based comma string. The selection persists with the task
   (`config_json.selected_files`, the same channel as magnet `so=`), and restart
   recovery restores the same selection; for waiting/paused tasks, a
-  re-selection is replayed via `SetFileSelection` on re-activation.
+  re-selection is replayed on re-activation (`SetFilePolicy`, the
+  selection and the priorities together).
 - **magnet `so=` merge rule** (a superset-capability design decision on this
   side; aria2 has no `so=` surface): on the same task, `so=` and `select-file`
   together = explicit conflict refusal (a single selection-surface source —

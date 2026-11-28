@@ -48,6 +48,27 @@ pub const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
 /// changed content).
 pub const HTTP_PRECONDITION_FAILED: u16 = 412;
 
+/// HTTP 403 Forbidden, 404 Not Found and 410 Gone from a **pinned start
+/// URL** — the address is no longer served (an expired signed URL, a
+/// rotated or removed object). The data itself is usually still
+/// reachable: the entry chain hands out the current address, so these
+/// trigger the start hop's one-shot chain fallback
+/// ([`pinned_address_gone`]).
+pub const HTTP_FORBIDDEN: u16 = 403;
+/// HTTP 404 Not Found (see [`HTTP_FORBIDDEN`]).
+pub const HTTP_NOT_FOUND: u16 = 404;
+/// HTTP 410 Gone (see [`HTTP_FORBIDDEN`]).
+pub const HTTP_GONE: u16 = 410;
+
+/// Whether a status answered by the pinned start URL means "this
+/// address is no longer served" ([`HTTP_FORBIDDEN`], [`HTTP_NOT_FOUND`],
+/// [`HTTP_GONE`]). Transient statuses stay out of it — 429/503 carry
+/// their own retry hint and the rest of the 5xx family belongs to the
+/// retry policy; a chain walk would only hand back the same address.
+pub const fn pinned_address_gone(status: u16) -> bool {
+    matches!(status, HTTP_FORBIDDEN | HTTP_NOT_FOUND | HTTP_GONE)
+}
+
 /// Absolute cap for unknown-length EOF streams (1 TiB).
 ///
 /// Rationale: a sanity bound for unknown-length downloads (no
@@ -136,9 +157,11 @@ pub struct HttpRangeTransport {
     /// pinned; re-resolve on invalidation). `None` = disabled (for
     /// multi-source tasks the convergence holds only for the
     /// authoritative source; the source-entry URI conservatively
-    /// re-walks the chain). A start-hop transport error falls back to
-    /// `uri` and re-walks the chain once; success self-heals the start
-    /// (mirror rotation/invalidation re-resolve).
+    /// re-walks the chain). A start-hop transport error, or an answer
+    /// that the pinned address is no longer served
+    /// ([`pinned_address_gone`]), falls back to `uri` and re-walks the
+    /// chain once; success self-heals the start (mirror
+    /// rotation/invalidation re-resolve).
     request_uri: Option<StdMutex<String>>,
     /// Per-task source ordinal (worker-bound source — the real
     /// accounting key for static source splitting; `SegId` carries
@@ -238,13 +261,15 @@ impl HttpRangeTransport {
         let end_incl = seg.end().saturating_sub(1);
         // Start URL (see the `request_uri` field doc): dial the
         // probe-converged final URL directly; a cross-origin start is
-        // requested uncredentialed. On a start-hop transport error
-        // with start != source-entry URI, fall back and re-walk the
-        // original chain once (the redirect chain is the only
-        // authoritative mirror-discovery face — mirror
-        // invalidation/rotation re-resolves here; success self-heals
-        // the start via [`Self::note_final`]).
+        // requested uncredentialed. A pinned start has two ways to fall
+        // back and re-walk the original chain once: a transport error,
+        // or an answer that the pinned address is no longer served (an
+        // expired signed URL, a rotated or removed object — the chain
+        // is the only authoritative mirror-discovery face; mirror
+        // invalidation/rotation re-resolves here; success self-heals the
+        // start via [`Self::note_final`]).
         let (start_url, cross_origin) = self.start_url();
+        let pinned = start_url != self.uri;
         let started = if cross_origin {
             self.client
                 .get_range_uncredentialed(&start_url, ctx, seg.start, end_incl)
@@ -255,8 +280,23 @@ impl HttpRangeTransport {
                 .await
         };
         let followed = match started {
+            Ok(f) if pinned && pinned_address_gone(f.response.status().as_u16()) => {
+                let status = f.response.status().as_u16();
+                // Give the refused response's connection back before the
+                // walk (it would otherwise stay held until the arm ends).
+                drop(f);
+                warn!(target: "taiji::http::transport", source = self.source,
+                        uri = %redact_uri(&start_url), status,
+                        "final-url hop no longer served; re-resolving via original redirect chain");
+                let f = self
+                    .client
+                    .get_range(&self.uri, ctx, seg.start, end_incl)
+                    .await?;
+                self.note_final(f.final_url.as_str());
+                f
+            }
             Ok(f) => f,
-            Err(e) if start_url != self.uri => {
+            Err(e) if pinned => {
                 warn!(target: "taiji::http::transport", source = self.source,
                         uri = %redact_uri(&start_url), error = %e,
                         "final-url hop failed; re-resolving via original redirect chain");
@@ -638,5 +678,30 @@ mod tests {
             }),
             MAX_UNBOUNDED_STREAM_BYTES
         );
+    }
+
+    /// [`pinned_address_gone`]: only the "no longer served" family
+    /// (403/404/410) makes the start hop re-walk the chain. Success,
+    /// the deliberate verdicts of the status mapping (200, 412), the
+    /// throttle pair with its own retry hint, and the rest of the 5xx
+    /// family stay out.
+    #[test]
+    fn pinned_address_gone_selects_the_unserved_family_only() {
+        for status in [HTTP_FORBIDDEN, HTTP_NOT_FOUND, HTTP_GONE] {
+            assert!(pinned_address_gone(status), "{status}");
+        }
+        for status in [
+            HTTP_OK,
+            HTTP_PARTIAL_CONTENT,
+            401,
+            HTTP_PRECONDITION_FAILED,
+            416,
+            HTTP_TOO_MANY_REQUESTS,
+            500,
+            502,
+            HTTP_SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!pinned_address_gone(status), "{status}");
+        }
     }
 }

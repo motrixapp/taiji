@@ -75,10 +75,17 @@ use taiji_domain::seed::{DetachSeedOnly, DownloadPhase, seed_only_detached};
 /// only while completion is not yet accounted): attach the seeding sources
 /// and enter the seeding state; without continue-seeding, return completed
 /// directly (the original in-arm `break EngineEnd::Completed` ->
-/// `Break`).
+/// `Break`). No trigger fires here — nothing completed now — but the
+/// engine is the only one that knows it is seeding: a task activated on
+/// the download side with its selection already on disk (a recheck that
+/// measures the whole torrent, an unpause after a skip, a magnet upgrade
+/// whose files are present) has to move to the seed pool all the same, so
+/// the seeding relay tells the session. A seed-side activation answers
+/// with a no-op on the session side.
 pub(super) fn check_resume_complete(
     state: &mut EngineLoop,
     seed: &SeedPolicy,
+    hook: &Option<Arc<taiji_domain::hook::HookRunner>>,
     layout: &Layout,
     dest: &Path,
     piece_len: u32,
@@ -121,13 +128,147 @@ pub(super) fn check_resume_complete(
             },
             DownloadPhase::Finished,
         );
+        if let Some(hook) = hook {
+            hook.notify_seeding_started();
+        }
     }
     ControlFlow::Continue(())
 }
 
+/// The download → seeding transition of a download completing **now**:
+/// the on-bt-download-complete trigger, the seeding sources, the seeding
+/// state, the download-state release and the completed / detached
+/// bookkeeping — or, without continue-seeding, the loop's `Completed`
+/// exit. [`check_resume_complete`] is the restart twin of the entry
+/// into seeding (a download found complete at start; no trigger).
+///
+/// Two roads reach it, and both guard on `!state.completed` so that the
+/// transition runs on the edge only: the last written piece
+/// ([`handle_store_progress`]) and a selection change that leaves
+/// nothing to download ([`handle_engine_command`]) — skipping the last
+/// unfinished file completes the task exactly like writing it. Without
+/// the guard here the resume branch at the loop top would enter seeding
+/// silently: the session learns of a completion only through the
+/// trigger, so the task would sit in the download pool for good.
+fn complete_download(
+    state: &mut EngineLoop,
+    seed: &SeedPolicy,
+    hook: &Option<Arc<taiji_domain::hook::HookRunner>>,
+    seed_after_complete: bool,
+    layout: &Layout,
+    dest: &Path,
+    piece_len: u32,
+) -> ControlFlow<EngineEnd, ()> {
+    info!(target: "taiji::core::engine", seed_after_complete,
+        "download complete (all faces)");
+    // The on-bt-download-complete trigger (ported from
+    // DefaultPieceStorage.cc — the hook fires at BT download
+    // completion, before enableSeedOnly, with no option gate.
+    // BT tasks and `complete` fire twice by design:
+    // on-download-complete happens at the teardown
+    // executeStopHook (FINISHED); this trigger precedes it — the
+    // RequestGroupMan.cc event order).
+    if let Some(hook) = hook {
+        hook.fire(taiji_domain::hook::HookEvent::BtComplete);
+    }
+    // Seeding sources are built per face: FaceSource's goff
+    // table is the face's wire index -> disk offset map; v2
+    // faces additionally mount a hash-serving source.
+    attach_seeding_sources(
+        &mut state.faces,
+        &mut state.seeding_sources,
+        &mut state.seeding_hash_sources,
+        layout,
+        dest,
+        piece_len,
+    );
+    // Enter the seeding state (BEP21 upload_only broadcast +
+    // BEP16 super-seeding bookkeeping mounted).
+    enter_seeding_state(
+        &mut state.faces,
+        &mut state.upload_only,
+        &mut state.super_seed,
+        seed.super_seeding,
+        &mut state.superseed_rng,
+    );
+    // Download-state memory release (quick win 1): the
+    // block working set (wire-decode + write-cache cells +
+    // the free-list watermark they leave behind) is dead
+    // weight in seeding — idle arena pages go back to the
+    // OS here. Only idle pages go: a cell still leased by
+    // in-flight work (on the selection road, a piece of the
+    // file that was just skipped) returns to the free list
+    // when its job ends.
+    release_download_state(&state.faces);
+    if !seed_after_complete {
+        return ControlFlow::Break(EngineEnd::Completed);
+    }
+    state.completed = true;
+    // The bt-detach-seed-only marker (the port of RequestGroup.cc
+    // enableSeedOnly): under the four-pool budget model a completed
+    // download's seeding never occupies a download slot — the session
+    // releases the seat at the seeding transfer — so `Detached` remains
+    // the terminal marker of a task that once seeded.
+    state.detached = seed_only_detached(
+        if seed.detach_seed_only {
+            DetachSeedOnly::On
+        } else {
+            DetachSeedOnly::Off
+        },
+        DownloadPhase::Finished,
+    );
+    if state.detached {
+        info!(target: "taiji::core::engine",
+            "task marked seed-only (bt-detach-seed-only)");
+    }
+    ControlFlow::Continue(())
+}
+
+/// What a file selection change means for completion. A selection that
+/// still has something to download reopens the task (`completed` is only
+/// ever true while everything selected is written — the selection change
+/// is the one thing that can take a completed face back). A selection
+/// that is already complete is a completion edge
+/// ([`complete_download`]) — on the edge only: narrowing an already
+/// completed task again changes nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "carries the completion-transition inputs of the command arm"
+)]
+fn selection_applied(
+    state: &mut EngineLoop,
+    all_done: bool,
+    seed: &SeedPolicy,
+    hook: &Option<Arc<taiji_domain::hook::HookRunner>>,
+    seed_after_complete: bool,
+    layout: &Layout,
+    dest: &Path,
+    piece_len: u32,
+) -> ControlFlow<EngineEnd, ()> {
+    if !all_done {
+        state.completed = false;
+        ControlFlow::Continue(())
+    } else if !state.completed {
+        complete_download(
+            state,
+            seed,
+            hook,
+            seed_after_complete,
+            layout,
+            dest,
+            piece_len,
+        )
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
 /// Control-plane command arm body: the branch runs before the data-plane
 /// tick, so control commands never lag behind a busy swarm (the biased
-/// select arm order is unchanged).
+/// select arm order is unchanged). Returns `Break` only when a file
+/// selection change completes the download and there is no
+/// continue-seeding (the loop ends with `Completed`, as on the last
+/// written piece).
 #[expect(
     clippy::too_many_arguments,
     reason = "arm body: parameters mirror the run() locals the original select arm captured"
@@ -141,7 +282,12 @@ pub(super) async fn handle_engine_command(
     piece_len: u32,
     startup_uploaded: u64,
     dht: &mut DhtRuntime<'_>,
-) {
+    hook: &Option<Arc<taiji_domain::hook::HookRunner>>,
+    seed: &SeedPolicy,
+    seed_after_complete: bool,
+    dest: &Path,
+) -> ControlFlow<EngineEnd, ()> {
+    let mut flow = ControlFlow::Continue(());
     match cmd {
         None => {}
         Some(EngineCommand::SetTrackers { tiers, reply }) => {
@@ -216,10 +362,20 @@ pub(super) async fn handle_engine_command(
                     // (completed pieces get the ungated full seeding source
                     // and completion is reported).
                     state.selected_mask = Some(Arc::from(mask.as_slice()));
-                    crate::faces::apply_file_selection(
+                    let all_done = crate::faces::apply_file_selection(
                         &mut state.faces,
                         &state.required,
                         state.selected_mask.as_deref(),
+                    );
+                    flow = selection_applied(
+                        state,
+                        all_done,
+                        seed,
+                        hook,
+                        seed_after_complete,
+                        layout,
+                        dest,
+                        piece_len,
                     );
                     info!(target: "taiji::core::engine",
                         files = files.len(),
@@ -286,9 +442,16 @@ pub(super) async fn handle_engine_command(
                         &state.required,
                         state.selected_mask.as_deref(),
                     );
-                    if !all_done {
-                        state.completed = false;
-                    }
+                    flow = selection_applied(
+                        state,
+                        all_done,
+                        seed,
+                        hook,
+                        seed_after_complete,
+                        layout,
+                        dest,
+                        piece_len,
+                    );
                     info!(target: "taiji::core::engine",
                         selected_files = selection.as_ref().map(|s| s.len()),
                         priority_entries = priority.len(),
@@ -405,6 +568,7 @@ pub(super) async fn handle_engine_command(
             let _ = reply.send(state.disk_live.get());
         }
     }
+    flow
 }
 
 /// smart_ban pass-arm read-back: reads the just-verified, flushed piece
@@ -964,70 +1128,16 @@ pub(super) async fn handle_store_progress(
                     state.ban_book.smart_ban.clear_piece(piece);
                 }
             }
-            if all_done {
-                info!(target: "taiji::core::engine", seed_after_complete,
-                    "download complete (all faces)");
-                // The on-bt-download-complete trigger (ported from
-                // DefaultPieceStorage.cc — the hook fires at BT download
-                // completion, before enableSeedOnly, with no option gate.
-                // BT tasks and `complete` fire twice by design:
-                // on-download-complete happens at the teardown
-                // executeStopHook (FINISHED); this trigger precedes it — the
-                // RequestGroupMan.cc event order).
-                if let Some(hook) = hook {
-                    hook.fire(taiji_domain::hook::HookEvent::BtComplete);
-                }
-                // Seeding sources are built per face: FaceSource's goff
-                // table is the face's wire index -> disk offset map; v2
-                // faces additionally mount a hash-serving source.
-                attach_seeding_sources(
-                    &mut state.faces,
-                    &mut state.seeding_sources,
-                    &mut state.seeding_hash_sources,
+            if all_done && !state.completed {
+                return complete_download(
+                    state,
+                    seed,
+                    hook,
+                    seed_after_complete,
                     layout,
                     dest,
                     piece_len,
                 );
-                // Enter the seeding state (BEP21 upload_only broadcast +
-                // BEP16 super-seeding bookkeeping mounted).
-                enter_seeding_state(
-                    &mut state.faces,
-                    &mut state.upload_only,
-                    &mut state.super_seed,
-                    seed.super_seeding,
-                    &mut state.superseed_rng,
-                );
-                // Download-state memory release (quick win 1): the
-                // block working set (wire-decode + write-cache cells +
-                // the free-list watermark they leave behind) is dead
-                // weight in seeding — idle arena pages go back to the
-                // OS here. All cells are back on the free list at this
-                // point (all_done = every piece's Written verdict was
-                // processed; a completed piece's cells leave with its
-                // job).
-                release_download_state(&state.faces);
-                if !seed_after_complete {
-                    return ControlFlow::Break(EngineEnd::Completed);
-                }
-                state.completed = true;
-                // The bt-detach-seed-only decision (the port of
-                // RequestGroup.cc enableSeedOnly): option on AND download
-                // complete -> seed-only. On EngineEnd::Detached the session
-                // books the concurrency slot as released (the equivalent of
-                // decreaseNumActive + requestQueueCheck).
-                state.detached = seed_only_detached(
-                    if seed.detach_seed_only {
-                        DetachSeedOnly::On
-                    } else {
-                        DetachSeedOnly::Off
-                    },
-                    DownloadPhase::Finished,
-                );
-                if state.detached {
-                    info!(target: "taiji::core::engine",
-                        "task detached as seed-only (bt-detach-seed-only); \
-                         concurrency slot released at M3 session wiring");
-                }
             }
             ControlFlow::Continue(())
         }

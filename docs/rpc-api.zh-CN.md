@@ -111,7 +111,8 @@ aria2 面 —— 专供外部 aria2 前端直接替换使用与差分交叉验�
   （`file_selected` 是唯一来源；pad 项恒为 false）；`getOption` 对
   `select-file` 的回显是规范化的 1 起逗号串。选择随任务持久化
   （`config_json.selected_files`，与 magnet `so=` 同通道），重启恢复还原
-  同一选择；等待/暂停任务的重选在重新激活时经 `SetFileSelection` 重放。
+  同一选择；等待/暂停任务的重选在重新激活时经 `SetFilePolicy`（选择与
+  优先级一并）重放。
 - **magnet `so=` 合并规则**（本侧的超集能力设计决策；aria2 无 `so=`
   面）：同一任务上 `so=` 与 `select-file` 并存 = 显式冲突拒绝（选择面
   单一来源 —— 即使两者展开结果相同也一样；错误信息同时点名两个来源

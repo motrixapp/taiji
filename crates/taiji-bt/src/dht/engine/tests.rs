@@ -581,6 +581,64 @@ async fn maintenance_due_while_disabled_resumes_after_reenable() {
     );
 }
 
+/// An engine assembled for an owner whose policy already says disabled
+/// (`DhtEngineConfig::enabled = false`) behaves like one disabled by
+/// command, from its first poll on — no `SetEnabled` round trip in
+/// between, which is what lets the owner start it without a window in
+/// which it runs enabled. Announce and lookup work answers `Disabled`,
+/// a bootstrap request reports nothing done, nothing goes on the wire;
+/// re-enabling opens the surface.
+#[tokio::test]
+async fn engine_constructed_disabled_matches_the_disabled_by_command_state() {
+    let mut cfg = fast_cfg();
+    cfg.enabled = false;
+    let (handle, mut events, mut out, _in_tx, join) =
+        spawn_channel_engine(DhtFamily::V4, 6881, cfg, None);
+    let target = t(DhtTarget::new([7; 20], DhtSwarmKind::V1, false), "target");
+
+    assert!(
+        matches!(
+            handle.announce(target, 6881).await,
+            Err(DhtEngineError::Disabled)
+        ),
+        "announce must be refused while disabled"
+    );
+    assert!(
+        matches!(
+            handle.get_peers(target).await,
+            Err(DhtEngineError::Disabled)
+        ),
+        "lookup must be refused while disabled"
+    );
+    assert_eq!(
+        handle
+            .bootstrap(vec![v4_addr(6881)])
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+        0,
+        "bootstrap reports nothing done while disabled"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        out.try_recv().is_err(),
+        "a disabled engine puts nothing on the wire"
+    );
+    assert!(events.try_recv().is_err(), "no maintenance while disabled");
+
+    call("enable", handle.set_enabled(true)).await;
+    call("announce after enable", handle.announce(target, 6881)).await;
+    call("lookup after enable", handle.get_peers(target)).await;
+
+    call("shutdown", handle.shutdown()).await;
+    t(
+        t(
+            timeout(Duration::from_secs(2), join).await,
+            "actor exit timeout",
+        ),
+        "actor join",
+    );
+}
+
 // ===== dht_state row restore + forced refresh =====
 
 #[tokio::test]

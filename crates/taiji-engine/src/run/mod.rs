@@ -536,6 +536,7 @@ pub(super) async fn run(
         if let ControlFlow::Break(end) = check_resume_complete(
             &mut state,
             &seed,
+            &hook,
             &layout,
             &dest,
             piece_len,
@@ -560,7 +561,9 @@ pub(super) async fn run(
                     dial: &dial,
                     actual_port,
                 };
-                handle_engine_command(
+                // Break only when a file selection change completed the
+                // download without continue-seeding.
+                if let ControlFlow::Break(end) = handle_engine_command(
                     cmd,
                     &mut state,
                     &actor_cmds,
@@ -569,8 +572,15 @@ pub(super) async fn run(
                     piece_len,
                     startup_uploaded,
                     &mut dht,
+                    &hook,
+                    &seed,
+                    seed_after_complete,
+                    &dest,
                 )
-                .await;
+                .await
+                {
+                    break end;
+                }
             }
             prog = progress_rx.recv() => {
                 if let ControlFlow::Break(end) = handle_store_progress(

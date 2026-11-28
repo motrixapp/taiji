@@ -244,7 +244,7 @@ impl DhtEngine {
             Duration::from_secs(cfg.suppress_secs),
         );
         let mut engine = DhtEngine {
-            enabled: true,
+            enabled: cfg.enabled,
             family,
             cfg,
             local_id,

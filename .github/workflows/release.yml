@@ -35,49 +35,45 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `platform` is the job and cache key only. The archive is named
+        # after the tag and `target` by packaging/assemble.py (see the
+        # assemble step), never spelled here.
         include:
           - platform: macos-arm64
             target: aarch64-apple-darwin
             runs-on: macos-latest
             bin: taiji
             archive: tar.gz
-            artifact: taiji-sidecar-macos-arm64.tar.gz
           - platform: macos-x64
             target: x86_64-apple-darwin
             runs-on: macos-latest
             bin: taiji
             archive: tar.gz
-            artifact: taiji-sidecar-macos-x64.tar.gz
           - platform: linux-x64
             target: x86_64-unknown-linux-gnu
             runs-on: ubuntu-22.04
             bin: taiji
             archive: tar.gz
-            artifact: taiji-sidecar-linux-x64.tar.gz
           - platform: linux-arm64
             target: aarch64-unknown-linux-gnu
             runs-on: ubuntu-22.04-arm
             bin: taiji
             archive: tar.gz
-            artifact: taiji-sidecar-linux-arm64.tar.gz
           - platform: windows-x64
             target: x86_64-pc-windows-msvc
             runs-on: windows-latest
             bin: taiji.exe
             archive: zip
-            artifact: taiji-sidecar-windows-x64.zip
           - platform: windows-arm64
             target: aarch64-pc-windows-msvc
             runs-on: windows-latest
             bin: taiji.exe
             archive: zip
-            artifact: taiji-sidecar-windows-arm64.zip
           - platform: android-arm64
             target: aarch64-linux-android
             runs-on: ubuntu-22.04
             bin: taiji
             archive: tar.gz
-            artifact: taiji-sidecar-android-arm64.tar.gz
 
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 60
@@ -160,25 +156,28 @@ jobs:
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_NDK_HOME }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
 
       # Source version and tag must agree before anything is attached.
-      - name: Assemble the sidecar, provenance and full license notices
+      # The archive name follows the release naming rule and is spelled in
+      # one place: assemble.py derives `taiji-<version>-<target>` from the
+      # tag and the target triple, and prints the archive it wrote.
+      - name: Assemble the release archive, provenance and full license notices
         shell: bash
         run: |
           set -euo pipefail
-          dir="taiji-sidecar-${{ matrix.platform }}"
-          python3 packaging/assemble.py \
+          asset="$(python3 packaging/assemble.py \
             --version "${GITHUB_REF_NAME}" \
             --target "${{ matrix.target }}" \
             --platform "${{ matrix.platform }}" \
             --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
-            --output "${dir}" \
-            --archive "${{ matrix.artifact }}"
+            --archive-format "${{ matrix.archive }}")"
+          test -f "${asset}"
+          echo "asset=${asset}" >> "$GITHUB_ENV"
 
       # actions/upload-artifact v4.6.2 — handoff to the attach job is
       # digest-bound by upload-artifact's own zip manifest.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}
-          path: ${{ matrix.artifact }}
+          path: ${{ env.asset }}
           retention-days: 7
           if-no-files-found: error
 
@@ -207,6 +206,10 @@ jobs:
           files=(dist/*)
           echo "attaching ${#files[@]} artifacts: ${files[*]}"
           test "${#files[@]}" -eq 7
+          # Every asset follows the naming rule (packaging/README.md).
+          for file in "${files[@]}"; do
+            [[ "${file}" =~ ^dist/taiji-${GITHUB_REF_NAME#v}-[a-z0-9_]+(-[a-z0-9_]+)+\.(tar\.gz|zip)$ ]]
+          done
           if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${GITHUB_REF_NAME}" \
               --draft \
@@ -215,14 +218,15 @@ jobs:
               --title "taiji ${GITHUB_REF_NAME}" \
               --notes "Release build from tag ${GITHUB_REF_NAME}.
 
-          Platform matrix aligned with Motrix: macos-arm64, macos-x64
-          (cross on Apple Silicon), linux-x64 / linux-arm64
-          (ubuntu-22.04, glibc >= 2.35), windows-x64 / windows-arm64
-          (MSVC cross), android-arm64 (pinned NDK cross).
+          Assets are named taiji-<version>-<target> (the Rust target
+          triple): aarch64- and x86_64-apple-darwin (x64 cross-built on
+          Apple Silicon), x86_64- and aarch64-unknown-linux-gnu (built on
+          ubuntu-22.04, glibc >= 2.35), x86_64- and aarch64-pc-windows-msvc
+          (MSVC cross), aarch64-linux-android (pinned NDK cross).
 
           macOS assets are unsigned at this stage — run sign-macos.yml
-          to codesign + notarize the CLI binaries, then publish. Layout +
-          SHA256SUMS per packaging/README.md; build determinism per §5."
+          to codesign + notarize the CLI binaries, then publish. Naming,
+          layout and SHA256SUMS per packaging/README.md."
           fi
           test "$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft')" = true
           # Unquoted glob: the shell expands every artifact path —

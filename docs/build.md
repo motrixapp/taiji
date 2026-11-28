@@ -99,6 +99,10 @@ results separate from deterministic fixtures and report failed attempts as well.
   - The tag is `v<version>`: annotated, with the message `taiji v<version>`,
     on the merge commit of that bump. The release workflow rejects any other
     form before it builds.
+  - Assets: one archive per target, `taiji-<version>-<target>.<tar.gz|zip>`
+    — the Rust target triple names OS, architecture and ABI — holding a
+    single top-level directory of the same name. `packaging/assemble.py` is
+    the one place the name is spelled.
   - The release is titled `taiji v<version>`, exactly as the workflow creates
     the draft; the title is not edited on publication.
   - The notes have two sections — `## Highlights` (the behavior changes since

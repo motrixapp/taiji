@@ -1,13 +1,31 @@
-# taiji sidecar packaging
+# taiji release packaging
 
 Motrix desktop and server use taiji as their only download engine. Both
 repositories maintain the same RPC contract; engine releases use ordinary
 SemVer without a Motrix-specific prerelease suffix.
 
+## Naming
+
+A release ships one archive per target, named after the tag and the Rust
+target triple:
+
+```text
+taiji-<version>-<target>.<tar.gz | zip>
+```
+
+for example `taiji-0.9.3-aarch64-apple-darwin.tar.gz` or
+`taiji-0.9.3-x86_64-pc-windows-msvc.zip`. The target triple names the
+platform the way `cargo build --target` does — OS, architecture and ABI —
+which is the form release tooling and download scripts map by. The archive
+holds a single top-level directory with the archive's stem as its name.
+`packaging/assemble.py` (`release_stem`) is the one place the name is
+spelled; the release workflow prints it back from there, so neither the
+workflow nor a consumer has to repeat the rule.
+
 ## Layout
 
 ```text
-taiji-sidecar-<platform>/
+taiji-<version>-<target>/
 ├── taiji[.exe]
 ├── VERSION.json
 ├── COPYING
@@ -24,6 +42,9 @@ Release assembly rejects a dirty tracked source tree. Missing upstream license
 files are handled only by explicit, version-bound supplements in `licenses/`.
 
 ## Platforms
+
+`Platform` is the release matrix's key (the job and cache name); the archive
+is named after the Rust target.
 
 | Platform | Rust target | Archive |
 | --- | --- | --- |

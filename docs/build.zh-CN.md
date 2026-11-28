@@ -78,6 +78,9 @@ Transmission 的 RPC 不能在元数据到达前落实文件排除，因此不�
     `chore: bump version to <version>`），最后合入，紧接着打标签。
   - 标签为 `v<version>`：带注释，注释内容为 `taiji v<version>`，指向该次升
     版本的合并提交。其它形式的标签会被发布工作流在构建前直接拒绝。
+  - 资产：每个目标一个归档，命名为 `taiji-<version>-<target>.<tar.gz|zip>`
+    —— 用 Rust 目标三元组标明系统、架构与 ABI —— 归档内只有一个与之同名的
+    顶层目录。名字只在 `packaging/assemble.py` 一处产生。
   - 发布标题为 `taiji v<version>`，与工作流创建的草稿完全一致，发布时不再
     修改。
   - 发布说明包含两节 —— `## Highlights`（相对上一个标签的行为变化）和

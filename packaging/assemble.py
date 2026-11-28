@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a version-bound taiji sidecar and its resolved dependency licenses."""
+"""Assemble a version-bound taiji release archive and its resolved dependency licenses."""
 
 import argparse
 import datetime
@@ -42,8 +42,22 @@ def license_files(package):
     )
 
 
-def archive_sidecar(directory, destination):
-    """Keep the platform directory in both ZIP and tar archives."""
+ARCHIVE_FORMATS = ("tar.gz", "zip")
+
+
+def release_stem(version, target):
+    """The archive stem, which is also the archive's single top-level directory.
+
+    `taiji-<version>-<target>`: the Rust target triple names the platform
+    the way `cargo build --target` does — OS, architecture and ABI — which
+    is the form release tooling and download scripts map by. This is the
+    one place the name is spelled; the release workflow prints it back.
+    """
+    return f"taiji-{version.removeprefix('v')}-{target}"
+
+
+def archive_release(directory, destination):
+    """Keep the release directory in both ZIP and tar archives."""
     if destination.name.endswith(".zip"):
         with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for file in sorted(directory.iterdir()):
@@ -52,7 +66,7 @@ def archive_sidecar(directory, destination):
         with tarfile.open(destination, "w:gz") as archive:
             archive.add(directory, arcname=directory.name)
     else:
-        raise ValueError("Unsupported sidecar archive format")
+        raise ValueError("Unsupported release archive format")
 
 
 def assemble(args):
@@ -184,12 +198,21 @@ def assemble(args):
     )
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    """Assemble one target and return the archive written (in the working directory)."""
     parser = argparse.ArgumentParser()
-    for option in ("target", "platform", "binary", "output", "version"):
+    for option in ("target", "platform", "binary", "version"):
         parser.add_argument(f"--{option}", required=True)
-    parser.add_argument("--archive")
-    arguments = parser.parse_args()
+    parser.add_argument("--archive-format", choices=ARCHIVE_FORMATS, required=True)
+    arguments = parser.parse_args(argv)
+    # The archive name is not an input: the tag and the target decide it.
+    stem = release_stem(arguments.version, arguments.target)
+    arguments.output = stem
     assemble(arguments)
-    if arguments.archive:
-        archive_sidecar(Path(arguments.output), Path(arguments.archive))
+    archive = f"{stem}.{arguments.archive_format}"
+    archive_release(Path(stem), Path(archive))
+    return archive
+
+
+if __name__ == "__main__":
+    print(main())

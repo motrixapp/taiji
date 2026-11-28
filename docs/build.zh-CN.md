@@ -73,6 +73,16 @@ Transmission 的 RPC 不能在元数据到达前落实文件排除，因此不�
   平台的未签名归档并创建草稿发布；独立的 `sign-macos` 工作流负责两个 macOS
   二进制的签名与公证，通过后再公开发布。Windows 二进制未签名。
   详见[打包约定](../packaging/README.md)。
+- 发布命名 —— 每个版本遵循同一条规则：
+  - 升版本号单独成一个 PR（分支 `chore/bump-<version>`，标题
+    `chore: bump version to <version>`），最后合入，紧接着打标签。
+  - 标签为 `v<version>`：带注释，注释内容为 `taiji v<version>`，指向该次升
+    版本的合并提交。其它形式的标签会被发布工作流在构建前直接拒绝。
+  - 发布标题为 `taiji v<version>`，与工作流创建的草稿完全一致，发布时不再
+    修改。
+  - 发布说明包含两节 —— `## Highlights`（相对上一个标签的行为变化）和
+    `## Full Changelog`（PR 编号及其合并提交）—— 外加一行签名状态：macOS
+    已由 `sign-macos` 签名并公证，Windows 未签名。
 
 ### 磁链基准配置与判定
 

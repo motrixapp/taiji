@@ -88,6 +88,10 @@ deleted silently:
   their own commit.
 - Generated artifacts and internal orchestration artifacts are never
   committed.
+- Releases: the version bump is its own PR (branch `chore/bump-<version>`,
+  title `chore: bump version to <version>`), merged right before the tag;
+  tags, release titles and notes follow
+  [the release naming rule](docs/build.md#release).
 
 ### Branches and pull requests
 

@@ -93,6 +93,18 @@ results separate from deterministic fixtures and report failed attempts as well.
   unsigned archives into a draft release. The separate `sign-macos` workflow
   signs and notarizes both macOS binaries before publication. Windows binaries
   are unsigned. See [the packaging contract](../packaging/README.md).
+- Release naming — one rule for every release:
+  - The version bump is its own PR (branch `chore/bump-<version>`, title
+    `chore: bump version to <version>`), merged last, right before the tag.
+  - The tag is `v<version>`: annotated, with the message `taiji v<version>`,
+    on the merge commit of that bump. The release workflow rejects any other
+    form before it builds.
+  - The release is titled `taiji v<version>`, exactly as the workflow creates
+    the draft; the title is not edited on publication.
+  - The notes have two sections — `## Highlights` (the behavior changes since
+    the previous tag) and `## Full Changelog` (the PRs with their merge
+    commits) — plus one line on the signing status: macOS signed and notarized
+    by `sign-macos`, Windows unsigned.
 
 ### WebSocket and alert comparison
 

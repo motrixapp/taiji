@@ -288,7 +288,18 @@ dispatch; command intake (commands.rs), persistence payloads
   `firstFilename=""`).
 - The engine-side BtComplete trigger is the notification half of aria2
   `DefaultPieceStorage.cc`, relayed to the session bus through the
-  shared HookRunner.
+  shared HookRunner. It fires on the completion edge only, whichever
+  road reaches the edge: the last written piece, or a file selection
+  change that leaves nothing to download (skipping the last unfinished
+  file completes the task the same way).
+- A download that starts already complete enters seeding without the
+  trigger (a restart; an activation whose selected files are on disk).
+  The engine still reports the seeding entry to the session through a
+  plain relay (no hook, no event), so a task activated on the download
+  side moves to the seed pool instead of occupying a download slot
+  there. Activation hands the engine its selection up front for the
+  same reason: narrowed onto an already-complete selection by the
+  post-spawn push, the engine would read that as a completion edge.
 - LSD gate and lifecycle mirror `BtSetup.cc`: private torrents disabled
   (BEP-27), the process-level receiver singleton
   (`if (!btReg->getLpdMessageReceiver())`), and degrading to running
@@ -523,7 +534,8 @@ and summarized here.
   accepted via addTorrent / addUri(magnet) options / changeOption
   Reserved(Paused). The internal data face is uniformly 0-based
   `cfg.selected_files` (the same persistence channel as magnet `so=` and
-  the same engine consumption point SetFileSelection). Three tightenings
+  the same engine consumption point, the selection half of
+  `SetFilePolicy`). Three tightenings
   vs aria2: (1) known-key invalid values are explicitly rejected with
   `taiji.option.invalid` — empty string/empty item/contains 0/out of
   domain/duplicates/out-of-order/overlapping or inverted ranges/
@@ -1661,10 +1673,12 @@ reply and never an interruption of the other hot-changeable keys.
 - setFilePriority: decided pairs, validate-before-mutate (1-based ->
   0-based, level domain -1..=7, duplicates and out-of-range
   rejected, file count = non-padding metadata entries), an empty
-  selection rejected (the engine rejects an empty mask), live
-  SetFileSelection + SetFilePriority as a pair (an all-zero table is
-  sent as a single (0,0) placeholder), mirror + config_json;
-  engineless tasks persist only and push at activation.
+  selection rejected (the engine rejects an empty mask); the
+  selection set and the sparse priority table go to a live engine as
+  one atomic `SetFilePolicy` (no intermediate step between selection
+  and priorities; an empty table means every file is normal, there
+  is no placeholder entry), mirror + config_json; engineless tasks
+  persist only and push at activation.
 - setStreamingPlayhead: torrent + running engine only; forwarded to
   the engine and awaited; never mirrored or persisted (a transient
   cursor; the caller replays by progress after a restart).

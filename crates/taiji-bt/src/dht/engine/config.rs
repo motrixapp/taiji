@@ -105,6 +105,12 @@ pub const MAINT_KINDS: [MaintKind; 4] = [
 /// table at millisecond scale).
 #[derive(Debug, Clone)]
 pub struct DhtEngineConfig {
+    /// Initial enabled state (default true). An engine assembled for an
+    /// owner whose policy already says disabled starts disabled, instead
+    /// of running enabled until a `SetEnabled` round trip lands — the
+    /// owner's start then has no window in which the engine is up but
+    /// not under its policy.
+    pub enabled: bool,
     /// Transaction timeout (`--dht-message-timeout` semantics; default
     /// `DHT_MESSAGE_TIMEOUT` 10s, `DHTConstants.h`).
     pub message_timeout: Duration,
@@ -139,6 +145,7 @@ pub struct DhtEngineConfig {
 impl Default for DhtEngineConfig {
     fn default() -> Self {
         DhtEngineConfig {
+            enabled: true,
             message_timeout: DHT_MESSAGE_TIMEOUT,
             bootstrap_ping_retry: BOOTSTRAP_PING_RETRY,
             refresh_check_interval: DHT_BUCKET_REFRESH_CHECK_INTERVAL,

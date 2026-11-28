@@ -1564,9 +1564,13 @@ The HTTP `SegmentTransport` implementations
   multi-source tasks the convergence holds only for the
   authoritative source, so `None` re-walks the chain conservatively.
   A start-hop transport error with start != source-entry URI falls
-  back to the original chain once (the redirect chain is the only
-  authoritative mirror-discovery face; success self-heals the start
-  via `note_final`). When the start URL and source entry differ in
+  back to the original chain once, and so does an answer that the
+  pinned address is no longer served (403/404/410 — an expired signed
+  URL, a rotated or removed object; transient statuses stay with the
+  retry policy, a chain walk would only hand back the same address).
+  The redirect chain is the only authoritative mirror-discovery face;
+  success self-heals the start via `note_final`).
+  When the start URL and source entry differ in
   origin, every credential class is stripped — the same cross-host
   rule as the manual redirect loop: credential headers, preset Basic,
   explicit cookie pairs and the 401 challenge answer (a 302 across

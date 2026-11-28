@@ -248,6 +248,18 @@ impl MagnetServices {
             if enabled && self.dht_allowed(family) {
                 initialized
                     .get_or_init(|| async {
+                        // Cancellation safety: the restore read is the one
+                        // step of the start that awaits, and it runs while
+                        // the carrier is still in the table. Everything after
+                        // the take is synchronous (see `start_dht`), so the
+                        // carrier is either in the table or driving a
+                        // registered engine — a caller dropped anywhere (a
+                        // forceRemove on the first magnet) leaves nothing
+                        // for the retry to lose.
+                        let restore = match &self.persist {
+                            Some(p) => crate::engine::load_dht_restore_state(p, family).await,
+                            None => None,
+                        };
                         let carrier = {
                             let mut carriers = crate::lock(&runtime.carriers);
                             carriers
@@ -256,7 +268,7 @@ impl MagnetServices {
                                 .map(|index| carriers.remove(index).1)
                         };
                         if let Some(carrier) = carrier {
-                            self.start_dht(runtime, cfg, family, carrier).await;
+                            self.start_dht(runtime, cfg, family, carrier, restore);
                         }
                     })
                     .await;
@@ -354,39 +366,28 @@ impl MagnetServices {
             dht6: OnceCell::new(),
         })
     }
-    async fn start_dht(
+    /// Start one family's DHT engine on its carrier (the bound UDP face).
+    /// Synchronous by design — the cancellation note in [`Self::prepare`]
+    /// holds only if nothing awaits between the take and the registered
+    /// engine with its bootstrap loop. The engine's enabled state is read
+    /// from the policy under the controls lock and handed over as its
+    /// initial state, which makes the registration atomic with the policy
+    /// read: `set_dht_enabled` stores the policy before it collects the
+    /// handles, so it either sees this handle (and applies the new policy
+    /// itself) or the handle was created after the store (and already
+    /// carries it).
+    fn start_dht(
         &self,
         runtime: &Runtime,
         cfg: &DiscoveryConfig,
         family: DhtFamily,
-        (inbound, demux): (mpsc::Receiver<InboundPacket>, UdpDemuxHandle),
+        (inbound, demux): DhtCarrier,
+        restore: Option<taiji_bt::dht::DhtRestoreState>,
     ) {
-        let restore = match &self.persist {
-            Some(p) => crate::engine::load_dht_restore_state(p, family).await,
-            None => None,
-        };
         let (out_tx, out_rx) = mpsc::channel(64);
         let Some(events) = crate::lock(&runtime.events).clone() else {
             return;
         };
-        let (handle, _) = spawn_dht_engine(
-            family,
-            demux.bound_addr().port(),
-            DhtEngineConfig {
-                message_timeout: cfg.dht_message_timeout,
-                ..DhtEngineConfig::default()
-            },
-            DhtTransport {
-                inbound,
-                outbound: out_tx,
-            },
-            restore,
-            events,
-        );
-        forward_outbound(out_rx, demux);
-        let enabled = self.dht_allowed(family);
-        let subscribers = runtime.subscribers.clone();
-        let token = runtime.network.cancellation();
         let explicit = if family == DhtFamily::V4 {
             cfg.dht_entry_point_override.clone()
         } else {
@@ -411,10 +412,30 @@ impl MagnetServices {
                 "dht.libtorrent.org:25401".into(),
             ]
         };
+        let mut controls = crate::lock(&runtime.controls);
+        let enabled = self.dht_allowed(family);
+        let (handle, _) = spawn_dht_engine(
+            family,
+            demux.bound_addr().port(),
+            DhtEngineConfig {
+                enabled,
+                message_timeout: cfg.dht_message_timeout,
+                ..DhtEngineConfig::default()
+            },
+            DhtTransport {
+                inbound,
+                outbound: out_tx,
+            },
+            restore,
+            events,
+        );
+        forward_outbound(out_rx, demux);
         let (enabled_tx, mut enabled) = tokio::sync::watch::channel(enabled);
         crate::lock(&runtime.bootstrap_controls).push((family, enabled_tx.clone()));
-        crate::lock(&runtime.controls).push((family, handle.clone()));
-        self.apply_dht_policy(family, &handle, &enabled_tx).await;
+        controls.push((family, handle.clone()));
+        drop(controls);
+        let subscribers = runtime.subscribers.clone();
+        let token = runtime.network.cancellation();
         let dns = Arc::clone(&self.dns);
         tokio::spawn(async move {
             use futures::StreamExt;
@@ -807,5 +828,116 @@ mod tests {
         .unwrap_or_else(|e| panic!("listener not released: {e}"));
         assert!(services.prepare(&preparation).await.is_err());
         drop(listener);
+    }
+
+    /// Poll a future once; nobody re-polls it until the caller does.
+    fn poll_once<T, F: std::future::Future<Output = T>>(
+        fut: std::pin::Pin<&mut F>,
+    ) -> std::task::Poll<T> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        fut.poll(&mut cx)
+    }
+
+    /// The first DHT start must survive its caller being dropped at any
+    /// suspension point (a forceRemove on the first magnet cancels `open`,
+    /// hence `prepare`, mid-start). The start used to suspend in the
+    /// middle twice: on the restore read while already holding the
+    /// runtime's carrier (the bound UDP face), and on the policy round
+    /// trip after the engine was spawned but before its bootstrap loop
+    /// existed. Either way the retry could not resume — the carrier was
+    /// gone, or the start found nothing left to do and still marked the
+    /// family initialized — and the session ran without a bootstrapped
+    /// DHT.
+    ///
+    /// The start now suspends once, on the restore read, before the
+    /// carrier is taken. The loop drops the first caller at that
+    /// suspension (cut 1 — asserted, so the test cannot pass vacuously
+    /// once the suspension is gone) and at every later one, should one
+    /// appear again.
+    #[tokio::test]
+    async fn a_dht_start_interrupted_at_any_suspension_point_runs_to_its_end() {
+        for cut in 1..=6 {
+            // The bootstrap loop's first act is a ping to the entry point.
+            let entry = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("cut {cut}: entry socket: {e}"));
+            let entry_addr = entry
+                .local_addr()
+                .unwrap_or_else(|e| panic!("cut {cut}: entry address: {e}"));
+            let db = std::env::temp_dir().join(format!(
+                "bh-p38-magnet-dht-cancel-{}-{cut}.sqlite3",
+                std::process::id()
+            ));
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+            }
+            let (persist, writer) = taiji_store::persist::PersistWriter::spawn(db.clone())
+                .await
+                .unwrap_or_else(|e| panic!("cut {cut}: spawn writer: {e}"));
+            // A persistence handle routes the start's restore read through
+            // the writer thread, so that step really suspends.
+            let services =
+                MagnetServices::with_dns(Some(persist), taiji_io::dns::SharedDns::shared_default());
+            let mut cfg = metadata_fixture_config([1; 20], PathBuf::new());
+            cfg.dht_enabled = true;
+            cfg.dht_entry_point_override = Some(entry_addr.to_string());
+            let preparation = DiscoveryConfig::from(&cfg);
+
+            // Poll the first caller `cut` times — leaving the task or
+            // thread it waits on time to answer in between — then drop it.
+            // Boxed so that dropping the handle below drops the future
+            // itself (`pin!` would keep it alive to the end of the block).
+            let mut first = Box::pin(services.prepare(&preparation));
+            let mut outcome = None;
+            let mut parked = false;
+            for _ in 0..cut {
+                match poll_once(first.as_mut()) {
+                    std::task::Poll::Ready(ready) => {
+                        outcome = Some(ready);
+                        parked = false;
+                        break;
+                    }
+                    std::task::Poll::Pending => parked = true,
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(first);
+            if cut == 1 {
+                assert!(
+                    parked && outcome.is_none(),
+                    "the first caller must be parked inside the start when it is dropped"
+                );
+            }
+            if let Some(outcome) = outcome {
+                outcome.unwrap_or_else(|e| panic!("cut {cut}: first prepare: {e}"));
+            }
+
+            services
+                .prepare(&preparation)
+                .await
+                .unwrap_or_else(|e| panic!("cut {cut}: retry: {e}"));
+            {
+                let runtime = services.runtime.get().unwrap_or_else(|| panic!("runtime"));
+                assert!(
+                    crate::lock(&runtime.controls)
+                        .iter()
+                        .any(|(family, _)| *family == DhtFamily::V4),
+                    "cut {cut}: the retry must still start the DHT — an interrupted caller carried the carrier away"
+                );
+            }
+            let mut buf = [0u8; 64];
+            let reached =
+                tokio::time::timeout(Duration::from_secs(3), entry.recv_from(&mut buf)).await;
+            assert!(
+                reached.is_ok(),
+                "cut {cut}: the start must run to its end — the bootstrap loop has to reach the entry point"
+            );
+            services.shutdown().await;
+            drop(services);
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+            }
+        }
     }
 }

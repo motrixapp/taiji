@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use serde_json::{Value, json};
 use taiji_http::client::{ClientConfig, HttpClient};
@@ -72,13 +72,8 @@ async fn range_sink(State(seen): State<Seen>, headers: HeaderMap) -> Response {
         .into_response()
 }
 
-/// Spawn the mock on a random 127.0.0.1 port and return its address
-/// plus what it saw.
-async fn spawn() -> (SocketAddr, Seen) {
-    let seen = Seen::default();
-    let app = Router::new()
-        .route("/f.bin", get(range_sink))
-        .with_state(seen.clone());
+/// Serve a mock on a random 127.0.0.1 port and return its address.
+async fn serve(app: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("bind: {e}"));
@@ -90,6 +85,17 @@ async fn spawn() -> (SocketAddr, Seen) {
             panic!("serve: {e}");
         }
     });
+    addr
+}
+
+/// The one-route mock (every request answers the extent) on a random
+/// port: its address plus what it saw.
+async fn spawn() -> (SocketAddr, Seen) {
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/f.bin", get(range_sink))
+        .with_state(seen.clone());
+    let addr = serve(app).await;
     (addr, seen)
 }
 
@@ -111,21 +117,30 @@ fn authed_ctx() -> RequestCtx {
     }
 }
 
-/// One extent fetch through the start-URL transport: `entry` is the
-/// source-entry URI, `request_uri` the probe-converged start.
-async fn fetch_extent(entry: String, request_uri: Option<String>) -> Result<(), HttpError> {
+/// A start-URL transport: `entry` is the source-entry URI,
+/// `request_uri` the probe-converged start.
+fn transport(entry: String, request_uri: Option<String>) -> HttpRangeTransport {
     let client = HttpClient::new(ClientConfig::default()).unwrap_or_else(|e| panic!("client: {e}"));
-    let transport = HttpRangeTransport::new(
+    HttpRangeTransport::new(
         client,
         entry,
         request_uri,
         0,
         taiji_io::metrics::registry_default(),
-    );
+    )
+}
+
+/// One extent fetch (`bytes=0-7`, the entry site's credential set).
+async fn fetch_with(transport: &HttpRangeTransport) -> Result<(), HttpError> {
     let extent = Extent { start: 0, len: 8 };
     transport
         .fetch(&extent, &authed_ctx(), &NoopSink::default())
         .await
+}
+
+/// One extent fetch through a fresh start-URL transport.
+async fn fetch_extent(entry: String, request_uri: Option<String>) -> Result<(), HttpError> {
+    fetch_with(&transport(entry, request_uri)).await
 }
 
 /// A cross-origin start (different port) carries no credentials: the
@@ -184,4 +199,134 @@ async fn same_origin_start_keeps_credentials() {
     let cookie = seen["cookie"].as_str().unwrap_or_default();
     assert!(cookie.contains("sid=abc"), "{seen}");
     assert_eq!(seen["x-custom"], json!("keepme"), "{seen}");
+}
+
+/// A pinned start whose address is no longer served — 403 from an
+/// expired signed URL, 404 or 410 from a rotated or removed object —
+/// falls back to the entry chain once, exactly like a transport error,
+/// and the self-heal moves the start to the address the chain hands out
+/// now. Before the fix the status fell straight through as
+/// `UnexpectedResponse` and the task failed, although one chain walk
+/// held the current address.
+#[tokio::test]
+async fn stale_pinned_start_falls_back_to_the_chain_and_self_heals() {
+    let stale_seen = Seen::default();
+    let fresh_seen = Seen::default();
+    // The final host: the pinned address is no longer served, the
+    // current one still answers the extent.
+    let final_addr = {
+        let stale = stale_seen.clone();
+        let app = Router::new()
+            .route(
+                "/stale/f.bin",
+                get(move |headers: HeaderMap| {
+                    let stale = stale.clone();
+                    async move {
+                        stale.push(&headers);
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }),
+            )
+            .route("/fresh/f.bin", get(range_sink))
+            .with_state(fresh_seen.clone());
+        serve(app).await
+    };
+    // The entry site hands out the current address on every walk.
+    let entry_seen = Seen::default();
+    let entry_addr = {
+        let fresh = format!("http://{final_addr}/fresh/f.bin");
+        let app = Router::new()
+            .route(
+                "/f.bin",
+                get(move |State(seen): State<Seen>, headers: HeaderMap| {
+                    let fresh = fresh.clone();
+                    async move {
+                        seen.push(&headers);
+                        Redirect::to(&fresh).into_response()
+                    }
+                }),
+            )
+            .with_state(entry_seen.clone());
+        serve(app).await
+    };
+    let transport = transport(
+        format!("http://{entry_addr}/f.bin"),
+        Some(format!("http://{final_addr}/stale/f.bin")),
+    );
+
+    fetch_with(&transport)
+        .await
+        .unwrap_or_else(|e| panic!("first fetch: {e}"));
+    assert_eq!(
+        stale_seen.requests().len(),
+        1,
+        "the pinned address is tried first"
+    );
+    assert_eq!(
+        entry_seen.requests().len(),
+        1,
+        "a stale start must fall back to the chain once"
+    );
+    assert_eq!(
+        fresh_seen.requests().len(),
+        1,
+        "the chain's current address serves the extent"
+    );
+
+    // Self-healed: the next extent starts at the current address, with
+    // no chain walk.
+    fetch_with(&transport)
+        .await
+        .unwrap_or_else(|e| panic!("second fetch: {e}"));
+    assert_eq!(stale_seen.requests().len(), 1);
+    assert_eq!(
+        entry_seen.requests().len(),
+        1,
+        "a healed start must not walk the chain again"
+    );
+    assert_eq!(fresh_seen.requests().len(), 2);
+}
+
+/// Only the "no longer served" family triggers the fallback. A transient
+/// server error on the pinned start stays with the retry policy: no
+/// chain walk (it would only hand back the same address), and the
+/// entry site is never contacted.
+#[tokio::test]
+async fn transient_failure_on_pinned_start_does_not_walk_the_chain() {
+    let final_seen = Seen::default();
+    let final_addr = {
+        let seen = final_seen.clone();
+        let app = Router::new().route(
+            "/f.bin",
+            get(move |headers: HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    seen.push(&headers);
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }),
+        );
+        serve(app).await
+    };
+    // The entry site would answer the extent: it must not be asked.
+    let (entry_addr, entry_seen) = spawn().await;
+
+    let err = match fetch_extent(
+        format!("http://{entry_addr}/f.bin"),
+        Some(format!("http://{final_addr}/f.bin")),
+    )
+    .await
+    {
+        Ok(()) => panic!("a transient status on the pinned start must fail the extent"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, HttpError::UnexpectedResponse { status: 500 }),
+        "{err:?}"
+    );
+    assert_eq!(final_seen.requests().len(), 1);
+    assert!(
+        entry_seen.requests().is_empty(),
+        "a transient status must not send the start hop through the chain"
+    );
 }

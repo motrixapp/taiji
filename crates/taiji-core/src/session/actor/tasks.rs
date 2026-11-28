@@ -392,6 +392,15 @@ impl SessionActor {
                         let _ = notice_tx.try_send(TaskNotice::SeedingStarted { gid });
                     }
                 });
+                // Seeding relay (no completion edge): an engine that
+                // starts already complete reports the seeding entry
+                // through here — the same notice, so a task activated on
+                // the download side with its selection already on disk
+                // moves to the seed pool instead of sitting in it.
+                let seed_notice_tx = self.events.clone();
+                let seeding_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = seed_notice_tx.try_send(TaskNotice::SeedingStarted { gid });
+                });
                 let files = config.layout.files();
                 let num_files = files.iter().filter(|f| !f.padding).count();
                 let first_filename = files
@@ -405,7 +414,8 @@ impl SessionActor {
                 let hook = Arc::new(
                     HookRunner::new(Arc::clone(&hook_set), gid, num_files, first_filename)
                         .with_notify(notify)
-                        .with_recovery_notify(Arc::clone(&recovery_relay)),
+                        .with_recovery_notify(Arc::clone(&recovery_relay))
+                        .with_seeding_notify(seeding_notify),
                 );
                 config.hook = Some(Arc::clone(&hook));
                 // Inject the session metrics counter face (the data source
@@ -446,7 +456,34 @@ impl SessionActor {
                 // becomes one face per expanded endpoint; empty = the
                 // standing single-wildcard listen shape, zero change.
                 config.listen_interfaces = self.global.listen_interfaces.clone();
-                config.initial_selection = selected_files.clone();
+                // The file policy of this activation, resolved once. The
+                // engine starts on its selection: a task whose selected
+                // files are already on disk then resumes as complete.
+                // Started without the selection, it would be narrowed
+                // onto them by the push below — which reads as a
+                // completion edge, trigger included, on every activation
+                // (the shape of rows whose skip lives only in their
+                // priorities).
+                let has_legacy_skip = selected_files.is_none()
+                    && file_priorities
+                        .as_deref()
+                        .is_some_and(|p| p.iter().any(|&(_, q)| q == -1));
+                let (eng_sel, eng_prio) = if has_legacy_skip {
+                    let normalized = super::file_policy::FilePolicy::from_job(
+                        real_file_count,
+                        None,
+                        file_priorities.as_deref(),
+                    );
+                    (normalized.engine_selection(), normalized.engine_priority())
+                } else {
+                    let sel: Option<Arc<[u32]>> = selected_files.as_deref().map(Arc::from);
+                    let prio: Arc<[(u32, i8)]> = file_priorities
+                        .as_deref()
+                        .map(Arc::from)
+                        .unwrap_or_else(|| Arc::from(&[][..]));
+                    (sel, prio)
+                };
+                config.initial_selection = eng_sel.as_deref().map(<[u32]>::to_vec);
                 let (engine, join) = DownloadEngine::spawn_controlled(
                     config,
                     TrackerWireConfig {
@@ -494,25 +531,6 @@ impl SessionActor {
                 // 原子文件策略下发：合并选择掩码与多级优先级为单条 `SetFilePolicy` 命令，
                 // 避免激活窗口期出现仅选中未应用优先级的中间态；同时保持非法/越界配置显式报错转入 Error 态。
                 if selected_files.is_some() || file_priorities.is_some() {
-                    let has_legacy_skip = selected_files.is_none()
-                        && file_priorities
-                            .as_deref()
-                            .is_some_and(|p| p.iter().any(|&(_, q)| q == -1));
-                    let (eng_sel, eng_prio) = if has_legacy_skip {
-                        let normalized = super::file_policy::FilePolicy::from_job(
-                            real_file_count,
-                            None,
-                            file_priorities.as_deref(),
-                        );
-                        (normalized.engine_selection(), normalized.engine_priority())
-                    } else {
-                        let sel: Option<Arc<[u32]>> = selected_files.as_deref().map(Arc::from);
-                        let prio: Arc<[(u32, i8)]> = file_priorities
-                            .as_deref()
-                            .map(Arc::from)
-                            .unwrap_or_else(|| Arc::from(&[][..]));
-                        (sel, prio)
-                    };
                     if let Err(e) = engine.set_file_policy(eng_sel, eng_prio).await {
                         warn!(target: "taiji::core::session", gid = %gid, %e,
                             "file policy rejected; task recorded as error");
@@ -663,13 +681,21 @@ impl SessionActor {
                         let _ = notice_tx.try_send(TaskNotice::SeedingStarted { gid });
                     }
                 });
+                // Seeding relay (no completion edge) — the same mount as
+                // the Torrent branch; the upgraded engine reports through
+                // this same instance.
+                let seed_notice_tx = self.events.clone();
+                let seeding_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    let _ = seed_notice_tx.try_send(TaskNotice::SeedingStarted { gid });
+                });
                 // The upgraded engine may lack layers (v2 metadata can have
                 // no piece layers) — the recovery event relay mounts in the
                 // same slot (same as the torrent path).
                 let hook = Arc::new(
                     HookRunner::new(Arc::clone(&mj.hooks), gid, 0, String::new())
                         .with_notify(notify)
-                        .with_recovery_notify(Arc::clone(&recovery_relay)),
+                        .with_recovery_notify(Arc::clone(&recovery_relay))
+                        .with_seeding_notify(seeding_notify),
                 );
                 // RunningTask and MagnetTaskConfig share the same runner
                 // instance.

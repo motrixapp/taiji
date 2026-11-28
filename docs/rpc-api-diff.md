@@ -137,7 +137,8 @@ Native magnet selection adds `taiji.getTorrentMetadata` and `taiji.confirmTorren
   while running, `OptionHandlerFactory.cc`); taiji accepts the same semantic bits
   (addTorrent / addUri(magnet) options / changeOption Reserved(Paused); the internal
   data surface is uniformly 0-based `config_json.selected_files`, sharing the magnet
-  `so=` persistence channel and the engine consumption point `SetFileSelection`);
+  `so=` persistence channel and the engine consumption point, the selection
+  half of `SetFilePolicy`);
   three tightenings declared explicitly: (1) an invalid value for the known key is
   rejected wholesale with `taiji.option.invalid` — empty strings / empty items /
   containing 0 / out of domain / duplicates / out of order / overlapping or inverted
@@ -320,7 +321,7 @@ Native magnet selection adds `taiji.getTorrentMetadata` and `taiji.confirmTorren
   projection surfaces: (1) http(s) `.torrent` URL tasks of addUri accept
   `select-file` on the same surface (add-surface syntax validation identical to the
   magnet arm; the fetch-upgrade product `TorrentJob.selected_files` is passed
-  through from the same source and projected as a mask via `SetFileSelection` at
+  through from the same source and projected as a mask via `SetFilePolicy` at
   activation — the same rule as aria2's addUri `.torrent` surface in
   `download_helper.cc`); (2) out-of-range handling in two stages — in the reference,
   an out-of-range index silently matches nothing when applied to FileEntry
@@ -853,8 +854,11 @@ differences all fall under the following entries:
   (enabled for single-source tasks) — **each block no longer re-walks the redirect
   chain** (saving one origin round trip per block + sparing each worker one origin
   keep-alive/TLS connection; the "2 sockets per data connection" shape is thereby
-  eliminated). A transport error at jump-off falls back to re-resolving the
-  original chain (mirror rotation / invalidation self-healing); at a
+  eliminated). A transport error at jump-off — or a 403/404/410 saying the
+  pinned address is no longer served (an expired signed URL, a rotated or
+  removed object; transient statuses stay with the retry policy) — falls back
+  to re-resolving the original chain (mirror rotation / invalidation
+  self-healing); at a
   jump-off whose origin differs from the source entry every credential class is
   stripped — credential headers, preset Basic, explicit cookie pairs and the 401
   challenge answer, the same cross-host rule as the manual redirect loop (a 302

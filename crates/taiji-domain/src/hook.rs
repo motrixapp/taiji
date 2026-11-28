@@ -270,6 +270,14 @@ pub struct HookRunner {
     /// [`crate::recovery::RecoveryNotice`], stamped by the session-side
     /// closure into the extension event bus).
     recovery_notify: Option<Arc<dyn Fn(crate::recovery::RecoveryNotice) + Send + Sync>>,
+    /// Seeding relay slot (optional; mounted via `with_seeding_notify`).
+    /// The engine's return seam for a download that starts already
+    /// complete and enters seeding without a completion edge (a restart,
+    /// or an activation whose selection is already on disk): a pure
+    /// notification — it triggers no user hook command and publishes no
+    /// event (not hook semantics, like the recovery relay); the
+    /// session-side closure routes the pool transfer.
+    seeding_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl std::fmt::Debug for HookRunner {
@@ -280,6 +288,7 @@ impl std::fmt::Debug for HookRunner {
             .field("ctx", &*ctx)
             .field("has_notify", &self.notify.is_some())
             .field("has_recovery_notify", &self.recovery_notify.is_some())
+            .field("has_seeding_notify", &self.seeding_notify.is_some())
             .finish()
     }
 }
@@ -300,6 +309,7 @@ impl HookRunner {
             }),
             notify: None,
             recovery_notify: None,
+            seeding_notify: None,
         }
     }
 
@@ -327,6 +337,23 @@ impl HookRunner {
     pub fn notify_recovery(&self, notice: crate::recovery::RecoveryNotice) {
         if let Some(notify) = &self.recovery_notify {
             notify(notice);
+        }
+    }
+
+    /// Mounts the seeding relay (builder form — existing call sites
+    /// untouched).
+    pub fn with_seeding_notify(mut self, notify: Arc<dyn Fn() + Send + Sync>) -> HookRunner {
+        self.seeding_notify = Some(notify);
+        self
+    }
+
+    /// Seeding relay: the engine entered seeding on a download that was
+    /// already complete when it started — no completion edge, so
+    /// [`HookRunner::fire`] stays out of it. With no relay mounted =
+    /// no-op (CLI direct runs / test assemblies).
+    pub fn notify_seeding_started(&self) {
+        if let Some(notify) = &self.seeding_notify {
+            notify();
         }
     }
 

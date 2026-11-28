@@ -117,7 +117,8 @@
   INITIAL + 保留期可变位，运行中不可改，`OptionHandlerFactory.cc`）；
   taiji 接受同一语义位（addTorrent / addUri（magnet） 选项 / changeOption
   Reserved（Paused）；内部数据面统一 0 起的 `config_json.selected_files`，
-  与 magnet `so=` 共享持久化通道与引擎消费点 `SetFileSelection`）；显式
+  与 magnet `so=` 共享持久化通道与引擎消费点，即 `SetFilePolicy` 的
+  选择面）；显式
   声明三处收紧：（1） 已知键的非法值被整体拒绝 `taiji.option.invalid` ——
   空串/空段/含 0/越域/重复/失序/区间重叠或倒置/非十进制（the fork 只对
   非数值与不完整区间报错；重复与失序经 `SegList::normalize` 吸收，越界
@@ -264,7 +265,7 @@
   对活动任务与非 BT 任务 changeOption = 显式拒绝）。本条目补全执行/
   持久化/投影三面：（1） addUri 的 http（s） `.torrent` URL 任务在同一面
   接受 `select-file`（添加面语法校验与 magnet 臂相同；抓取升级产物
-  `TorrentJob.selected_files` 自同源透传，激活时经 `SetFileSelection`
+  `TorrentJob.selected_files` 自同源透传，激活时经 `SetFilePolicy`
   投影为掩码 —— 与 aria2 在 `download_helper.cc` 的 addUri `.torrent`
   面同规则）；（2） 越界处理两段式 —— 参考实现中，越界索引应用到
   FileEntry 时静默无匹配（download_helper.cc），changeOption 消费面只
@@ -671,7 +672,9 @@
   URI 缓存语义）：探测期收敛出的重定向终 URL 被下载数据面 Range 请求
   直接复用（单源任务启用）—— **每个块不再重走重定向链**（每块省一次
   源站往返 + 每个工作线程省一条源站 keep-alive/TLS 连接；"每数据连接
-  2 个 socket" 的形态由此消除）。跳转点传输错误回退到重新解析原链
+  2 个 socket" 的形态由此消除）。跳转点传输错误——或 403/404/410 表明
+  钉住的地址已不再提供（过期的签名 URL、被轮换或删除的对象；瞬态状态
+  仍归重试策略）——回退到重新解析原链
   （镜像轮换/失效自愈）；跳转点与源条目源不同时，全部凭据类别一并
   剥离 —— 凭据头、预置 Basic、显式 cookie 对与 401 挑战应答，与手工
   重定向循环同一条跨主机规则（302 跨主机本就不携带 Authorization /

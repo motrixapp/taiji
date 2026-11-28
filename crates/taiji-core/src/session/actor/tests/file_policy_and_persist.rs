@@ -1379,3 +1379,320 @@ async fn active_task_persist_failure_leaves_running_task_and_mirror_intact() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&db);
 }
+
+/// Skipping the last unfinished file of an active task is a completion
+/// edge and must take the same road as the last written piece: the
+/// engine enters seeding and notifies the session, which moves the task
+/// to the seed pool and releases the download slot. Before the fix the
+/// policy arm only reset completion when the selection was not done; a
+/// selection that was already complete left the engine to the loop-top
+/// resume branch, which enters seeding silently — no `BtComplete`, so
+/// the task sat in the download pool for good.
+#[tokio::test]
+async fn skipping_the_last_unfinished_file_completes_the_task() {
+    let db = tmp_db("fp-skip-last");
+    let dir = temp_dir("fp-skip-last");
+    let name = "fp-skip-last";
+    let piece = 16384usize;
+    let bytes = build_custom_v1_torrent(
+        &dead_tracker(),
+        name,
+        piece,
+        &[
+            ("a.bin", piece, false),
+            ("b.bin", piece, false),
+            ("c.bin", piece, false),
+        ],
+    );
+    // a and b carry their real content, c is a hole (zero bytes).
+    let content = |idx: usize| {
+        let seed = (idx as u8).wrapping_mul(17).wrapping_add(1);
+        (0..piece)
+            .map(|i| (i as u8).wrapping_add(seed))
+            .collect::<Vec<u8>>()
+    };
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("task dir: {e}"));
+    std::fs::write(root.join("a.bin"), content(0)).unwrap_or_else(|e| panic!("a: {e}"));
+    std::fs::write(root.join("b.bin"), content(1)).unwrap_or_else(|e| panic!("b: {e}"));
+    std::fs::write(root.join("c.bin"), vec![0u8; piece]).unwrap_or_else(|e| panic!("c: {e}"));
+
+    let (writer, wjoin) = ok(PersistWriter::spawn(db.clone()).await, "spawn writer");
+    let (handle, join) = SessionActor::spawn_with_persist(
+        SessionOptions {
+            global: GlobalOptions {
+                dir: dir.clone(),
+                enable_dht: false,
+                enable_dht6: false,
+                ..Default::default()
+            },
+        },
+        Some(writer.clone()),
+    );
+    let mut rx = handle.subscribe_events();
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddTorrent {
+                torrent: bytes,
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let gid_hex = gid.to_string();
+    // Running with no peers around; the recheck measures the payload.
+    wait_until(async || num_active(&handle).await == 1).await;
+    ok(
+        call(
+            &handle,
+            SessionCommand::ForceRecheck {
+                gid: gid_hex.clone(),
+            },
+        )
+        .await,
+        "forceRecheck",
+    );
+    // The measured hole — pieces a and b kept, c missing — sends the
+    // task back to the download side: active, waiting for c.
+    wait_until(async || {
+        matches!(
+            writer.load_torrent_progress(&gid_hex).await,
+            Ok(Some(ref row)) if row.v1_bitfield == Some(vec![0b1100_0000])
+        ) && num_active(&handle).await == 1
+    })
+    .await;
+
+    // Skip c: the selected set (a, b) is already complete.
+    ok(
+        call(
+            &handle,
+            SessionCommand::SetFilePriority {
+                gid: gid_hex.clone(),
+                pairs: vec![(3, -1)],
+            },
+        )
+        .await,
+        "setFilePriority([(3, -1)])",
+    );
+
+    let kinds = kinds_until(&mut rx, gid, |k| k.contains(&EventKind::BtComplete)).await;
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| **k == EventKind::BtComplete)
+            .count(),
+        1,
+        "the completion edge notifies the session exactly once: {kinds:?}"
+    );
+    // The session followed: seeding residence (tellActive-visible, the
+    // download slot released) and the seeding row.
+    wait_until(async || {
+        active_gids_of(&handle).await.contains(&gid) && num_active(&handle).await == 0
+    })
+    .await;
+    wait_until(async || read_row_state(&db, &gid_hex) == "seeding").await;
+    // Settled: still one completion notification, no second one from a
+    // later pass over the completed selection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let later: Vec<EventKind> = drain_events(&mut rx)
+        .into_iter()
+        .filter(|e| e.gid == gid)
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        !later.contains(&EventKind::BtComplete),
+        "a completed selection must not notify twice: {later:?}"
+    );
+
+    // The same end state must hold when the task comes back from the
+    // download side. A forceRecheck measures the whole torrent — still
+    // short of c — so the task requeues and is activated there with its
+    // selection already on disk. The engine starts complete and has to
+    // report the seeding entry; left silent, the task sat in the
+    // download pool again.
+    ok(
+        call(
+            &handle,
+            SessionCommand::ForceRecheck {
+                gid: gid_hex.clone(),
+            },
+        )
+        .await,
+        "forceRecheck (seeding task)",
+    );
+    // The re-activation from the download side announces itself.
+    let kinds = kinds_until(&mut rx, gid, |k| k.contains(&EventKind::Start)).await;
+    assert!(
+        !kinds.contains(&EventKind::BtComplete),
+        "a resume must not fire the completion trigger: {kinds:?}"
+    );
+    wait_until(async || {
+        read_row_state(&db, &gid_hex) == "seeding" && num_active(&handle).await == 0
+    })
+    .await;
+    // Settled: still no completion trigger — the recheck road is a
+    // resume, nothing completed now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kinds: Vec<EventKind> = drain_events(&mut rx)
+        .into_iter()
+        .filter(|e| e.gid == gid)
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        !kinds.contains(&EventKind::BtComplete),
+        "a resume must not fire the completion trigger: {kinds:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), wjoin).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+}
+
+/// A restored row whose selection lives only in its `-1` priorities
+/// (rows written before the selection set was kept alongside), with the
+/// selected files already on disk: activation lands the task in the
+/// seed pool as a resume — no completion trigger. Before, the engine
+/// started without a selection and the activation push narrowed it onto
+/// the already-complete set, which is a completion edge on every
+/// activation: `on-bt-download-complete` and the BtComplete event fired
+/// each time such a task started.
+#[tokio::test]
+async fn legacy_skip_row_resumes_into_seeding_without_the_completion_trigger() {
+    use sha1::{Digest as _, Sha1 as _Sha1};
+    let db = tmp_db("fp-legacy-skip");
+    let dir = temp_dir("fp-legacy-skip");
+    let name = "fp-legacy-skip";
+    let piece = 16384usize;
+    let bytes = build_custom_v1_torrent(
+        &dead_tracker(),
+        name,
+        piece,
+        &[
+            ("a.bin", piece, false),
+            ("b.bin", piece, false),
+            ("c.bin", piece, false),
+        ],
+    );
+    let info_hash: [u8; 20] = match bencode::decode(&bytes) {
+        Ok(Value::Dict(top)) => top
+            .iter()
+            .find(|(key, _)| key.as_slice() == b"info")
+            .and_then(|(_, info)| bencode::encode(info).ok())
+            .map(|info| _Sha1::digest(info).into())
+            .unwrap_or_else(|| panic!("info dict")),
+        other => panic!("torrent top level: {other:?}"),
+    };
+    let content = |idx: usize| {
+        let seed = (idx as u8).wrapping_mul(17).wrapping_add(1);
+        (0..piece)
+            .map(|i| (i as u8).wrapping_add(seed))
+            .collect::<Vec<u8>>()
+    };
+    let root = dir.join(name);
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("task dir: {e}"));
+    std::fs::write(root.join("a.bin"), content(0)).unwrap_or_else(|e| panic!("a: {e}"));
+    std::fs::write(root.join("b.bin"), content(1)).unwrap_or_else(|e| panic!("b: {e}"));
+    std::fs::write(root.join("c.bin"), vec![0u8; piece]).unwrap_or_else(|e| panic!("c: {e}"));
+
+    // The row as an earlier version wrote it: no selection set, the skip
+    // expressed as file c's priority; the measured bitmap keeps a and b.
+    let gid_hex = "80000000000000e1".to_string();
+    let (writer, wjoin) = ok(PersistWriter::spawn(db.clone()).await, "spawn writer");
+    let row = StoreTorrentRow {
+        gid: gid_hex.clone(),
+        name: name.into(),
+        state: "queued".into(),
+        queue_pos: 1,
+        dir: dir.display().to_string(),
+        config_json: format!(
+            r#"{{"dir":{:?},"file_priorities":[[2,-1]]}}"#,
+            dir.display().to_string()
+        ),
+        kind: "v1".into(),
+        v1_infohash: Some(info_hash.to_vec()),
+        v2_infohash: None,
+        is_private: false,
+        metadata: Some(bytes),
+        error_code: None,
+        error_msg: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    assert_eq!(
+        ok(writer.upsert_torrent(row, Vec::new()).await, "row"),
+        taiji_store::persist::PersistOutcome::Written
+    );
+    assert_eq!(
+        ok(
+            writer
+                .upsert_torrent_progress(taiji_store::persist::TorrentProgressRow {
+                    gid: gid_hex.clone(),
+                    piece_length: piece as i64,
+                    v1_bitfield: Some(vec![0b1100_0000]),
+                    v2_file_bits: None,
+                    upload_at_startup: 0,
+                    downloaded_total: 0,
+                    uploaded_total: 0,
+                    active_time_s: 0,
+                    seed_time_s: 0,
+                })
+                .await,
+            "progress row"
+        ),
+        taiji_store::persist::PersistOutcome::Written
+    );
+    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), wjoin).await;
+
+    // Restart: bootstrap queues the task and activates it on the
+    // download side (the measured bitmap is short of c).
+    let (writer, wjoin) = ok(PersistWriter::spawn(db.clone()).await, "spawn writer 2");
+    let (handle, join) = SessionActor::spawn_with_persist(
+        SessionOptions {
+            global: GlobalOptions {
+                dir: dir.clone(),
+                enable_dht: false,
+                enable_dht6: false,
+                ..Default::default()
+            },
+        },
+        Some(writer.clone()),
+    );
+    let mut rx = handle.subscribe_events();
+    wait_until(async || {
+        read_row_state(&db, &gid_hex) == "seeding" && num_active(&handle).await == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kinds: Vec<(taiji_domain::gid::Gid, EventKind)> = drain_events(&mut rx)
+        .into_iter()
+        .map(|e| (e.gid, e.kind))
+        .collect();
+    let gid = Gid::from_u64(u64::from_str_radix(&gid_hex, 16).unwrap_or_else(|_| panic!()));
+    let kinds: Vec<EventKind> = kinds
+        .iter()
+        .filter(|(g, _)| *g == gid)
+        .map(|(_, k)| *k)
+        .collect();
+    assert!(kinds.contains(&EventKind::Start), "{kinds:?}");
+    assert!(
+        !kinds.contains(&EventKind::BtComplete),
+        "an activation is a resume, not a completion: {kinds:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = tokio::time::timeout(Duration::from_secs(2), wjoin).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+}

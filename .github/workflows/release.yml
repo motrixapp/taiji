@@ -95,6 +95,12 @@ jobs:
           # annotated tag whose message names the release the way the draft
           # release is titled below. A lightweight tag, or any other message,
           # fails here — before a platform build starts.
+          #
+          # actions/checkout pins the workspace to the tagged commit and, for
+          # an annotated tag, rewrites the local tag ref to that commit: the
+          # tag object itself is never in the workspace. Read it back from
+          # the remote — the copy everyone else fetches too.
+          git fetch --no-tags origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           test "$(git cat-file -t "${GITHUB_REF_NAME}")" = tag
           test "$(git tag -l --format='%(contents:subject)' "${GITHUB_REF_NAME}")" = "taiji ${GITHUB_REF_NAME}"
 

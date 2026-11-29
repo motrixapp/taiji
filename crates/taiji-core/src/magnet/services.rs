@@ -621,6 +621,7 @@ pub(super) fn cached_layers(torrent: &[u8]) -> Vec<([u8; 32], Vec<u8>)> {
 mod tests {
     use super::*;
     use crate::magnet::tests::{metadata_fixture_config, web_mirror_torrent};
+    use taiji_store::persist::PersistObserve;
     fn faces(hash: [u8; 20]) -> Vec<MetaFace> {
         vec![MetaFace {
             index: 0,
@@ -838,106 +839,151 @@ mod tests {
         fut.poll(&mut cx)
     }
 
-    /// The first DHT start must survive its caller being dropped at any
-    /// suspension point (a forceRemove on the first magnet cancels `open`,
-    /// hence `prepare`, mid-start). The start used to suspend in the
-    /// middle twice: on the restore read while already holding the
-    /// runtime's carrier (the bound UDP face), and on the policy round
-    /// trip after the engine was spawned but before its bootstrap loop
-    /// existed. Either way the retry could not resume — the carrier was
-    /// gone, or the start found nothing left to do and still marked the
-    /// family initialized — and the session ran without a bootstrapped
-    /// DHT.
-    ///
-    /// The start now suspends once, on the restore read, before the
-    /// carrier is taken. The loop drops the first caller at that
-    /// suspension (cut 1 — asserted, so the test cannot pass vacuously
-    /// once the suspension is gone) and at every later one, should one
-    /// appear again.
-    #[tokio::test]
-    async fn a_dht_start_interrupted_at_any_suspension_point_runs_to_its_end() {
-        for cut in 1..=6 {
-            // The bootstrap loop's first act is a ping to the entry point.
-            let entry = tokio::net::UdpSocket::bind("127.0.0.1:0")
-                .await
-                .unwrap_or_else(|e| panic!("cut {cut}: entry socket: {e}"));
-            let entry_addr = entry
-                .local_addr()
-                .unwrap_or_else(|e| panic!("cut {cut}: entry address: {e}"));
-            let db = std::env::temp_dir().join(format!(
-                "bh-p38-magnet-dht-cancel-{}-{cut}.sqlite3",
-                std::process::id()
-            ));
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
-            }
-            let (persist, writer) = taiji_store::persist::PersistWriter::spawn(db.clone())
-                .await
-                .unwrap_or_else(|e| panic!("cut {cut}: spawn writer: {e}"));
-            // A persistence handle routes the start's restore read through
-            // the writer thread, so that step really suspends.
-            let services =
-                MagnetServices::with_dns(Some(persist), taiji_io::dns::SharedDns::shared_default());
-            let mut cfg = metadata_fixture_config([1; 20], PathBuf::new());
-            cfg.dht_enabled = true;
-            cfg.dht_entry_point_override = Some(entry_addr.to_string());
-            let preparation = DiscoveryConfig::from(&cfg);
+    /// Holds the persistence writer thread between two jobs. The writer
+    /// answers a job and only then calls its observer, so a job queued
+    /// behind the held one stays unanswered until the gate opens. That
+    /// makes the DHT start's restore read a real suspension point on any
+    /// machine, loaded or idle; left to timing, the writer can answer
+    /// before the reader first polls, and the start never suspends at all.
+    /// Deliberately blocking, against the observer contract; the first
+    /// callback only, so every later job passes straight through.
+    struct WriterGate {
+        entered: AtomicBool,
+        held: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
 
-            // Poll the first caller `cut` times — leaving the task or
-            // thread it waits on time to answer in between — then drop it.
-            // Boxed so that dropping the handle below drops the future
-            // itself (`pin!` would keep it alive to the end of the block).
-            let mut first = Box::pin(services.prepare(&preparation));
-            let mut outcome = None;
-            let mut parked = false;
-            for _ in 0..cut {
-                match poll_once(first.as_mut()) {
-                    std::task::Poll::Ready(ready) => {
-                        outcome = Some(ready);
-                        parked = false;
-                        break;
-                    }
-                    std::task::Poll::Pending => parked = true,
+    impl WriterGate {
+        fn new() -> Self {
+            WriterGate {
+                entered: AtomicBool::new(false),
+                held: Mutex::new(true),
+                opened: std::sync::Condvar::new(),
+            }
+        }
+
+        fn open(&self) {
+            *crate::lock(&self.held) = false;
+            self.opened.notify_all();
+        }
+    }
+
+    impl PersistObserve for WriterGate {
+        fn observe_commit(&self, _elapsed: Duration) {
+            if !self.entered.swap(true, Ordering::SeqCst) {
+                let mut held = crate::lock(&self.held);
+                while *held {
+                    held = self
+                        .opened
+                        .wait(held)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            drop(first);
-            if cut == 1 {
-                assert!(
-                    parked && outcome.is_none(),
-                    "the first caller must be parked inside the start when it is dropped"
-                );
-            }
-            if let Some(outcome) = outcome {
-                outcome.unwrap_or_else(|e| panic!("cut {cut}: first prepare: {e}"));
-            }
+        }
 
-            services
-                .prepare(&preparation)
-                .await
-                .unwrap_or_else(|e| panic!("cut {cut}: retry: {e}"));
-            {
-                let runtime = services.runtime.get().unwrap_or_else(|| panic!("runtime"));
-                assert!(
-                    crate::lock(&runtime.controls)
-                        .iter()
-                        .any(|(family, _)| *family == DhtFamily::V4),
-                    "cut {cut}: the retry must still start the DHT — an interrupted caller carried the carrier away"
-                );
+        fn set_queue_depth(&self, _depth: u64) {}
+    }
+
+    /// A caller dropped inside the first DHT start (a forceRemove on the
+    /// first magnet cancels `open`, hence `prepare`, mid-start) must not
+    /// cost the runtime its DHT. The start used to take the carrier — the
+    /// bound UDP face — before its first await, the restore read; a caller
+    /// dropped right there carried the carrier away, the retry found
+    /// nothing to start and still marked the family initialized, and the
+    /// session ran without a bootstrapped DHT.
+    ///
+    /// The restore read is now the start's one suspension point and runs
+    /// before the carrier is taken. The writer gate holds that read open,
+    /// so the interruption below is the same on every machine.
+    #[tokio::test]
+    async fn a_dht_start_interrupted_at_the_restore_read_keeps_the_carrier() {
+        // The bootstrap loop's first act is a ping to the entry point.
+        let entry = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("entry socket: {e}"));
+        let entry_addr = entry
+            .local_addr()
+            .unwrap_or_else(|e| panic!("entry address: {e}"));
+        let db = std::env::temp_dir().join(format!(
+            "bh-p38-magnet-dht-cancel-{}.sqlite3",
+            std::process::id()
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        let gate = Arc::new(WriterGate::new());
+        let (persist, writer) = taiji_store::persist::PersistWriter::spawn_with_observer(
+            db.clone(),
+            Some(gate.clone()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("spawn writer: {e}"));
+        // One answered job puts the writer into the gate: from here on it
+        // takes no job until the gate opens. The guard opens it on every
+        // exit, a failed assertion included.
+        persist
+            .load_dht_state("v6")
+            .await
+            .unwrap_or_else(|e| panic!("probe job: {e}"));
+        struct OpenOnDrop(Arc<WriterGate>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.open();
             }
-            let mut buf = [0u8; 64];
-            let reached =
-                tokio::time::timeout(Duration::from_secs(3), entry.recv_from(&mut buf)).await;
+        }
+        let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+
+        let services =
+            MagnetServices::with_dns(Some(persist), taiji_io::dns::SharedDns::shared_default());
+        let mut cfg = metadata_fixture_config([1; 20], PathBuf::new());
+        cfg.dht_enabled = true;
+        cfg.dht_entry_point_override = Some(entry_addr.to_string());
+        let preparation = DiscoveryConfig::from(&cfg);
+
+        // One poll: the start runs up to the restore read and parks there.
+        // Boxed so that dropping the handle drops the future itself
+        // (`pin!` would keep it alive to the end of the block).
+        let mut first = Box::pin(services.prepare(&preparation));
+        assert!(
+            poll_once(first.as_mut()).is_pending(),
+            "the first caller must be parked inside the start when it is dropped"
+        );
+        drop(first);
+        {
+            let runtime = services.runtime.get().unwrap_or_else(|| panic!("runtime"));
             assert!(
-                reached.is_ok(),
-                "cut {cut}: the start must run to its end — the bootstrap loop has to reach the entry point"
+                crate::lock(&runtime.carriers)
+                    .iter()
+                    .any(|(family, _)| *family == DhtFamily::V4),
+                "the carrier must still be in the table — the interrupted caller carried it away"
             );
-            services.shutdown().await;
-            drop(services);
-            let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
-            for suffix in ["", "-wal", "-shm"] {
-                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
-            }
+        }
+
+        gate.open();
+        services
+            .prepare(&preparation)
+            .await
+            .unwrap_or_else(|e| panic!("retry: {e}"));
+        {
+            let runtime = services.runtime.get().unwrap_or_else(|| panic!("runtime"));
+            assert!(
+                crate::lock(&runtime.controls)
+                    .iter()
+                    .any(|(family, _)| *family == DhtFamily::V4),
+                "the retry must still start the DHT"
+            );
+        }
+        let mut buf = [0u8; 64];
+        let reached = tokio::time::timeout(Duration::from_secs(3), entry.recv_from(&mut buf)).await;
+        assert!(
+            reached.is_ok(),
+            "the start must run to its end — the bootstrap loop has to reach the entry point"
+        );
+        services.shutdown().await;
+        drop(services);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
         }
     }
 }

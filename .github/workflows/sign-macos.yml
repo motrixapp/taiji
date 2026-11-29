@@ -71,12 +71,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          # Asset names follow the release naming rule (packaging/README.md):
+          # taiji-<version>-<target>, the version taken from the tag.
+          version="${TAG#v}"
           mkdir -p unsigned && cd unsigned
           gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
-            --pattern 'taiji-sidecar-macos-*.tar.gz'
-          for arch in arm64 x64; do
-            d="taiji-sidecar-macos-${arch}"
+            --pattern "taiji-${version}-*-apple-darwin.tar.gz"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            d="taiji-${version}-${target}"
             t="${d}.tar.gz"
+            test -f "${t}"
             python3 - "$t" "$d" <<'PY'
           import json, os, pathlib, sys, tarfile
           filename, root = sys.argv[1:]
@@ -101,6 +105,8 @@ jobs:
             [[ -n "$codesig_note" ]] || { echo "SHA256SUMS does not cover the binary in ${d}"; exit 1; }
             rm "$t"
           done
+          # Exactly the two macos directories remain, nothing else came down.
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
 
       # actions/upload-artifact v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -116,6 +122,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     environment: macos-release-signing
+    env:
+      TAG: ${{ inputs.release_tag }}
     steps:
       # Deliberately NO checkout: this job builds nothing from source.
       - name: Download the unsigned binaries
@@ -176,8 +184,9 @@ jobs:
       - name: codesign (hardened runtime, secure timestamp)
         run: |
           set -euo pipefail
-          for arch in arm64 x64; do
-            d="taiji-sidecar-macos-${arch}"
+          version="${TAG#v}"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            d="taiji-${version}-${target}"
             # Artifact transfer normalizes loose-file permissions to 0644.
             chmod 0755 "${d}/taiji"
             test -x "${d}/taiji"
@@ -198,14 +207,15 @@ jobs:
           key_file="${KC_DIR}/AuthKey_${API_KEY_ID}.p8"
           printf '%s' "${API_KEY}" | base64 --decode > "${key_file}"
           chmod 600 "${key_file}"
-          for arch in arm64 x64; do
-            d="taiji-sidecar-macos-${arch}"
+          version="${TAG#v}"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            d="taiji-${version}-${target}"
             ditto -c -k --keepParent "${d}/taiji" "${d}/taiji.zip"
             xcrun notarytool submit "${d}/taiji.zip" \
               --key "${key_file}" --key-id "${API_KEY_ID}" \
               --issuer "${API_KEY_ISSUER_ID}" --wait --output-format json \
-              > "${KC_DIR}/notary-${arch}.json"
-            python3 - "${KC_DIR}/notary-${arch}.json" "${d}" <<'PY'
+              > "${KC_DIR}/notary-${target}.json"
+            python3 - "${KC_DIR}/notary-${target}.json" "${d}" <<'PY'
           import hashlib, json, pathlib, sys
           result = json.loads(pathlib.Path(sys.argv[1]).read_text())
           assert result.get('status') == 'Accepted', result
@@ -218,7 +228,9 @@ jobs:
             codesign --verify --strict --verbose=2 "${d}/taiji"
             rm "${d}/taiji.zip"
             (cd "${d}" && shasum -a 256 taiji VERSION.json COPYING THIRD-PARTY-NOTICES.md THIRD-PARTY-LICENSES.txt NOTARIZATION.json > SHA256SUMS)
-            tar -czf "${d}.tar.gz" "./${d}"
+            # Same member layout as the unsigned archive (no "./" prefix):
+            # one top-level directory named like the archive.
+            tar -czf "${d}.tar.gz" "${d}"
           done
 
       - name: Clean up keychain and key material
@@ -240,7 +252,7 @@ jobs:
         if: success()
         with:
           name: signed-macos
-          path: taiji-sidecar-macos-*.tar.gz
+          path: taiji-*-apple-darwin.tar.gz
           retention-days: 3
           if-no-files-found: error
 
@@ -265,6 +277,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft')" = true
-          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
-            taiji-sidecar-macos-arm64.tar.gz taiji-sidecar-macos-x64.tar.gz
+          files=(taiji-"${TAG#v}"-*-apple-darwin.tar.gz)
+          test "${#files[@]}" -eq 2
+          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber "${files[@]}"
           echo "signed assets replaced; the release can be published after inspection"

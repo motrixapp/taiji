@@ -1783,10 +1783,12 @@ URI userinfo > the ftp slot > anonymous/anonymous@. FTP has no proxy face
   (`DECLARED_UNWIRED_OPTION_NAMES`); persistence/bookkeeping stay
   block-aligned.
 - Multi-source: probing is serial in user order; segmentation consumes the
-  multi-source assembly - the source ledger (EWMA weighted share
-  arbitration, demotion after repeated degradation, removal after repeated
-  failures, the all-sources-removed negative close-out) belongs to the
-  coordinator's `spawn_dynamic_multi` (active when sources > 1); per-source
+  multi-source assembly - the source ledger (demotion after repeated
+  degradation, removal after repeated failures, the all-sources-removed
+  negative close-out) belongs to the coordinator's multi-source
+  assemblies, `spawn_dynamic_multi` and (the static plan, without the
+  weighted share arbitration) `spawn_static_multi`, active when
+  sources > 1; per-source
   rates are measured at sink write points (`SourceTaggedSink` attribution).
 - ftp/ftps sources are always accepted: probing =
   `FtpTransport::probe` (SIZE + `REST 0`; SIZE unsupported drops the source
@@ -1794,10 +1796,16 @@ URI userinfo > the ftp slot > anonymous/anonymous@. FTP has no proxy face
   scheme URIs are refused - FTPS is expressed as `ftp://` + `--ftp-ssl`.
   The PASV/EPSV data-connection address check defaults to the SSRF-hardened
   aligned state (`--ftp-pasv-address-check`).
-- renamePending close-out is three-layer (bootstrap replay of done+pending
-  rows, in-session periodic polling, the in-process driver-side journal
-  ledger); `--remote-time` is not replayed on close-out retries (they carry
-  no probe record - an honest gap).
+- HTTP publication is owned by one record in `config_json` with
+  `state=finalizing` ([HTTP publication](../http-publication.md)); a
+  pending rename stored before that (`done` + `rename_pending`, no
+  record) is adopted at bootstrap when the row's own file is on disk
+  (of the recorded length, or the temporary file alone when the row
+  carries no length; a temporary file must not be newer than the row)
+  and no active task uses the output; it is then restored like any
+  other pending publication. `--remote-time` is not replayed on a
+  publication resumed after a restart (it carries no probe record -
+  an honest gap).
 - The cancel path never forces an fsync (1s shutdown budget): the bitmap may
   lag by at most ~2s and refetching unconfirmed blocks is the safe direction
   - prefer under-recording progress to overstating it.

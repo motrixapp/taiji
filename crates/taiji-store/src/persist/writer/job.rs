@@ -305,11 +305,22 @@ pub enum PersistJob {
         gid: String,
         reply: oneshot::Sender<Result<PersistOutcome, StoreError>>,
     },
-    /// Read back terminal done rows (the read face of the renamePending
-    /// startup closure): all rows with state='done'. The rename_pending
-    /// flag inside config_json is interpreted by the caller (the store
-    /// does not interpret payloads).
-    LoadHttpDoneRows {
+    /// Explicit terminal exit with a replacement payload (the startup
+    /// adoption of a pre-publication pending-rename row): the terminal
+    /// row takes the given non-terminal state and config payload in one
+    /// transaction. Hit = `Written`; missing row/non-terminal =
+    /// `SkippedUnchanged` (idempotent).
+    ReopenHttpTaskWith {
+        gid: String,
+        state: String,
+        config_json: String,
+        reply: oneshot::Sender<Result<PersistOutcome, StoreError>>,
+    },
+    /// Read back `done` rows whose config payload carries the literal
+    /// `"rename_pending":true` pair (the read face of the startup
+    /// adoption). The payload is matched as text, not interpreted — the
+    /// caller parses it and decides.
+    LoadHttpPendingRenameRows {
         reply: oneshot::Sender<Result<Vec<HttpTaskRow>, StoreError>>,
     },
     /// Single-row read (any state; the row-fact source for the

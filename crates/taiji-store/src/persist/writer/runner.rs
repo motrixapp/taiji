@@ -22,8 +22,8 @@ use super::write_cookie::{
 };
 use super::write_dht::{load_dht_state, upsert_dht_state};
 use super::write_http::{
-    delete_http_task, load_http_done_rows, load_http_task, load_http_tasks_at_startup,
-    reopen_http_task, upsert_http_task,
+    delete_http_task, load_http_pending_rename_rows, load_http_task, load_http_tasks_at_startup,
+    reopen_http_task, reopen_http_task_with, upsert_http_task,
 };
 use super::write_ipguard::{
     delete_peer_ban, load_active_peer_bans, load_ipfilter, replace_ipfilter, upsert_peer_ban,
@@ -313,8 +313,21 @@ fn writer_loop(
                 }
                 let _ = reply.send(outcome);
             }
-            PersistJob::LoadHttpDoneRows { reply } => {
-                let _ = reply.send(load_http_done_rows(&conn));
+            PersistJob::ReopenHttpTaskWith {
+                gid,
+                state,
+                config_json,
+                reply,
+            } => {
+                let outcome = reopen_http_task_with(&mut conn, &gid, &state, &config_json);
+                if matches!(&outcome, Ok(PersistOutcome::Written)) {
+                    debug!(target: "taiji::store::persist", gid = %gid, %state,
+                        "http task terminal row reopened with a replacement payload");
+                }
+                let _ = reply.send(outcome);
+            }
+            PersistJob::LoadHttpPendingRenameRows { reply } => {
+                let _ = reply.send(load_http_pending_rename_rows(&conn));
             }
             PersistJob::LoadHttpTask { gid, reply } => {
                 let _ = reply.send(load_http_task(&conn, &gid));

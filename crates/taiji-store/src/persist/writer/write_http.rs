@@ -330,19 +330,78 @@ pub(super) fn reopen_http_task(
     }
 }
 
-/// Read back terminal done rows (the "DB as journal" read face of the
-/// renamePending startup closure): all rows with state='done'
-/// (queue_pos, created_at, gid order). The rename_pending flag lives in
-/// config_json — the store does not interpret payloads; filtering
-/// belongs to the caller (mirrored by [`HttpPersistConfig`] parsing on
-/// the core side).
-pub(super) fn load_http_done_rows(conn: &Connection) -> Result<Vec<HttpTaskRow>, StoreError> {
+/// Explicit terminal exit with a replacement payload (the startup
+/// adoption of a pre-publication pending-rename row): in one transaction
+/// a terminal row takes the caller's non-terminal state and config
+/// payload — error fields cleared, every other column kept. The record
+/// and the state that puts the row back on the startup read land
+/// together, so a crash can never leave a reopened row whose rename
+/// nobody owns. Hit = `Written`; a missing or non-terminal row =
+/// `SkippedUnchanged` (idempotent).
+pub(super) fn reopen_http_task_with(
+    conn: &mut Connection,
+    gid: &str,
+    state: &str,
+    config_json: &str,
+) -> Result<PersistOutcome, StoreError> {
+    let phase = super::validate_task_state(state, TaskFamily::Http, "http_task")?;
+    if phase.is_terminal() {
+        return Err(StoreError::Internal(format!(
+            "http_task row state {state:?} is terminal; a terminal exit needs a non-terminal state"
+        )));
+    }
+    let terminal_states = TaskPhase::terminal_words();
+    let placeholders = terminal_states
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tx = conn.transaction()?;
+    // Bind order: ?1 gid, ?2 the target state, ?3 the config payload,
+    // ?4 updated_at, ?5.. the terminal words (mixed str/i64 binds — the
+    // same slice shape `params!` builds).
+    let updated_at = now_epoch_secs();
+    let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&gid, &state, &config_json, &updated_at];
+    for word in &terminal_states {
+        binds.push(word);
+    }
+    let reopened = tx.execute(
+        &format!(
+            "UPDATE http_task SET state = ?2, config_json = ?3, error_code = NULL,
+             error_msg = NULL, updated_at = ?4
+             WHERE gid = ?1 AND state IN ({placeholders})"
+        ),
+        binds.as_slice(),
+    )?;
+    tx.commit()?;
+    if reopened > 0 {
+        Ok(PersistOutcome::Written)
+    } else {
+        Ok(PersistOutcome::SkippedUnchanged)
+    }
+}
+
+/// Read back the pending-rename rows of the pre-publication format (the
+/// "DB as journal" read face of the startup adoption): `done` rows whose
+/// config payload still carries the literal `"rename_pending":true` pair
+/// (queue_pos, created_at, gid order). The payload is matched as text,
+/// not interpreted — the caller parses it and decides. A current-format
+/// row is `finalizing` while its rename is pending, so only the old
+/// shape reaches this face; the prefilter keeps the stopped-task history
+/// off the sweep.
+pub(super) fn load_http_pending_rename_rows(
+    conn: &Connection,
+) -> Result<Vec<HttpTaskRow>, StoreError> {
     let sql = format!(
-        "SELECT {HTTP_TASK_READ_COLS} FROM http_task WHERE state = 'done'
+        "SELECT {HTTP_TASK_READ_COLS} FROM http_task
+         WHERE state = ?1 AND instr(config_json, ?2) > 0
          ORDER BY queue_pos, created_at, gid"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], read_http_task_row)?;
+    let rows = stmt.query_map(
+        params![TaskPhase::Done.as_v1_str(), r#""rename_pending":true"#],
+        read_http_task_row,
+    )?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)
 }
@@ -1105,19 +1164,110 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Terminal done-row read face (the "DB as journal" read face of the
-    /// renamePending startup closure): only state='done' rows; the
-    /// single-row read face (any state) returns the row + the cookie
-    /// set, missing row = None.
+    /// Terminal exit with a replacement payload (the startup adoption of
+    /// a pre-publication pending-rename row): a terminal row takes the
+    /// given non-terminal state and config payload in one write — error
+    /// fields cleared, every other column kept; a non-terminal or missing
+    /// row = idempotent skip; a terminal or unknown target state is an
+    /// explicit error that touches nothing.
     #[test]
-    fn http_task_done_rows_and_single_row_read_faces() {
+    fn http_task_reopen_with_payload_replaces_state_and_config_once() {
+        let path = tmp_db("reopen-with");
+        let mut conn = ok(open_and_migrate(&path), "open");
+        let gid = "8000000000000272";
+        let mut done = row(gid, "done", 262_144);
+        done.config_json = r#"{"rename_pending":true}"#.into();
+        // Seeded with the error fields set, so "cleared" below is a real
+        // change and not the fixture's default.
+        done.error_code = Some("stale".into());
+        done.error_msg = Some("stale".into());
+        assert_eq!(
+            ok(upsert_http_task(&mut conn, &done), "seed done"),
+            PersistOutcome::Written
+        );
+        // The plain upsert cannot leave the terminal state (the
+        // terminal-degrade guard) — the adoption needs the explicit exit.
+        let mut adopted = done.clone();
+        adopted.state = "finalizing".into();
+        adopted.config_json = r#"{"rename_pending":true,"publication":{"gid":"x"}}"#.into();
+        assert_eq!(
+            ok(upsert_http_task(&mut conn, &adopted), "guarded upsert"),
+            PersistOutcome::SkippedUnchanged
+        );
+        let payload = r#"{"rename_pending":true,"publication":{"phase":"publishing"}}"#;
+        assert_eq!(
+            ok(
+                reopen_http_task_with(&mut conn, gid, "finalizing", payload),
+                "adopt"
+            ),
+            PersistOutcome::Written
+        );
+        let loaded = ok(load_http_task(&conn, gid), "read back");
+        let loaded = match loaded {
+            Some(s) => s.row,
+            None => panic!("row must exist"),
+        };
+        assert_eq!(loaded.state, "finalizing");
+        assert_eq!(loaded.config_json, payload, "the payload landed whole");
+        assert_eq!(loaded.error_code, None, "error code cleared");
+        assert_eq!(loaded.error_msg, None, "error message cleared");
+        assert_eq!(loaded.total_done, 262_144, "progress retained");
+        assert_eq!(
+            loaded.validator_digest,
+            Some(vec![0x77; 32]),
+            "digest retained"
+        );
+        assert_eq!(loaded.created_at, 1_700_000_000, "created_at retained");
+        // The row is non-terminal now: a terminal target and an unknown
+        // word are refused without touching it, and the exit itself is
+        // an idempotent skip.
+        assert!(reopen_http_task_with(&mut conn, gid, "done", "{}").is_err());
+        assert!(reopen_http_task_with(&mut conn, gid, "Finished", "{}").is_err());
+        assert_eq!(
+            ok(
+                reopen_http_task_with(&mut conn, gid, "queued", "{}"),
+                "reopen non-terminal"
+            ),
+            PersistOutcome::SkippedUnchanged
+        );
+        let loaded = ok(load_http_task(&conn, gid), "read back").unwrap_or_else(|| panic!("row"));
+        assert_eq!(
+            loaded.row.config_json, payload,
+            "a refused exit writes nothing"
+        );
+        assert_eq!(
+            ok(
+                reopen_http_task_with(&mut conn, "8000000000000999", "queued", "{}"),
+                "reopen missing"
+            ),
+            PersistOutcome::SkippedUnchanged
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Pending-rename row read face (the "DB as journal" read face of
+    /// the startup adoption): only `done` rows whose payload carries the
+    /// literal `"rename_pending":true` pair — an ordinary done row, an
+    /// active row and a current-format pending row (`finalizing`) all
+    /// stay off the sweep; the single-row read face (any state) returns
+    /// the row + the cookie set, missing row = None.
+    #[test]
+    fn http_task_pending_rename_rows_and_single_row_read_faces() {
         let path = tmp_db("done-read");
         let mut conn = ok(open_and_migrate(&path), "open");
-        let done_gid = "8000000000000260";
+        let pending_gid = "8000000000000260";
         let active_gid = "8000000000000261";
+        let mut pending = row(pending_gid, "done", 4096);
+        pending.config_json = r#"{"incomplete_suffix":".part","rename_pending":true}"#.into();
+        ok(upsert_http_task(&mut conn, &pending), "pending row");
+        let mut settled = row("8000000000000262", "done", 4096);
+        settled.config_json = r#"{"rename_pending":false}"#.into();
+        ok(upsert_http_task(&mut conn, &settled), "settled done row");
+        let mut current = row("8000000000000263", "finalizing", 4096);
+        current.config_json = r#"{"rename_pending":true}"#.into();
         ok(
-            upsert_http_task(&mut conn, &row(done_gid, "done", 4096)),
-            "done row",
+            upsert_http_task(&mut conn, &current),
+            "current-format pending row",
         );
         ok(
             upsert_http_task(&mut conn, &row(active_gid, "downloading", 0)),
@@ -1132,11 +1282,15 @@ mod tests {
             ),
             "active cookies",
         );
-        let done = ok(load_http_done_rows(&conn), "done rows");
+        let done = ok(load_http_pending_rename_rows(&conn), "pending rows");
         assert_eq!(
             done.iter().map(|r| r.gid.as_str()).collect::<Vec<_>>(),
-            vec![done_gid],
-            "only done rows returned"
+            vec![pending_gid],
+            "only the pre-publication pending-rename rows returned"
+        );
+        assert_eq!(
+            done[0].config_json, pending.config_json,
+            "the payload comes back verbatim for the caller to parse"
         );
         // Single-row read face: the cookie set rides along
         // (primary-key order); missing row = None.

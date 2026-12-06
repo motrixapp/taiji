@@ -11,7 +11,9 @@
 //! Stealing is granted only on byte-level heartbeat stall evidence
 //! re-verified at this single point. Dynamic mode adds EWMA-weighted
 //! share arbitration, source demotion/removal with failover, and an AIMD
-//! connection controller; static mode assembles none of these.
+//! connection controller; static mode assembles none of these except the
+//! source ledger of a multi-source task ([`spawn_static_multi`]) — the
+//! rule that ends a task whose sources all failed.
 //!
 //! Upstream anchor mapping: docs/design/http.md
 //!
@@ -514,8 +516,9 @@ pub fn spawn(
     // scheduling capability; static is the control baseline), so the stall
     // window placeholder is zero (clamped to a floor in spawn_plan; used in
     // no decision). Likewise no AIMD (connection-count adaptation is a
-    // dynamic capability) and no source ledger (multi-source management is
-    // a dynamic capability).
+    // dynamic capability) and no source ledger — a single source has
+    // nothing for one to decide ([`spawn_static_multi`] adds the ledger of
+    // a multi-source task).
     spawn_plan(
         gid,
         grid,
@@ -526,6 +529,38 @@ pub fn spawn(
         None,
         SourceRateBook::new(),
         None,
+    )
+}
+
+/// Assemble a multi-source ExtentCoordinator actor (static mode +
+/// source-set management): `source_count` as in [`spawn_dynamic_multi`].
+/// The plan stays the static one — one shared extent queue, so an
+/// abandoned extent returns to its head and a surviving source's workers
+/// take it. What the ledger adds is the terminal rule: extent failures
+/// count by windowed failure rate (see [`crate::sources`]), a source is
+/// removed at five, and with every source removed and work remaining
+/// [`CoordinatorHandle::acquire`] answers [`HttpError::NoSource`].
+/// Without it a multi-source static task whose sources all failed had no
+/// terminal state: each worker exited quietly at the failure cap and the
+/// supervisor refilled the slot with a fresh budget.
+pub fn spawn_static_multi(
+    gid: &str,
+    grid: BlockGrid,
+    plan: StaticPlan,
+    sink: Arc<dyn SegmentSink>,
+    workers: usize,
+    source_count: u32,
+) -> (CoordinatorHandle, JoinHandle<Result<(), HttpError>>) {
+    spawn_plan(
+        gid,
+        grid,
+        PlanSource::Static(plan),
+        sink,
+        workers,
+        Duration::ZERO,
+        None,
+        SourceRateBook::new(),
+        Some(crate::sources::SourceBook::new(source_count)),
     )
 }
 
@@ -1630,9 +1665,9 @@ impl ExtentCoordinator {
     }
 
     /// Pool remaining blocks (the "work remaining" domain of the no_source
-    /// decision). Multi-source assembly is dynamic-only; the static face
-    /// approximates with the unallocated extent count (a type-completeness
-    /// defense).
+    /// decision). The static face answers with the unallocated extent
+    /// count — an extent is at least one block, and the decision only asks
+    /// whether anything is left.
     fn pool_remaining_blocks(&self) -> u64 {
         match &self.plan {
             PlanSource::Dynamic(plan) => plan.remaining_blocks(),
@@ -4011,6 +4046,98 @@ mod tests {
                 .unwrap_or_else(|e| panic!("acquire: {e}"))
                 .is_some(),
             "no demotion/removal — the allocation face is unaffected"
+        );
+        drop(handle);
+        actor
+            .await
+            .unwrap_or_else(|e| panic!("actor join: {e}"))
+            .unwrap_or_else(|e| panic!("actor: {e}"));
+    }
+
+    async fn abandon_one(handle: &CoordinatorHandle, source: u32) {
+        let a = handle
+            .acquire(source)
+            .await
+            .unwrap_or_else(|e| panic!("acquire: {e}"))
+            .unwrap_or_else(|| panic!("alloc for source {source}"));
+        handle
+            .abandon(a)
+            .await
+            .unwrap_or_else(|e| panic!("abandon: {e}"));
+    }
+
+    /// Static multi-source assembly carries the ledger — the terminal
+    /// rule of a task whose sources all fail — on the static plan: each
+    /// current-owner Abandon counts, the 3rd demotes, the 5th removes
+    /// (that source's Acquire closes out None while the surviving source
+    /// still allocates from the shared queue, which holds the abandoned
+    /// extents); with both sources removed and extents remaining ->
+    /// `taiji.http.no_source`.
+    #[tokio::test]
+    async fn static_multi_source_removes_failed_sources_and_ends_in_no_source() {
+        let bs = MIN_BLOCK_SIZE;
+        let grid = BlockGrid::new(bs, 6 * bs).unwrap_or_else(|e| panic!("grid: {e}"));
+        let cfg = SchedulerConfig {
+            block_size: bs,
+            split: 2,
+            min_split_size: bs,
+            ..SchedulerConfig::default()
+        };
+        let plan = StaticPlan::build(6 * bs, &cfg).unwrap_or_else(|e| panic!("plan: {e}"));
+        let sink = Arc::new(RecordingSink::new(false));
+        let (handle, actor) = spawn_static_multi(
+            "8000000000002410",
+            grid,
+            plan,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+            2,
+            2,
+        );
+
+        for _ in 0..4 {
+            abandon_one(&handle, 1).await;
+        }
+        assert_eq!(
+            source_states(&handle).await,
+            vec![
+                (0, crate::sources::SourceState::Active, 0),
+                (1, crate::sources::SourceState::Demoted, 4)
+            ],
+            "the static plan keeps the ledger's demotion thresholds"
+        );
+        abandon_one(&handle, 1).await;
+        assert_eq!(
+            source_states(&handle).await[1],
+            (1, crate::sources::SourceState::Removed, 5),
+            "the 5th failure removes"
+        );
+        assert!(
+            handle
+                .acquire(1)
+                .await
+                .unwrap_or_else(|e| panic!("acquire: {e}"))
+                .is_none(),
+            "a removed source's Acquire closes out"
+        );
+        // The survivor allocates (the abandoned extents are back at the
+        // head of the shared queue), until it is removed too.
+        assert!(
+            handle
+                .acquire(0)
+                .await
+                .unwrap_or_else(|e| panic!("acquire: {e}"))
+                .is_some(),
+            "removal does not affect the survivor"
+        );
+        for _ in 0..5 {
+            abandon_one(&handle, 0).await;
+        }
+        assert!(
+            matches!(
+                handle.acquire(0).await,
+                Err(crate::error::HttpError::NoSource)
+            ),
+            "every source removed with extents remaining: the no_source negative"
         );
         drop(handle);
         actor

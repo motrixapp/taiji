@@ -451,14 +451,14 @@ pub(crate) fn render(
     out.push_str(&snap.holepunch_punch_established_total.to_string());
     out.push('\n');
     out.push_str(
-        "# HELP taiji_holepunch_introducer_hits_total Dial failures with a live PEX introducer whose ask-backoff has elapsed (numerator of the punchable-share ratio).\n\
+        "# HELP taiji_holepunch_introducer_hits_total Dial failures at which a rendezvous was handed to a live PEX introducer that negotiated ut_holepunch (the same events as rendezvous_sent; numerator of the punchable-share ratio).\n\
          # TYPE taiji_holepunch_introducer_hits_total counter\n",
     );
     out.push_str("taiji_holepunch_introducer_hits_total ");
     out.push_str(&snap.holepunch_introducer_hits_total.to_string());
     out.push('\n');
     out.push_str(
-        "# HELP taiji_holepunch_no_introducer_total Dial failures without a usable introducer (no PEX delivery / backoff pending / TTL expired; denominator pair of introducer_hits).\n\
+        "# HELP taiji_holepunch_no_introducer_total Dial failures at which no rendezvous was handed over (no PEX delivery / TTL expired / introducer gone or without ut_holepunch / command refused / backoff pending; denominator pair of introducer_hits).\n\
          # TYPE taiji_holepunch_no_introducer_total counter\n",
     );
     out.push_str("taiji_holepunch_no_introducer_total ");
@@ -2665,10 +2665,10 @@ mod tests {
             "# HELP taiji_holepunch_punch_established_total Punch-sourced dials that completed a BT handshake (counts in fallback mode too).",
             "# TYPE taiji_holepunch_punch_established_total counter",
             "taiji_holepunch_punch_established_total 0",
-            "# HELP taiji_holepunch_introducer_hits_total Dial failures with a live PEX introducer whose ask-backoff has elapsed (numerator of the punchable-share ratio).",
+            "# HELP taiji_holepunch_introducer_hits_total Dial failures at which a rendezvous was handed to a live PEX introducer that negotiated ut_holepunch (the same events as rendezvous_sent; numerator of the punchable-share ratio).",
             "# TYPE taiji_holepunch_introducer_hits_total counter",
             "taiji_holepunch_introducer_hits_total 0",
-            "# HELP taiji_holepunch_no_introducer_total Dial failures without a usable introducer (no PEX delivery / backoff pending / TTL expired; denominator pair of introducer_hits).",
+            "# HELP taiji_holepunch_no_introducer_total Dial failures at which no rendezvous was handed over (no PEX delivery / TTL expired / introducer gone or without ut_holepunch / command refused / backoff pending; denominator pair of introducer_hits).",
             "# TYPE taiji_holepunch_no_introducer_total counter",
             "taiji_holepunch_no_introducer_total 0",
             "# HELP taiji_holepunch_punch_failed_nat_total Punch windows exhausted with zero peer response across all attempts (port-prediction plane never opened; symmetric-NAT shape).",

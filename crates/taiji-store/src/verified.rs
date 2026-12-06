@@ -1539,7 +1539,34 @@ impl VerifiedWriter {
         // + index registration (with spill on, this count is the
         // spec's "residual eviction count").
         let mut current_aborted = false;
+        // Pieces torn down earlier in this batch (displaced by a previous
+        // iteration's store). Every victim's cells were handed over
+        // before the loop, so that teardown ran on an empty cache shell —
+        // the victim's own iteration is the only place its handed-over
+        // cells still exist, and storing them would put spilled bytes
+        // back onto a piece whose pool is reset and which is registered
+        // as evicted: redelivered blocks would be swallowed as duplicates
+        // while the pool count stayed short, and the piece could never
+        // complete (the same-batch twin of the displacement arm below).
+        let mut torn_down: Vec<u64> = Vec::new();
         for ev in evictions {
+            if torn_down.contains(&ev.key) {
+                // Destroyed data like the rest of the teardown (the
+                // displacement arm's accounting face), never stored.
+                tracing::debug!(target: "taiji::store::verified",
+                    piece = ev.key, bytes = ev.bytes,
+                    "handed-over cells of a piece torn down earlier in this batch: discarded");
+                self.evicted_unverified_bytes = self
+                    .evicted_unverified_bytes
+                    .saturating_add(ev.bytes as u64);
+                self.spill_fallback_destroy_bytes = self
+                    .spill_fallback_destroy_bytes
+                    .saturating_add(ev.bytes as u64);
+                if ev.key == piece_index {
+                    current_aborted = true;
+                }
+                continue;
+            }
             let mut spill_refused = false;
             if let Some(spill) = self.spill.as_mut() {
                 let outcome = spill.store(ev.key, ev.cells);
@@ -1559,6 +1586,7 @@ impl VerifiedWriter {
                     // arm).
                     let destroyed =
                         self.destroy_unverified_piece(displaced, displaced_bytes as u64);
+                    torn_down.push(displaced);
                     self.spill_fallback_destroy_bytes =
                         self.spill_fallback_destroy_bytes.saturating_add(destroyed);
                     if displaced == piece_index {
@@ -1594,6 +1622,17 @@ impl VerifiedWriter {
                 current_aborted = true;
             }
         }
+        // Batch-closing invariant: a piece torn down in this batch owns
+        // no data anywhere (its cells were handed over or removed, its
+        // spill entry displaced) — the condition the redelivery path
+        // relies on to count every block again.
+        debug_assert!(
+            torn_down.iter().all(|piece| {
+                !self.spill.as_ref().is_some_and(|s| s.holds(*piece))
+                    && self.cache.entry(piece).is_none()
+            }),
+            "a piece torn down in an eviction batch must hold no data"
+        );
         if current_aborted {
             return Ok(BufferOutcome::PieceAbortedUnverified);
         }
@@ -5040,6 +5079,126 @@ mod tests {
             let handle = vw.writer_handle();
             handle
                 .write_batch(|g| job.write_to(g))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert_eq!(
+            read_all(&path, 65536),
+            content[0..65536],
+            "p0's span lands correctly after refetch"
+        );
+    }
+
+    /// Same-batch regression (the batch twin of the test above): an
+    /// eviction batch holds more than one victim, and the cells of every
+    /// victim were handed over before the loop runs. When an earlier
+    /// iteration's spill store displaces a later victim, that victim's
+    /// teardown runs with an empty cache shell — and its own iteration
+    /// then wrote its handed-over cells back into the spill. The piece
+    /// ended up reset in the pool, registered as evicted, and holding
+    /// spilled bytes: on redelivery those blocks were swallowed as
+    /// duplicates while the pool count stayed short, and the piece never
+    /// completed. A piece torn down earlier in the batch is destroyed:
+    /// its cells are accounted and dropped, never stored.
+    #[test]
+    fn same_batch_displaced_victim_is_not_respilled_and_completes_after_refetch() {
+        let content = pattern(3 * SPILL_PIECE_LEN as usize);
+        // Cache 4 blocks + 4KiB; spill budget 2 blocks (32KiB).
+        let (mut vw, path, _tmp) =
+            setup_v1_spill(&content, SPILL_PIECE_LEN, 4 * 16384 + 4096, 2 * 16384);
+        let push = |vw: &mut VerifiedWriter, p: u64, off: u32, blk: &[u8]| {
+            vw.push_block_pooled_at(
+                p,
+                p * u64::from(SPILL_PIECE_LEN) + u64::from(off),
+                off,
+                &bytes::Bytes::copy_from_slice(blk),
+            )
+            .unwrap_or_else(|e| panic!("push {p}/{off}: {e}"))
+        };
+        let buffered = |out: &PooledOutcome| matches!(out, PooledOutcome::Buffered { .. });
+        // p0: two blocks cached; p2's third block evicts p0 -> p0 spills
+        // (32KiB = the whole budget).
+        for (p, off, range) in [
+            (0, 0, 0..16384),
+            (0, 16384, 16384..32768),
+            (2, 0, 131072..147456),
+            (2, 16384, 147456..163840),
+            (2, 32768, 163840..180224),
+        ] {
+            assert!(
+                buffered(&push(&mut vw, p, off, &content[range])),
+                "push {p}/{off}"
+            );
+        }
+        assert_eq!(vw.evicted_unverified(), 0, "p0 absorbed by spill");
+        // p0's third block is back in the cache (spill + cache
+        // coexistence); p1's lone 4KiB cell fills the cache to the
+        // limit.
+        assert!(buffered(&push(&mut vw, 0, 32768, &content[32768..49152])));
+        assert!(buffered(&push(&mut vw, 1, 0, &content[65536..69632])));
+        // p2's last block overflows the cache by 16KiB -> batch
+        // [p1 (4KiB), p0 (16KiB)]. p1's store is over budget and
+        // displaces p0 (FIFO oldest): p0 is torn down in the first
+        // iteration; its own iteration must not write its cells back.
+        let job2 = match push(&mut vw, 2, 49152, &content[180224..196608]) {
+            PooledOutcome::PieceCompleted(job) => job,
+            other => panic!("p2 must complete: {other:?}"),
+        };
+        assert_eq!(job2.verify(), Ok(true));
+        assert_eq!(
+            vw.take_evicted(),
+            vec![0],
+            "p0 was destroyed by displacement"
+        );
+        assert_eq!(vw.evicted_unverified(), 1, "one teardown, counted once");
+        assert!(
+            vw.cache.entry(&0).is_none(),
+            "a destroyed piece has no cache entry"
+        );
+        assert_eq!(
+            vw.pool.piece_received(0).unwrap_or(u64::MAX),
+            0,
+            "a destroyed piece's pool is reset"
+        );
+        assert!(
+            !vw.spill.as_ref().is_some_and(|s| s.holds(0)),
+            "a piece torn down in this batch must hold no spilled bytes"
+        );
+        assert_eq!(
+            vw.evicted_unverified_bytes(),
+            49152,
+            "destroy accounting = spilled 32KiB + handed-over cache 16KiB"
+        );
+        assert_eq!(
+            vw.spill_fallback_destroy_bytes(),
+            49152,
+            "the displacement arm owns the whole destroy"
+        );
+        // p0 redelivered in full: no block may be swallowed, the piece
+        // must complete.
+        let mut swallowed = Vec::new();
+        for (off, range) in [
+            (0u32, 0..16384),
+            (16384, 16384..32768),
+            (32768, 32768..49152),
+        ] {
+            let out = push(&mut vw, 0, off, &content[range]);
+            if matches!(out, PooledOutcome::DuplicateDropped) {
+                swallowed.push(off);
+            }
+        }
+        assert!(
+            swallowed.is_empty(),
+            "redelivered blocks swallowed as duplicates: {swallowed:?}"
+        );
+        let job0 = match push(&mut vw, 0, 49152, &content[49152..65536]) {
+            PooledOutcome::PieceCompleted(job) => job,
+            other => panic!("p0 must complete (a stall = regression): {other:?}"),
+        };
+        assert_eq!(job0.verify(), Ok(true));
+        {
+            let handle = vw.writer_handle();
+            handle
+                .write_batch(|g| job0.write_to(g))
                 .unwrap_or_else(|e| panic!("{e}"));
         }
         assert_eq!(

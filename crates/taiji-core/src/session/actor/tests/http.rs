@@ -991,6 +991,116 @@ async fn http_plain_404_keeps_retryable_unexpected_response_path() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Adds a two-source task on `mode` with `split` workers per source,
+/// both sources passing the probe and then failing every data-plane
+/// request, and waits for its terminal state. Returns the status view
+/// and the per-source data-plane request counts.
+async fn all_sources_failing(mode: &str, split: u32) -> (TorrentStatusView, usize, usize) {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir(&format!("http-all-fail-{mode}-{split}"));
+    // Six blocks: off the small-task path (which has its own cap).
+    let body: Arc<Vec<u8>> = Arc::new((0..24 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect());
+    let a = spawn_drifting_origin(Arc::clone(&body), 404).await;
+    let b = spawn_drifting_origin(Arc::clone(&body), 404).await;
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![a.url("f.bin"), b.url("f.bin")],
+                options: BTreeMap::from([
+                    ("dir".to_string(), dir.display().to_string()),
+                    ("http-scheduler".to_string(), mode.to_string()),
+                    ("split".to_string(), split.to_string()),
+                    ("max-connection-per-server".to_string(), split.to_string()),
+                ]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let mut terminal: Option<TorrentStatusView> = None;
+    for _ in 0..300 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        if let Some(v) = stopped.into_iter().find(|v| v.gid == gid) {
+            terminal = Some(v);
+            break;
+        }
+    }
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let (ra, rb) = (a.data_request_count(), b.data_request_count());
+    let terminal = terminal.unwrap_or_else(|| {
+        panic!(
+            "{mode} x {split}: still active after {ra} + {rb} data-plane requests (one worker \
+             generation is five per source)"
+        )
+    });
+    assert_eq!(
+        terminal.status,
+        StatusKind::Error,
+        "{mode} x {split}: the task must end in error, got {:?} ({:?})",
+        terminal.status,
+        terminal.error_message
+    );
+    assert!(
+        terminal.error_message.as_deref().is_some_and(|m| {
+            m.contains("all sources removed") || m.contains("all workers exited")
+        }),
+        "{mode} x {split}: the no_source close-out, got {:?}",
+        terminal.error_message
+    );
+    // One ledger generation is five failures per source. Of `split`
+    // workers, at most `split - 1` have a request already out when the
+    // fifth failure removes the source, and each finishes that one: the
+    // bound is `4 + split`. One more of slack; a respawned worker's
+    // generation (five) cannot hide above it.
+    let ceiling = 5 + split as usize;
+    assert!(
+        ra <= ceiling && rb <= ceiling,
+        "{mode} x {split}: no respawn generations after the sources are removed ({ra} + {rb})"
+    );
+    (terminal, ra, rb)
+}
+
+/// A multi-source task whose sources pass the probe and then fail on
+/// every data-plane request reaches a terminal state on **both**
+/// schedulers. The default scheduler removes the sources through the
+/// ledger and fails with no_source; the static scheduler used to exit
+/// its workers silently at the failure cap, and the supervisor refilled
+/// every slot on the next tick with a fresh budget — the task stayed
+/// `downloading`, retrying forever until it was paused or removed.
+#[tokio::test]
+async fn http_all_sources_failing_reaches_error_in_both_schedulers() {
+    for mode in ["dynamic", "static"] {
+        let (_terminal, _ra, _rb) = all_sources_failing(mode, 1).await;
+    }
+}
+
+/// The same with two workers per source, on both schedulers: the task
+/// still ends after one ledger generation, and the worker the removal
+/// catches mid-extent is not replaced — whether it is let out at its
+/// extent boundary or answered `NoSource` at its next acquire is the
+/// pool's business (`fixed_pool_lowers_only_a_removed_source_and_stops_its_workers`
+/// in `taiji-http`).
+#[tokio::test]
+async fn http_all_sources_failing_ends_with_two_workers_per_source() {
+    for mode in ["dynamic", "static"] {
+        let (_terminal, _ra, _rb) = all_sources_failing(mode, 2).await;
+    }
+}
+
 /// Grid-path e2e (session level): addUri -> probe (206 + TOTAL) ->
 /// block-grid download -> bitmap snapshot -> finalize rename ->
 /// tellStopped `http` sub-dictionary carries every promised field, the
@@ -2660,6 +2770,851 @@ async fn rename_pending_stays_pending_when_disk_facts_missing() {
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
     drop(writer);
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// A pending rename written by the pre-publication format (`done` +
+/// `rename_pending=true`, no publication record) is adopted at
+/// bootstrap: the row is rewritten into a record and the publication
+/// path drives it to completion. Before the fix the startup read loaded
+/// the active word set only, so the task surfaced as an ordinary
+/// completed task and its file stayed `.part` for good.
+#[tokio::test]
+async fn legacy_done_rename_pending_row_is_adopted_on_bootstrap() {
+    let (dir, db, gid_hex, body) = legacy_pending_row("http-b3-legacy", "8000000000000785").await;
+    let part = part_path_of(&dir, "f.bin");
+    let final_path = dir.join("f.bin");
+    let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer 2");
+    let global = GlobalOptions {
+        dir: dir.clone(),
+        max_concurrent_downloads: 0,
+        ..Default::default()
+    };
+    let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
+    wait_until(async || final_path.exists()).await;
+    let got = std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}"));
+    assert_eq!(got, body, "content matches bit for bit after the adoption");
+    assert!(!part.exists(), "the `.part` is gone after settling");
+    wait_until(async || {
+        http_row_of(&db, &gid_hex)
+            .is_some_and(|(state, cfg)| state == "done" && cfg.contains("\"phase\":\"published\""))
+    })
+    .await;
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The payload every legacy row below is seeded with.
+fn legacy_body() -> Vec<u8> {
+    (0..64 * 1024u32).map(|i| (i % 17) as u8).collect()
+}
+
+/// A pre-publication pending-rename row as v0.2.0 left it: `done` +
+/// `rename_pending=true`, no publication record, the full payload in
+/// `<out><suffix>`. `recorded` is the length the row carries
+/// (`total_done`: v0.2.0's range paths wrote the full length there, its
+/// degraded single-connection path 0). Returns the dir, the db, the gid and
+/// the body the temporary file holds.
+async fn seed_legacy_row_in(
+    dir: &std::path::Path,
+    db: &std::path::Path,
+    gid: &str,
+    recorded: i64,
+    suffix: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String, Vec<u8>) {
+    let body = legacy_body();
+    std::fs::write(dir.join(format!("f.bin{suffix}")), &body)
+        .unwrap_or_else(|e| panic!("seed part: {e}"));
+    let mut row = seeded_http_row(gid, "http://127.0.0.1:1/f.bin", dir, "f.bin");
+    // The pre-publication payload, byte for byte.
+    row.state = "done".into();
+    row.total_done = recorded;
+    row.config_json = format!(r#"{{"incomplete_suffix":"{suffix}","rename_pending":true}}"#);
+    let (handle_w, writer) = ok(
+        TestPersistWriter::spawn(db.to_path_buf()).await,
+        "seed writer",
+    );
+    handle_w
+        .upsert_http_task(row)
+        .await
+        .unwrap_or_else(|e| panic!("seed row: {e}"));
+    drop(handle_w);
+    writer.await.unwrap_or_else(|e| panic!("writer exit: {e}"));
+    (dir.to_path_buf(), db.to_path_buf(), gid.to_string(), body)
+}
+
+/// [`seed_legacy_row_in`] on a fresh dir and database, the full length
+/// on record and the default suffix.
+async fn legacy_pending_row(
+    tag: &str,
+    gid: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, String, Vec<u8>) {
+    let dir = temp_dir(tag);
+    let db = tmp_db(tag);
+    let recorded = legacy_body().len() as i64;
+    seed_legacy_row_in(&dir, &db, gid, recorded, ".part").await
+}
+
+/// An active task writing `<dir>/<out>`, paused so that the session
+/// restores it without touching the disk. The files are the test's to
+/// put down.
+async fn seed_paused_row(
+    dir: &std::path::Path,
+    db: &std::path::Path,
+    gid: &str,
+    out: &str,
+    total_done: i64,
+) {
+    let mut active = seeded_http_row(gid, "http://127.0.0.1:1/f.bin", dir, out);
+    active.state = "paused".into();
+    active.total_done = total_done;
+    let (handle_w, writer) = ok(
+        TestPersistWriter::spawn(db.to_path_buf()).await,
+        "seed active",
+    );
+    handle_w
+        .upsert_http_task(active)
+        .await
+        .unwrap_or_else(|e| panic!("seed active row: {e}"));
+    drop(handle_w);
+    writer.await.unwrap_or_else(|e| panic!("writer exit: {e}"));
+}
+
+/// Overwrites a task row's persisted payload (fixtures that need one
+/// field the plain seed leaves out).
+fn http_row_set_config(db: &std::path::Path, gid: &str, config_json: &str) {
+    let conn = ok(rusqlite::Connection::open(db), "open http row write");
+    conn.execute(
+        "UPDATE http_task SET config_json = ?1 WHERE gid = ?2",
+        params![config_json, gid],
+    )
+    .unwrap_or_else(|e| panic!("http row update: {e}"));
+}
+
+/// The other pre-publication shape: the rename had landed and the flag
+/// was never cleared (final file present, `.part` gone). Adoption closes
+/// it out as published without touching the file.
+#[tokio::test]
+async fn legacy_pending_row_whose_rename_landed_closes_out_as_published() {
+    let (dir, db, gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-settled", "8000000000000786").await;
+    let part = part_path_of(&dir, "f.bin");
+    let final_path = dir.join("f.bin");
+    std::fs::rename(&part, &final_path).unwrap_or_else(|e| panic!("seed settled: {e}"));
+    let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer 2");
+    let global = GlobalOptions {
+        dir: dir.clone(),
+        max_concurrent_downloads: 0,
+        ..Default::default()
+    };
+    let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
+    wait_until(async || {
+        http_row_of(&db, &gid_hex)
+            .is_some_and(|(state, cfg)| state == "done" && cfg.contains("\"phase\":\"published\""))
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}")),
+        body,
+        "the settled file is published as it is"
+    );
+    assert!(!part.exists(), "no `.part` comes back");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// A pre-publication pending-rename row whose files are both absent has
+/// nothing to publish: the row is left exactly as it was (never
+/// fabricated into a success, never dragged into a retry loop).
+#[tokio::test]
+async fn legacy_pending_row_without_files_is_left_as_it_is() {
+    let (dir, db, gid_hex, _body) =
+        legacy_pending_row("http-b3-legacy-absent", "8000000000000787").await;
+    let _ = std::fs::remove_file(part_path_of(&dir, "f.bin"));
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer 2");
+    let global = GlobalOptions {
+        dir: dir.clone(),
+        max_concurrent_downloads: 0,
+        ..Default::default()
+    };
+    let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "no disk facts: the row is not adopted"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// Starts a session on a database whose writer is already closed;
+/// returns the handle, its join future and the live writer.
+async fn session_on(
+    dir: &std::path::Path,
+    db: &std::path::Path,
+) -> (
+    SessionHandle,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (persist, writer) = ok(
+        TestPersistWriter::spawn(db.to_path_buf()).await,
+        "spawn writer 2",
+    );
+    let global = GlobalOptions {
+        dir: dir.to_path_buf(),
+        max_concurrent_downloads: 0,
+        ..Default::default()
+    };
+    let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
+    (handle, join, writer)
+}
+
+/// Bootstrap barrier. The actor answers commands only once its startup
+/// pass — the legacy adoption included — is over, so a reply proves the
+/// rows have been looked at: a row still unchanged afterwards was left
+/// alone by a decision, not by a pass still in flight.
+async fn bootstrap_settled(handle: &SessionHandle) {
+    handle
+        .call(SessionCommand::GetVersion)
+        .await
+        .unwrap_or_else(|e| panic!("bootstrap barrier: {e}"));
+}
+
+/// The commonest reason a pre-publication row stayed pending: the target
+/// name was taken when the rename was due. The complete `.part` is
+/// adopted and published under a numbered name — the rule every
+/// publication follows for a late collision — and the foreign file is
+/// not touched.
+#[tokio::test]
+async fn legacy_pending_row_with_an_occupied_target_publishes_under_a_numbered_name() {
+    let (dir, db, _gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-occupied", "8000000000000788").await;
+    let foreign = b"not this task's file";
+    std::fs::write(dir.join("f.bin"), foreign).unwrap_or_else(|e| panic!("seed foreign: {e}"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    let published = dir.join("f.1.bin");
+    wait_until(async || published.exists()).await;
+    assert_eq!(
+        std::fs::read(&published).unwrap_or_else(|e| panic!("read published: {e}")),
+        body,
+        "the legacy data is published whole"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("f.bin")).unwrap_or_else(|e| panic!("read foreign: {e}")),
+        foreign,
+        "the foreign file is not touched"
+    );
+    assert!(
+        !part_path_of(&dir, "f.bin").exists(),
+        "the `.part` is gone after settling"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The row is the authority, not the disk: with the `.part` gone and a
+/// different file at the target, nothing certifies that file as this
+/// task's output. The row stays as it was.
+#[tokio::test]
+async fn legacy_pending_row_with_a_foreign_final_file_is_left_as_it_is() {
+    let (dir, db, gid_hex, _body) =
+        legacy_pending_row("http-b3-legacy-foreign", "8000000000000789").await;
+    let foreign = b"a different file, another length";
+    let _ = std::fs::remove_file(part_path_of(&dir, "f.bin"));
+    std::fs::write(dir.join("f.bin"), foreign).unwrap_or_else(|e| panic!("seed foreign: {e}"));
+    touch_back(&dir.join("f.bin"));
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a foreign final file is never certified as published"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("f.bin")).unwrap_or_else(|e| panic!("read foreign: {e}")),
+        foreign,
+        "the foreign file is not touched"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The same rule for the `.part`: one whose length is not the recorded
+/// one is not this task's data and is not published.
+#[tokio::test]
+async fn legacy_pending_row_with_a_truncated_part_is_left_as_it_is() {
+    let (dir, db, gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-truncated", "8000000000000791").await;
+    let part = part_path_of(&dir, "f.bin");
+    let kept = body[..4096].to_vec();
+    std::fs::write(&part, &kept).unwrap_or_else(|e| panic!("seed truncated: {e}"));
+    touch_back(&part);
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a truncated temporary file is never published"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        kept,
+        "the file is not touched"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The same output re-added as a new task: the `.part` at that path is
+/// the active task's file now. The legacy row is left alone and the
+/// active task's file stays where it is.
+#[tokio::test]
+async fn legacy_pending_row_sharing_its_output_with_an_active_task_is_left_alone() {
+    let (dir, db, legacy_gid, body) =
+        legacy_pending_row("http-b3-legacy-shared", "8000000000000792").await;
+    let part = part_path_of(&dir, "f.bin");
+    // Its own complete data sits in the `.part` (the preallocated file
+    // has the full length).
+    let active_gid = "8000000000000793";
+    std::fs::write(&part, &body).unwrap_or_else(|e| panic!("seed active part: {e}"));
+    seed_paused_row(&dir, &db, active_gid, "f.bin", body.len() as i64).await;
+    touch_back(&part);
+    let before = http_row_of(&db, &legacy_gid).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &legacy_gid),
+        Some(before),
+        "the legacy row is not adopted over an active task's file"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the active task's `.part` stays where it is"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    assert_eq!(
+        http_row_of(&db, active_gid).map(|(state, _)| state),
+        Some("paused".into()),
+        "the active task is restored as it was"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// Two legacy rows on one output. The first (startup order) is adopted
+/// and owns the file from then on; the second would publish the very
+/// same `.part` under a numbered name, so it is left as it is.
+#[tokio::test]
+async fn legacy_pending_row_coming_after_an_adopted_row_on_the_same_output_is_left_alone() {
+    let dir = temp_dir("http-b3-legacy-twice");
+    let db = tmp_db("http-b3-legacy-twice");
+    let recorded = legacy_body().len() as i64;
+    let (.., first_gid, body) =
+        seed_legacy_row_in(&dir, &db, "80000000000007a2", recorded, ".part").await;
+    let (.., second_gid, _) =
+        seed_legacy_row_in(&dir, &db, "80000000000007a3", recorded, ".part").await;
+    // The second seed rewrote the file the first row is judged on.
+    touch_back(&part_path_of(&dir, "f.bin"));
+    let second_before = http_row_of(&db, &second_gid).unwrap_or_else(|| panic!("row"));
+    let final_path = dir.join("f.bin");
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    wait_until(async || final_path.exists()).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}")),
+        body,
+        "the first row publishes the data"
+    );
+    assert!(
+        http_row_of(&db, &first_gid)
+            .is_some_and(|(state, cfg)| state != "done" || cfg.contains("\"phase\":\"published\"")),
+        "the first row is the one adopted"
+    );
+    assert_eq!(
+        http_row_of(&db, &second_gid),
+        Some(second_before),
+        "the second row on the same output is left as it is"
+    );
+    assert!(!dir.join("f.1.bin").exists(), "nothing is published twice");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The barrier the negative legacy tests stand on: the adoption pass
+/// belongs to bootstrap, so it is over before the actor answers its
+/// first command. If adoption ever moved behind the command loop, those
+/// tests would pass without having looked at a thing.
+#[tokio::test]
+async fn legacy_adoption_is_over_before_the_actor_answers_its_first_command() {
+    let (dir, db, gid_hex, _body) =
+        legacy_pending_row("http-b3-legacy-barrier", "80000000000007a4").await;
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_ne!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "the adoption write must precede the first reply"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// Puts a file's modification time an hour into the future.
+fn touch_ahead(path: &std::path::Path) {
+    set_mtime(
+        path,
+        std::time::SystemTime::now() + Duration::from_secs(3600),
+    );
+}
+
+/// Puts a file's modification time a minute into the past: for a fixture
+/// written after its row, when the age rule is not what the test is
+/// about.
+fn touch_back(path: &std::path::Path) {
+    set_mtime(path, std::time::SystemTime::now() - Duration::from_secs(60));
+}
+
+fn set_mtime(path: &std::path::Path, when: std::time::SystemTime) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("open {path:?}: {e}"));
+    file.set_modified(when)
+        .unwrap_or_else(|e| panic!("set mtime {path:?}: {e}"));
+}
+
+/// The data reached the disk before the close-out wrote the row. A
+/// temporary file modified since is not what the row describes — the
+/// leftover of a re-added download, preallocated to the same length —
+/// and the length check alone cannot tell. The row is left as it is.
+#[tokio::test]
+async fn legacy_pending_row_whose_part_is_newer_than_the_row_is_left_as_it_is() {
+    let (dir, db, gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-newer-part", "80000000000007a5").await;
+    let part = part_path_of(&dir, "f.bin");
+    touch_ahead(&part);
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a temporary file newer than the row is never adopted"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the file is not touched"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The landed shape is not held to the age rule: the final file is only
+/// confirmed and nothing moves. A re-added download that has since
+/// completed under the same name leaves the row closable — before, the
+/// flag stayed pending for good.
+#[tokio::test]
+async fn legacy_pending_row_whose_final_file_is_newer_than_the_row_is_still_confirmed() {
+    let (dir, db, gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-newer-final", "80000000000007b1").await;
+    let final_path = dir.join("f.bin");
+    std::fs::rename(part_path_of(&dir, "f.bin"), &final_path)
+        .unwrap_or_else(|e| panic!("seed settled: {e}"));
+    touch_ahead(&final_path);
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    wait_until(async || {
+        http_row_of(&db, &gid_hex)
+            .is_some_and(|(state, cfg)| state == "done" && cfg.contains("\"phase\":\"published\""))
+    })
+    .await;
+    assert_ne!(http_row_of(&db, &gid_hex), Some(before));
+    assert_eq!(
+        std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}")),
+        body,
+        "the file is not touched"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// Another task's final file can sit at this row's temporary path — an
+/// output name that ends with the suffix does that. The two paths are
+/// compared across kinds, so that file is recognised as taken and never
+/// renamed away by the legacy close-out.
+#[tokio::test]
+async fn legacy_pending_row_whose_part_path_is_an_active_tasks_final_file_is_left_alone() {
+    let dir = temp_dir("http-b3-legacy-cross-kind");
+    let db = tmp_db("http-b3-legacy-cross-kind");
+    let body = legacy_body();
+    let active_gid = "80000000000007b2";
+    // The active task's final name is the legacy row's temporary one.
+    seed_paused_row(&dir, &db, active_gid, "f.bin.part", body.len() as i64).await;
+    let (.., legacy_gid, _) =
+        seed_legacy_row_in(&dir, &db, "80000000000007b3", body.len() as i64, ".part").await;
+    let taken_path = dir.join("f.bin.part");
+    let before = http_row_of(&db, &legacy_gid).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &legacy_gid),
+        Some(before),
+        "a path another task writes is taken, whatever kind of file it holds"
+    );
+    assert_eq!(
+        std::fs::read(&taken_path).unwrap_or_else(|e| panic!("read file: {e}")),
+        body,
+        "the file is not renamed away"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    assert_eq!(
+        http_row_of(&db, active_gid).map(|(state, _)| state),
+        Some("paused".into()),
+        "the active task is restored as it was"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// An unrecorded length and an empty temporary file: 0.2.0's EOF-stream
+/// form journaled a rename for an empty download too, so the row is a
+/// genuine one and the empty file is published as it is.
+#[tokio::test]
+async fn legacy_pending_row_without_a_recorded_length_publishes_an_empty_part() {
+    let dir = temp_dir("http-b3-legacy-empty");
+    let db = tmp_db("http-b3-legacy-empty");
+    let (.., gid_hex, _) = seed_legacy_row_in(&dir, &db, "80000000000007b6", 0, ".part").await;
+    let part = part_path_of(&dir, "f.bin");
+    std::fs::write(&part, []).unwrap_or_else(|e| panic!("empty the part: {e}"));
+    touch_back(&part);
+    let final_path = dir.join("f.bin");
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    wait_until(async || final_path.exists()).await;
+    assert_eq!(
+        std::fs::metadata(&final_path)
+            .unwrap_or_else(|e| panic!("stat: {e}"))
+            .len(),
+        0,
+        "the empty download is published as it is"
+    );
+    assert!(!part.exists(), "the `.part` is gone after settling");
+    wait_until(async || {
+        http_row_of(&db, &gid_hex)
+            .is_some_and(|(state, cfg)| state == "done" && cfg.contains("\"phase\":\"published\""))
+    })
+    .await;
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// A storage move the restart finds in flight: the task's file may be
+/// in its row's directory or already in the target one. A legacy row on
+/// the output in the target directory is left alone.
+#[tokio::test]
+async fn legacy_pending_row_in_the_target_of_an_interrupted_storage_move_is_left_alone() {
+    let from_dir = temp_dir("http-b3-legacy-move-from");
+    let to_dir = temp_dir("http-b3-legacy-move-to");
+    let db = tmp_db("http-b3-legacy-move");
+    let body = legacy_body();
+    let active_gid = "80000000000007b4";
+    std::fs::write(part_path_of(&from_dir, "f.bin"), &body)
+        .unwrap_or_else(|e| panic!("seed active part: {e}"));
+    seed_paused_row(&from_dir, &db, active_gid, "f.bin", body.len() as i64).await;
+    // The move journal, as the move writes it before touching the disk.
+    http_row_set_config(
+        &db,
+        active_gid,
+        &format!(
+            r#"{{"move_pending":{{"from_dir":{},"to_dir":{}}}}}"#,
+            serde_json::to_string(&from_dir.display().to_string())
+                .unwrap_or_else(|e| panic!("{e}")),
+            serde_json::to_string(&to_dir.display().to_string()).unwrap_or_else(|e| panic!("{e}")),
+        ),
+    );
+    let (.., legacy_gid, _) =
+        seed_legacy_row_in(&to_dir, &db, "80000000000007b5", body.len() as i64, ".part").await;
+    let part = part_path_of(&to_dir, "f.bin");
+    let before = http_row_of(&db, &legacy_gid).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&from_dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &legacy_gid),
+        Some(before),
+        "the target directory of an interrupted move is a taken output"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the file is not renamed away"
+    );
+    assert!(!to_dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&from_dir);
+    let _ = std::fs::remove_dir_all(&to_dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// v0.2.0's degraded single-connection path closed out with no length on
+/// record.
+/// The complete `.part` is evidence enough on its own: the row is
+/// adopted and published, the `.part`'s own length as the expected one.
+#[tokio::test]
+async fn legacy_pending_row_without_a_recorded_length_is_adopted_from_its_part() {
+    let dir = temp_dir("http-b3-legacy-unrecorded");
+    let db = tmp_db("http-b3-legacy-unrecorded");
+    let (dir, db, gid_hex, body) =
+        seed_legacy_row_in(&dir, &db, "8000000000000794", 0, ".part").await;
+    let part = part_path_of(&dir, "f.bin");
+    let final_path = dir.join("f.bin");
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    wait_until(async || final_path.exists()).await;
+    assert_eq!(
+        std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}")),
+        body,
+        "the legacy data is published whole"
+    );
+    assert!(!part.exists(), "the `.part` is gone after settling");
+    wait_until(async || {
+        http_row_of(&db, &gid_hex)
+            .is_some_and(|(state, cfg)| state == "done" && cfg.contains("\"phase\":\"published\""))
+    })
+    .await;
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// With no length on record and no `.part`, a bare final file certifies
+/// nothing — it could be anybody's. The row stays as it is and the file
+/// is not touched.
+#[tokio::test]
+async fn legacy_pending_row_without_a_recorded_length_is_not_adopted_from_a_bare_final_file() {
+    let dir = temp_dir("http-b3-legacy-bare-final");
+    let db = tmp_db("http-b3-legacy-bare-final");
+    let (dir, db, gid_hex, body) =
+        seed_legacy_row_in(&dir, &db, "8000000000000795", 0, ".part").await;
+    let part = part_path_of(&dir, "f.bin");
+    let final_path = dir.join("f.bin");
+    std::fs::rename(&part, &final_path).unwrap_or_else(|e| panic!("seed settled: {e}"));
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "without a recorded length a bare final file is never adopted"
+    );
+    assert_eq!(
+        std::fs::read(&final_path).unwrap_or_else(|e| panic!("read final: {e}")),
+        body,
+        "the file is not touched"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// A negative length is no length at all. The row is left as it is,
+/// complete `.part` or not.
+#[tokio::test]
+async fn legacy_pending_row_with_a_negative_recorded_length_is_left_as_it_is() {
+    let dir = temp_dir("http-b3-legacy-negative");
+    let db = tmp_db("http-b3-legacy-negative");
+    let (dir, db, gid_hex, body) =
+        seed_legacy_row_in(&dir, &db, "8000000000000796", -1, ".part").await;
+    let part = part_path_of(&dir, "f.bin");
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a negative recorded length never adopts"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the file is not touched"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The suffix does not validate: the row is not understood, and a file
+/// its paths would name is not adopted however well it measures up.
+#[tokio::test]
+async fn legacy_pending_row_with_an_invalid_suffix_is_left_as_it_is() {
+    let dir = temp_dir("http-b3-legacy-bad-suffix");
+    let db = tmp_db("http-b3-legacy-bad-suffix");
+    let recorded = legacy_body().len() as i64;
+    let (dir, db, gid_hex, body) =
+        seed_legacy_row_in(&dir, &db, "8000000000000797", recorded, "bad").await;
+    let part = dir.join("f.binbad");
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a row whose suffix does not validate is not adopted"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the file is not touched"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// The temporary path is a symlink to data of exactly the recorded
+/// length. The finalizer's own probe refuses a non-regular file, so an
+/// adopted row could never close out: the row is left as it is and the
+/// link is not followed.
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_pending_row_whose_part_is_a_symlink_is_left_as_it_is() {
+    let (dir, db, gid_hex, body) =
+        legacy_pending_row("http-b3-legacy-symlink", "8000000000000798").await;
+    let part = part_path_of(&dir, "f.bin");
+    let elsewhere = temp_dir("http-b3-legacy-symlink-target");
+    let real = elsewhere.join("real.bin");
+    std::fs::rename(&part, &real).unwrap_or_else(|e| panic!("move part: {e}"));
+    std::os::unix::fs::symlink(&real, &part).unwrap_or_else(|e| panic!("symlink: {e}"));
+    let before = http_row_of(&db, &gid_hex).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &gid_hex),
+        Some(before),
+        "a symlinked temporary file is never adopted"
+    );
+    assert!(
+        std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_symlink()),
+        "the link is not replaced or resolved"
+    );
+    assert_eq!(
+        std::fs::read(&real).unwrap_or_else(|e| panic!("read real: {e}")),
+        body,
+        "the link target is not touched"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&elsewhere);
+    let _ = std::fs::remove_file(&db);
+}
+
+/// One output, two spellings of its directory: the active task's row
+/// names the directory itself, the legacy row reaches it through a
+/// symlink. Same `.part` either way — the legacy row is left alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_pending_row_reaching_a_taken_output_through_a_symlinked_directory_is_left_alone() {
+    let dir = temp_dir("http-b3-legacy-via-link");
+    let db = tmp_db("http-b3-legacy-via-link");
+    let link = dir.with_file_name(format!(
+        "{}-link",
+        dir.file_name().and_then(|n| n.to_str()).unwrap_or("x"),
+    ));
+    std::os::unix::fs::symlink(&dir, &link).unwrap_or_else(|e| panic!("symlink: {e}"));
+    let body = legacy_body();
+    let active_gid = "8000000000000799";
+    std::fs::write(part_path_of(&dir, "f.bin"), &body)
+        .unwrap_or_else(|e| panic!("seed active part: {e}"));
+    seed_paused_row(&dir, &db, active_gid, "f.bin", body.len() as i64).await;
+    let (.., legacy_gid, _) =
+        seed_legacy_row_in(&link, &db, "80000000000007a1", body.len() as i64, ".part").await;
+    let part = part_path_of(&dir, "f.bin");
+    let before = http_row_of(&db, &legacy_gid).unwrap_or_else(|| panic!("row"));
+    let (handle, join, writer) = session_on(&dir, &db).await;
+    bootstrap_settled(&handle).await;
+    assert_eq!(
+        http_row_of(&db, &legacy_gid),
+        Some(before),
+        "another spelling of a taken directory is still a taken output"
+    );
+    assert_eq!(
+        std::fs::read(&part).unwrap_or_else(|e| panic!("read part: {e}")),
+        body,
+        "the active task's `.part` stays where it is"
+    );
+    assert!(!dir.join("f.bin").exists(), "nothing is published");
+    assert_eq!(
+        http_row_of(&db, active_gid).map(|(state, _)| state),
+        Some("paused".into()),
+        "the active task is restored as it was"
+    );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&db);
 }
 

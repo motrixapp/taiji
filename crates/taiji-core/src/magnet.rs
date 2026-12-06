@@ -1490,9 +1490,22 @@ async fn discover_and_fetch(
             Some(event) = pex_rx.recv() => {
                 let peer = crate::lock(&live).iter().find(|p| p.id == event.from && !p.token.is_cancelled()).cloned();
                 if let Some(peer) = peer {
+                    // Only a sender that can relay is booked as an
+                    // introducer (the rendezvous goes back to it).
+                    // First-wins bookkeeping would otherwise let a sender
+                    // without ut_holepunch hold the address's slot until
+                    // its TTL. The negotiation mirror is final for a
+                    // conforming sender, whose PEX events follow its own
+                    // extension handshake; one that never sends that
+                    // handshake can announce all the same, and the worst
+                    // case is a booking that does not happen. The address
+                    // is dialed either way.
+                    let relays = peer.handle.supports_holepunch();
                     for address in event.fresh {
                         if let Some(address) = crate::engine::addr_hygiene::sanitize_discovered_addr(address) {
-                            hp_books[peer.face].note_introduced(address, peer.id, std::time::Instant::now());
+                            if relays {
+                                hp_books[peer.face].note_introduced(address, peer.id, std::time::Instant::now());
+                            }
                             let capability = event.capabilities.iter().find(|p| p.addr == address);
                             let source = if capability.is_some_and(|p| p.supports_holepunch) { "pex-holepunch" } else if capability.is_some_and(|p| p.supports_utp) { "pex-utp" } else { "pex" };
                             queue_metadata_peer(&mut pending_peers, peer.face, address, source);

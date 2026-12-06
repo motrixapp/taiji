@@ -530,9 +530,9 @@ impl SessionActor {
         }
         // HTTP task row rebuild (http_task table; the bitmap recovery
         // face lives in the driver activation chain: probe -> recover
-        // second line of defense -> bitmap resume) + renamePending
-        // on-disk close-out (unclosed rows enter the in-process polling
-        // registry).
+        // second line of defense -> bitmap resume) + the adoption of
+        // pending renames stored in the pre-publication shape (they
+        // become pending publications and are restored like any other).
         let http_reserved = self.bootstrap_http().await;
         reserved.extend(http_reserved);
         // Media task rows (§8 recovery): phase re-entry + the
@@ -559,7 +559,7 @@ impl SessionActor {
         let Some(persist) = self.persist.clone() else {
             return Vec::new();
         };
-        let snaps = match persist.load_http_tasks_at_startup().await {
+        let mut snaps = match persist.load_http_tasks_at_startup().await {
             Ok(s) => s,
             Err(e) => {
                 warn!(target: "taiji::core::session", %e,
@@ -567,6 +567,29 @@ impl SessionActor {
                 return Vec::new();
             }
         };
+        // A pending rename stored in the pre-publication shape is a
+        // `done` row, outside the active set. Such rows are adopted after
+        // the read (the adoption checks its output paths against the
+        // active tasks it just loaded) and read back one by one: from
+        // here on they are pending publications like any other.
+        for gid in super::http_publication::adopt_pending_renames(&persist, &snaps).await {
+            match persist.load_http_task(&gid).await {
+                Ok(Some(snap)) => snaps.push(snap),
+                Ok(None) => warn!(target: "taiji::core::session", %gid,
+                    "adopted pending-rename row is gone before its restore read"),
+                Err(e) => warn!(target: "taiji::core::session", %gid, %e,
+                    "adopted pending-rename row could not be read back; retried at the next start"),
+            }
+        }
+        // The startup read order (queue_pos, created_at, gid), kept whole
+        // for the rows read back above.
+        snaps.sort_by(|a, b| {
+            (&a.row.queue_pos, &a.row.created_at, &a.row.gid).cmp(&(
+                &b.row.queue_pos,
+                &b.row.created_at,
+                &b.row.gid,
+            ))
+        });
         let mut reserved: Vec<(i64, Gid, bool)> = Vec::new();
         for snap in snaps {
             let mut row = snap.row;

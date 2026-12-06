@@ -802,6 +802,15 @@ Single-source assembly (`spawn`/`spawn_dynamic`) assembles no source
 ledger: behavior stays byte-identical to the pre-existing semantics
 (Abandon/success reports bookkeep as no-ops).
 
+A multi-source static task assembles the same ledger
+(`spawn_static_multi`), on the static plan: the plan is one shared
+extent queue, so an abandoned extent returns to its head and a
+surviving source's workers take it. The ledger supplies the terminal
+rule. Without it a worker that reached the failure cap exited quietly
+and the supervisor refilled its slot with a fresh budget on the next
+tick, so a static task whose sources all failed stayed `downloading`
+until it was paused or removed.
+
 ### Actor boundary
 
 - worker <-> coordinator communication is all messages (bounded mpsc,
@@ -1920,7 +1929,8 @@ materializes decision-face numbers as real worker spawn/exit:
   registered workers claim out, and failover leaves the source no
   participation face.
 - `fixed` is the static baseline: constant per-source desired, no
-  snapshots, `should_stop` always false.
+  snapshots. `should_stop` stays false except for a source the ledger
+  removed (want = 0): its workers claim out at their extent boundary.
 - All-atomic counters, lock-free; race face = single writer
   (supervisor) many readers (workers via `should_stop`/`note_exit`);
   no locks across await.

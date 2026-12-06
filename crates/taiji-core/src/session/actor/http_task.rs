@@ -1275,11 +1275,12 @@ pub(super) struct HttpEnd {
 }
 
 /// The store half of RenameJournal (the "DB as journal" injection face):
-/// record_intent = a single `UpsertHttpTask` row write — state=done and
-/// the http sub-dictionary `rename_pending=true` land in one statement
-/// (the done state and the intent share one transaction); clear_intent
-/// clears the flag the same way. The pending list is session in-memory
-/// bookkeeping (cross-restart read-back is the bootstrap replay face).
+/// record_intent = a single `UpsertHttpTask` row write — the intent in
+/// the record's slot of `config_json.publication`, `state=finalizing`
+/// and `rename_pending=true` land in one statement (the state and the
+/// intent share one transaction); clear_intent clears the flag the same
+/// way. The pending list is session in-memory bookkeeping (cross-restart
+/// read-back rides on the row: the startup read restores the record).
 pub(super) struct PersistJournal {
     persist: Option<PersistHandle>,
     /// Row mirror (shared with the driver; the critical section only
@@ -3094,8 +3095,22 @@ async fn drive_segmented(
                 HttpLimiter::new(run.limiter.clone()),
                 Arc::new(FlowWaitPulse(live.stall.clone())) as Arc<dyn RateSampleReporter>,
             ));
-            let (coord, join) =
-                coordinator::spawn(&gid_hex, grid, plan, Arc::clone(&throttled), workers_bound);
+            // A multi-source task carries the source ledger (the terminal
+            // rule of all sources failing — see
+            // [`taiji_http::coordinator::spawn_static_multi`]); a
+            // single-source task keeps the bare static assembly.
+            let (coord, join) = if sources.len() > 1 {
+                coordinator::spawn_static_multi(
+                    &gid_hex,
+                    grid,
+                    plan,
+                    Arc::clone(&throttled),
+                    workers_bound,
+                    sources.len() as u32,
+                )
+            } else {
+                coordinator::spawn(&gid_hex, grid, plan, Arc::clone(&throttled), workers_bound)
+            };
             (Arc::new(coord), Some(join), throttled, None)
         }
     };
@@ -3113,8 +3128,9 @@ async fn drive_segmented(
     // first round = the slow-start start (the snapshot-absent domain after
     // the explicit-intent raise); the static control baseline has no AIMD —
     // a fixed split loop (each source = `--split` workers, the connection
-    // face of aria2's fixed segmentation), constant desired, zero
-    // grow/shrink.
+    // face of aria2's fixed segmentation): the desired count is constant
+    // except for a source the ledger removed (multi-source tasks), whose
+    // count drops to zero.
     let pool = Arc::new(match sched_mode {
         SchedulerMode::Dynamic => {
             // The start and the decision face share the same source and
@@ -3436,9 +3452,10 @@ async fn drive_segmented(
                         // source-removal set -> spawn directives honored
                         // (shrink = a lowered desired count; workers exit
                         // gracefully at extent boundaries via should_stop).
-                        // The static baseline's snapshot is always empty ->
-                        // apply is idempotent with zero directives (the
-                        // fixed loop).
+                        // The static baseline's snapshot carries no AIMD
+                        // values, so a healthy source's desired count stays
+                        // the fixed one; a removed source's drops to zero
+                        // and is not refilled.
                         for (source, n) in supervisor_directives(&pool, &stats) {
                             for _ in 0..n {
                                 launch_worker(

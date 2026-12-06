@@ -535,7 +535,16 @@ Upstream reference: libtorrent RC_2_1 @ 53acefea9 (read-only).
   Locally: the failure book is `HpDialReport` over all outbound dials;
   the introducer book is ut_pex first-wins
   (`HolepunchBook::note_introduced`); backoff 60s
-  (RENDEZVOUS_ASK_BACKOFF).
+  (RENDEZVOUS_ASK_BACKOFF). Only a delivering connection that
+  negotiated ut_holepunch is booked. An introducer that leaves, or
+  that the trigger finds unable to relay, leaves the book together
+  with the addresses it delivered, so a later announcement can name
+  another one. The trigger resolves in that order (introducer, live
+  connection, negotiation, backoff) and hands the rendezvous over
+  before it records the backoff (`note_rendezvous_ask`); the lookup
+  (`introducer`) records nothing. A connection that refuses the command
+  because it is closing is forgotten; one whose command queue is full is
+  asked again at the next trigger, and nothing is recorded.
 - holepunch mode: libtorrent marks holepunch-created connections with
   holepunch mode (fast retry + sticky uTP, `set_holepunch_mode` +
   `supports_utp = true`). The Punch dial source here matches:

@@ -444,8 +444,9 @@ pub struct WorkerRig {
 /// — removed sources must not re-enter via scaling) plus pool scale
 /// directives (up = spawn directives fulfilled; down = the desired
 /// count is lowered and workers exit gracefully at extent boundaries
-/// via `should_stop`). A static baseline snapshot is always empty, so
-/// apply is idempotent with zero directives (fixed ring). Telemetry
+/// via `should_stop`). A static baseline snapshot carries no AIMD
+/// values (the fixed ring) and, for a multi-source task, the ledger's
+/// removed set. Telemetry
 /// consumption (gauges / steal counts / slow-start sampling / source
 /// health writeback) belongs to the host driver loop — this face only
 /// folds scheduling directives.
@@ -608,7 +609,7 @@ pub fn launch_worker(
                     // the boundary).
                     if pool.should_stop(source_idx) {
                         debug!(target: "taiji::http::worker", gid = %gid,
-                            source = source_idx, "worker exits at extent boundary (aimd shrink)");
+                            source = source_idx, "worker exits at extent boundary (desired count lowered)");
                         stopped_by_shrink = true;
                         break;
                     }
@@ -663,7 +664,7 @@ pub fn launch_worker(
                             if steal && pool.should_stop(source_idx) {
                                 debug!(target: "taiji::http::worker", gid = %gid,
                                     source = source_idx,
-                                    "worker exits parked (aimd shrink)");
+                                    "worker exits parked (desired count lowered)");
                                 stopped_by_shrink = true;
                                 break;
                             }

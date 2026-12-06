@@ -496,12 +496,37 @@ impl PersistHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Read back terminal done rows (the read face of the renamePending
-    /// startup sweep): all rows with state='done', queue_pos order.
-    pub async fn load_http_done_rows(&self) -> Result<Vec<HttpTaskRow>, StoreError> {
+    /// Explicit terminal exit with a replacement payload (the startup
+    /// adoption of a pre-publication pending-rename row): the terminal
+    /// row takes the given non-terminal state and config payload in one
+    /// transaction; hit = `Written`, no row / non-terminal = idempotent
+    /// skip.
+    pub async fn reopen_http_task_with(
+        &self,
+        gid: &str,
+        state: &str,
+        config_json: &str,
+    ) -> Result<PersistOutcome, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
-            .send(PersistJob::LoadHttpDoneRows { reply: tx })
+            .send(PersistJob::ReopenHttpTaskWith {
+                gid: gid.to_string(),
+                state: state.to_string(),
+                config_json: config_json.to_string(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| StoreError::WriterClosed)?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Read back `done` rows whose config payload carries the literal
+    /// `"rename_pending":true` pair (the read face of the startup
+    /// adoption), queue_pos order.
+    pub async fn load_http_pending_rename_rows(&self) -> Result<Vec<HttpTaskRow>, StoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.job_tx
+            .send(PersistJob::LoadHttpPendingRenameRows { reply: tx })
             .await
             .map_err(|_| StoreError::WriterClosed)?;
         rx.await.map_err(|_| StoreError::WriterClosed)?

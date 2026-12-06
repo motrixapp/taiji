@@ -268,8 +268,10 @@ cover ut_holepunch; libtorrent is the behavioral authority.
   (`src/peer_connection.cpp`): direct dial failed and an introducer is
   known (`find_introducer`, `src/torrent.cpp` — the connection that
   delivered the address via ut_pex) -> rendezvous to the introducer.
-  taiji: introducer bookkeeping fed by ut_pex discovery events; trigger
-  gate = "a dial plan actually ran out" (engine dial-failure reports).
+  taiji: introducer bookkeeping fed by ut_pex discovery events (only
+  from connections that negotiated ut_holepunch; a departed introducer
+  leaves the book); trigger gate = "a dial plan actually ran out"
+  (engine dial-failure reports).
 - `failed(0x02)` handling: libtorrent only logs it (its handling logic is
   a TODO there); taiji does the same — debug log, no action.
 - Malformed input: every malformed branch in libtorrent is a silent return

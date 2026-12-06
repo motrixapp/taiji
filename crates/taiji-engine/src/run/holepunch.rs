@@ -22,9 +22,9 @@ use std::time::Instant;
 
 use tracing::{debug, info};
 
-use taiji_bt::holepunch::{HpError, RelayAction, UtHolepunch, relay_decision};
+use taiji_bt::holepunch::{HolepunchBook, HpError, RelayAction, UtHolepunch, relay_decision};
 use taiji_bt::peer::PeerHandle as _;
-use taiji_bt::peer::{HolepunchEvent, PeerCommand, PeerTaskHandle};
+use taiji_bt::peer::{HolepunchEvent, PeerCommand, PeerCommandRejected, PeerTaskHandle};
 use taiji_bt::peer_policy::IpGuardHandle;
 
 use std::ops::ControlFlow;
@@ -42,9 +42,10 @@ use crate::tracker::epoch_secs;
 // deltas into [`crate::metrics::SessionMetrics`] (same pattern as the
 // tick.rs two-phase observation family), rendered by /metrics as seven
 // `taiji_holepunch_*_total` series. Observe-only, zero behavior.
-/// Rendezvous sent to an introducer by the trigger surface (feed = the
-/// send point in [`handle_hp_dial_report`]; counted at send, no receipt
-/// accounting — libtorrent has no receipt surface either).
+/// Rendezvous sent to an introducer by the trigger surface (feed =
+/// [`dispatch_rendezvous`], when the introducer's connection took the
+/// command; no receipt accounting — libtorrent has no receipt surface
+/// either).
 pub(crate) static HP_RENDEZVOUS_SENT: AtomicU64 = AtomicU64::new(0);
 /// Relay Introduce action (feed = the introduce arm of
 /// [`relay_introduce`]; one introduction sends at most two connect
@@ -59,14 +60,17 @@ pub(crate) static HP_PUNCH_DIALS: AtomicU64 = AtomicU64::new(0);
 /// BH_HOLEPUNCH_MODE=0 punch dials take the regular plan and still
 /// count, keeping the observation surface purely additive).
 pub(crate) static HP_PUNCH_ESTABLISHED: AtomicU64 = AtomicU64::new(0);
-/// Introducer hits (feed = [`handle_hp_dial_report`]; `HolepunchBook::
-/// rendezvous_target` = Some — the failed address has a live PEX
-/// introducer and the backoff has elapsed).
+/// Introducer hits (feed = [`handle_hp_dial_report`];
+/// [`dispatch_rendezvous`] = Some — the failed address has a live PEX
+/// introducer that negotiated ut_holepunch, the backoff has elapsed and
+/// the rendezvous was handed to it). An introducer that left is not a
+/// hit.
 pub(crate) static HP_INTRODUCER_HITS: AtomicU64 = AtomicU64::new(0);
-/// No introducer (feed = [`handle_hp_dial_report`]; rendezvous_target =
-/// None — the failed address has no PEX delivery record / backoff not
-/// elapsed / TTL expired. Denominator = hits + no, quantifying the
-/// punchability rate).
+/// No introducer (feed = [`handle_hp_dial_report`];
+/// [`dispatch_rendezvous`] = None — the failed address has no PEX
+/// delivery record / backoff not elapsed / TTL expired / the introducer
+/// left, cannot relay, or its command queue is full. Denominator = hits
+/// + no, quantifying the punchability rate).
 pub(crate) static HP_NO_INTRODUCER: AtomicU64 = AtomicU64::new(0);
 /// Punch window exhausted with total silence (feed = the give-up point
 /// of the transit punch path; zero peer replies across the whole attempt
@@ -448,40 +452,87 @@ pub(super) fn handle_hp_dial_report(report: HpDialReport, state: &mut EngineLoop
         }
     }
     state.hp_book.note_dial_failed(report.addr, now);
-    let Some(relay_cuid) = state.hp_book.rendezvous_target(&report.addr, now) else {
+    let Some(relay_cuid) = dispatch_rendezvous(&mut state.hp_book, &state.faces, &report.addr, now)
+    else {
         // Observation family: no introducer (the failed address has no
-        // PEX delivery record / backoff not elapsed / TTL expired — the
-        // denominator paired with hits for the punchability rate).
+        // PEX delivery record / backoff not elapsed / TTL expired / the
+        // introducer left, cannot relay, or its command queue is full —
+        // the denominator paired with hits for the punchability rate).
         HP_NO_INTRODUCER.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    // Observation family: introducer hit (a live PEX introducer exists
-    // and the backoff has elapsed).
+    // Observation family: introducer hit (a live PEX introducer exists,
+    // the backoff has elapsed and the rendezvous was handed to it).
     HP_INTRODUCER_HITS.fetch_add(1, Ordering::Relaxed);
+    // Observation family: rendezvous sent (feed = the hand-off point; no
+    // receipt accounting).
+    HP_RENDEZVOUS_SENT.fetch_add(1, Ordering::Relaxed);
+    debug!(target: "taiji::core::engine", target = %report.addr,
+        introducer = relay_cuid, "rendezvous handed to the introducer");
+}
+
+/// The hole-punch trigger's rendezvous, as one step: the failed target
+/// has an introducer; that introducer is a registered connection which
+/// negotiated ut_holepunch; the backoff has elapsed; the rendezvous is
+/// handed to that connection. Returns the introducer's cuid with the ask
+/// recorded — and it is recorded only when the connection took the
+/// command, so nothing that fails on the way burns the window. An
+/// introducer found unusable here (gone, or its connection already
+/// closing) leaves the book on the spot, so a later live announcement of
+/// the target may name another one (first-wins would keep the departed
+/// one until its TTL). A full command queue changes nothing: the next
+/// trigger asks again.
+pub(super) fn dispatch_rendezvous(
+    book: &mut HolepunchBook,
+    faces: &[FaceState],
+    addr: &SocketAddr,
+    now: Instant,
+) -> Option<u64> {
+    let cuid = book.introducer(addr, now)?;
     // The introducer must be a live connection that negotiated
     // ut_holepunch (find_introducer, `torrent.cpp`; the
     // supports_holepunch gate).
-    let Some((handle, supports)) = state.faces.iter().find_map(|f| {
-        let h = handle_for_cuid(f, relay_cuid)?;
-        Some((h.clone(), h.supports_holepunch()))
-    }) else {
-        debug!(target: "taiji::core::engine", cuid = relay_cuid,
+    let Some(handle) = faces.iter().find_map(|f| handle_for_cuid(f, cuid)) else {
+        debug!(target: "taiji::core::engine", cuid,
             "introducer gone: rendezvous skipped");
-        return;
+        book.remove_introducer(cuid);
+        return None;
     };
-    if !supports {
-        debug!(target: "taiji::core::engine", cuid = relay_cuid,
+    if !handle.supports_holepunch() {
+        debug!(target: "taiji::core::engine", cuid,
             "introducer without holepunch negotiation: rendezvous skipped");
-        return;
+        book.remove_introducer(cuid);
+        return None;
     }
-    debug!(target: "taiji::core::engine", target = %report.addr,
-        introducer = relay_cuid, "sending rendezvous to introducer");
-    // Observation family: rendezvous sent (feed = the send point; no
-    // receipt accounting).
-    HP_RENDEZVOUS_SENT.fetch_add(1, Ordering::Relaxed);
-    let _ = handle.command(PeerCommand::SendHolepunch(UtHolepunch::Rendezvous {
-        ep: report.addr,
-    }));
+    if book.in_ask_window(addr, now) {
+        return None;
+    }
+    debug!(target: "taiji::core::engine", target = %addr, introducer = cuid,
+        "sending rendezvous to introducer");
+    if let Err(rejected) = handle.command(PeerCommand::SendHolepunch(UtHolepunch::Rendezvous {
+        ep: *addr,
+    })) {
+        debug!(target: "taiji::core::engine", cuid, ?rejected,
+            "rendezvous not handed to the introducer");
+        if matches!(rejected, PeerCommandRejected::Closed) {
+            book.remove_introducer(cuid);
+        }
+        return None;
+    }
+    book.note_rendezvous_ask(addr, now);
+    Some(cuid)
+}
+
+/// Whether a connection can serve as an introducer: it is registered
+/// and negotiated ut_holepunch. The rendezvous is sent to the delivering
+/// connection itself, so a sender that cannot relay is never booked —
+/// booking it would hold the target's introducer slot (first-wins) for
+/// the entry's whole lifetime.
+pub(super) fn introducer_capable(faces: &[FaceState], from: u64) -> bool {
+    faces
+        .iter()
+        .find_map(|f| handle_for_cuid(f, from))
+        .is_some_and(|handle| handle.supports_holepunch())
 }
 
 /// (ip, port) -> (face, cuid) connection-table lookup (find_peer
@@ -535,6 +586,7 @@ mod tests {
     use std::time::Duration;
 
     use taiji_bt::choke::{LeecherChoke, SeederChoke};
+    use taiji_bt::holepunch::HOLEPUNCH_BOOK_CAP;
     use taiji_bt::mse::CryptoLevel;
     use taiji_bt::peer_policy::FilterRule;
     use taiji_bt::peer_wire::Reserved;
@@ -1063,5 +1115,207 @@ mod tests {
             actual_port,
             t0 + DHT_DIAL_DEDUP_WINDOW,
         ));
+    }
+
+    /// Registers a real peer task on face 0 under `cuid`. Returns the
+    /// handle, the test-side wire and the task's join handle.
+    async fn registered_peer(
+        faces: &mut [FaceState],
+        cuid: u64,
+        negotiated: bool,
+    ) -> (
+        PeerTaskHandle,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<taiji_bt::peer::PeerEnd>,
+    ) {
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, join, _data) = taiji_bt::peer::PeerTask::spawn(
+            &CancellationToken::new(),
+            local,
+            taiji_bt::peer::PeerConfig::flat(),
+        );
+        if negotiated {
+            inject_holepunch_handshake(&mut remote, &handle).await;
+        }
+        faces[0].peer_cuids.push(cuid);
+        faces[0].peers.push(handle.clone());
+        (handle, remote, join)
+    }
+
+    /// A departed introducer is forgotten at the lookup that finds it
+    /// gone, so a later live announcement of the same target takes the
+    /// slot (first-wins would otherwise keep the departed one until its
+    /// TTL) and the rendezvous goes out over the live connection.
+    #[tokio::test]
+    async fn an_introducer_that_left_is_forgotten_and_a_live_one_takes_over() {
+        let mut faces = vec![hp_face()];
+        let target = test_addr("203.0.113.60:6881");
+        let t0 = Instant::now();
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        // cuid 7 delivered the target and left since: it is in no face.
+        book.note_introduced(target, 7, t0);
+        book.note_dial_failed(target, t0);
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0),
+            None,
+            "a departed introducer cannot be asked"
+        );
+
+        let (_live, mut remote, _join) = registered_peer(&mut faces, 9, true).await;
+        book.note_introduced(target, 9, t0 + Duration::from_secs(1));
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0 + Duration::from_secs(2)),
+            Some(9),
+            "the departed introducer must not hold the target's slot"
+        );
+        let frame = read_holepunch(&mut remote, Duration::from_millis(500)).await;
+        assert_eq!(frame, Some(UtHolepunch::Rendezvous { ep: target }));
+    }
+
+    /// An introducer that is registered but never negotiated
+    /// ut_holepunch cannot relay: nothing goes out, the introducer is
+    /// forgotten, and the backoff window is left closed for the
+    /// introducer that can.
+    #[tokio::test]
+    async fn an_introducer_without_holepunch_never_burns_the_ask_window() {
+        let mut faces = vec![hp_face()];
+        let target = test_addr("203.0.113.61:6881");
+        let t0 = Instant::now();
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        let _ = registered_peer(&mut faces, 8, false).await;
+        book.note_introduced(target, 8, t0);
+        book.note_dial_failed(target, t0);
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0),
+            None,
+            "a connection without ut_holepunch cannot be asked"
+        );
+        assert_eq!(
+            book.introducer(&target, t0),
+            None,
+            "the unusable introducer is forgotten, not kept"
+        );
+        assert!(
+            !book.in_ask_window(&target, t0),
+            "nothing was handed over: no window"
+        );
+        let (_live, mut remote, _join) = registered_peer(&mut faces, 9, true).await;
+        book.note_introduced(target, 9, t0 + Duration::from_secs(1));
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0 + Duration::from_secs(2)),
+            Some(9),
+            "the skipped introducer must not have burned the ask window"
+        );
+        assert_eq!(
+            read_holepunch(&mut remote, Duration::from_millis(500)).await,
+            Some(UtHolepunch::Rendezvous { ep: target })
+        );
+    }
+
+    /// An introducer whose connection already closed, before the leave
+    /// reached the face table: the command is refused, the introducer is
+    /// forgotten, and no window is recorded for a rendezvous that never
+    /// went out.
+    #[tokio::test]
+    async fn a_closing_introducer_is_forgotten_and_no_window_is_recorded() {
+        let mut faces = vec![hp_face()];
+        let target = test_addr("203.0.113.63:6881");
+        let t0 = Instant::now();
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        let (handle, mut remote, join) = registered_peer(&mut faces, 9, true).await;
+        // The connection ends; the face table still lists it (the leave
+        // event has not been processed yet).
+        handle.shutdown();
+        // Joined, so what follows exercises a refused command and not a
+        // shutdown still in flight.
+        tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .unwrap_or_else(|e| panic!("join budget: {e}"))
+            .unwrap_or_else(|e| panic!("join: {e}"));
+        book.note_introduced(target, 9, t0);
+        book.note_dial_failed(target, t0);
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0),
+            None,
+            "a closing connection cannot be asked"
+        );
+        assert_eq!(
+            book.introducer(&target, t0),
+            None,
+            "the closing introducer is forgotten"
+        );
+        assert!(
+            !book.in_ask_window(&target, t0),
+            "nothing was handed over: no window"
+        );
+        assert_eq!(
+            read_holepunch(&mut remote, Duration::from_millis(200)).await,
+            None,
+            "no rendezvous reached the wire"
+        );
+    }
+
+    /// The PEX-side gate: only a registered connection that negotiated
+    /// ut_holepunch is booked as an introducer; an unknown cuid and a
+    /// connection without the extension are not.
+    #[tokio::test]
+    async fn only_a_negotiated_connection_can_be_an_introducer() {
+        let mut faces = vec![hp_face()];
+        assert!(!introducer_capable(&faces, 7), "cuid 7 is not registered");
+        let _ = registered_peer(&mut faces, 8, false).await;
+        assert!(
+            !introducer_capable(&faces, 8),
+            "registered but without ut_holepunch"
+        );
+        let _ = registered_peer(&mut faces, 9, true).await;
+        assert!(introducer_capable(&faces, 9), "registered and negotiated");
+        assert!(
+            !introducer_capable(&faces, 8),
+            "the earlier one is unchanged"
+        );
+    }
+
+    /// The backoff gate holds after a real ask, on the wire: a second
+    /// trigger inside the window is refused and nothing is re-sent; the
+    /// next one after the window goes out.
+    #[tokio::test]
+    async fn a_live_introducer_is_asked_once_per_window() {
+        let mut faces = vec![hp_face()];
+        let target = test_addr("203.0.113.62:6881");
+        let t0 = Instant::now();
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        let (_live, mut remote, _join) = registered_peer(&mut faces, 9, true).await;
+        book.note_introduced(target, 9, t0);
+        book.note_dial_failed(target, t0);
+        assert_eq!(dispatch_rendezvous(&mut book, &faces, &target, t0), Some(9));
+        assert_eq!(
+            dispatch_rendezvous(&mut book, &faces, &target, t0 + Duration::from_secs(59)),
+            None,
+            "inside the window: no second ask"
+        );
+        assert_eq!(
+            read_holepunch(&mut remote, Duration::from_millis(500)).await,
+            Some(UtHolepunch::Rendezvous { ep: target }),
+            "the first ask reached the wire"
+        );
+        assert_eq!(
+            read_holepunch(&mut remote, Duration::from_millis(200)).await,
+            None,
+            "the refused ask sent nothing"
+        );
+        assert_eq!(
+            dispatch_rendezvous(
+                &mut book,
+                &faces,
+                &target,
+                t0 + taiji_bt::holepunch::RENDEZVOUS_ASK_BACKOFF
+            ),
+            Some(9),
+            "the window elapsed: the next ask goes out"
+        );
+        assert_eq!(
+            read_holepunch(&mut remote, Duration::from_millis(500)).await,
+            Some(UtHolepunch::Rendezvous { ep: target })
+        );
     }
 }

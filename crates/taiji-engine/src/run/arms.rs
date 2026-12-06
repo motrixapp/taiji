@@ -1582,6 +1582,10 @@ pub(super) fn handle_peer_left(
         if let Some(book) = &state.super_seed {
             book.leave(cuid);
         }
+        // The departed connection can no longer relay a rendezvous: the
+        // addresses it delivered lose it as their introducer (otherwise
+        // first-wins bookkeeping would keep naming it until its TTL).
+        state.hp_book.remove_introducer(cuid);
         debug!(target: "taiji::core::engine", face = fi, cuid,
             "peer left: rarity counts subtracted");
     }

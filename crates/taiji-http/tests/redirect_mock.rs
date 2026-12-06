@@ -306,7 +306,7 @@ async fn read_timeout_wired() {
     let res = c
         .get(&format!("http://{addr}/slow"), &RequestCtx::default())
         .await;
-    assert!(matches!(res, Err(HttpError::Transport(_))), "{res:?}");
+    assert!(matches!(res, Err(HttpError::Unreachable(_))), "{res:?}");
     assert!(
         t0.elapsed() >= std::time::Duration::from_millis(45),
         "failed too fast for a read timeout: {:?}",
@@ -700,14 +700,14 @@ async fn loopback_initial_redirect_to_linklocal_literal_allowed() {
         .await;
     match res {
         // Allowed: the request goes out; the unreachable link-local
-        // endpoint yields a transport error.
-        Err(HttpError::Transport(_)) => {}
+        // endpoint yields no answer.
+        Err(HttpError::Unreachable(_)) => {}
         Err(e @ HttpError::RedirectToRestrictedIp { .. }) => {
             panic!(
                 "a loopback initial must not reject restricted targets \
              (the aligned-initial policy): {e:?}"
             )
         }
-        other => panic!("expected a transport error (the target is unreachable), got {other:?}"),
+        other => panic!("expected no answer from the unreachable target, got {other:?}"),
     }
 }

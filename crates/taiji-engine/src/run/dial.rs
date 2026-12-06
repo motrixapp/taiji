@@ -1063,10 +1063,14 @@ pub(super) fn handle_pex_event(
     // Introducer bookkeeping (first-wins): a fresh address records the
     // delivering connection's cuid — if a direct connection to it fails
     // later, the rendezvous query targets that connection (find_introducer
-    // bookkeeping, libtorrent torrent.cpp). dropped addresses are not booked
-    // (not dial candidates).
-    for addr in &fresh {
-        state.hp_book.note_introduced(*addr, ev.from, now);
+    // bookkeeping, libtorrent torrent.cpp). Only a sender that can relay
+    // is booked (the rendezvous goes to it; see
+    // [`super::holepunch::introducer_capable`]). dropped addresses are not
+    // booked (not dial candidates).
+    if super::holepunch::introducer_capable(&state.faces, ev.from) {
+        for addr in &fresh {
+            state.hp_book.note_introduced(*addr, ev.from, now);
+        }
     }
     // Immediate-dial gate (a batch-level verdict: registered/switch/target
     // cannot change between addresses inside the single-writer synchronous

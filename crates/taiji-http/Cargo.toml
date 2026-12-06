@@ -107,6 +107,9 @@ serde_json = { workspace = true }
 # re-exports via the same feature set (built together with the main
 # dependency).
 suppaftp = { workspace = true }
+# The paused clock of the wait tests (a patience of minutes passes in a
+# moment).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

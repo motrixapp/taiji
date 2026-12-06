@@ -882,6 +882,16 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
             Ok(())
         }),
     ),
+    // taiji extension: how long a task whose requests get no answer keeps
+    // waiting for the network before it fails. 0 = it never gives up.
+    OptionDecl::table_row(
+        "http-offline-wait",
+        OptionFace::http_runtime(),
+        HttpTaskApply::Runtime(|o, v| {
+            o.offline_wait = Duration::from_secs(parse_u64_domain(v, "--http-offline-wait", 0)?);
+            Ok(())
+        }),
+    ),
     // taiji extension (aria2 has no window option — a capability extension
     // + experiment window, declared difference): h2 flow-control adaptive
     // window growth (ping/BDP estimation). Default false = the static

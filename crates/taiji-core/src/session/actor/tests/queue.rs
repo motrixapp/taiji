@@ -1269,13 +1269,20 @@ async fn error_task_unpause_requeues_reprobe() {
     };
     let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer");
     let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
-    // Unreachable origin (port 1 refuses) -> the probe fails
-    // immediately -> Error.
+    // The source passes the probe and answers 404 on the data plane:
+    // five failures and the task is in Error. (A refused port would be
+    // no answer: the task would wait for the network instead of
+    // failing.)
+    let origin = spawn_drifting_origin(
+        Arc::new((0..24 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()),
+        404,
+    )
+    .await;
     let gid = gid_of(
         &call(
             &handle,
             SessionCommand::AddUri {
-                uris: vec!["http://127.0.0.1:1/f.bin".to_string()],
+                uris: vec![origin.url("f.bin")],
                 options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
                 position: None,
             },
@@ -1346,13 +1353,20 @@ async fn error_task_unpause_rejected_when_reopen_persist_fails() {
     };
     let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer");
     let (handle, join) = SessionActor::spawn_with_persist(SessionOptions { global }, Some(persist));
-    // Unreachable origin (port 1 refuses) -> the probe fails
-    // immediately -> Error.
+    // The source passes the probe and answers 404 on the data plane:
+    // five failures and the task is in Error. (A refused port would be
+    // no answer: the task would wait for the network instead of
+    // failing.)
+    let origin = spawn_drifting_origin(
+        Arc::new((0..24 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()),
+        404,
+    )
+    .await;
     let gid = gid_of(
         &call(
             &handle,
             SessionCommand::AddUri {
-                uris: vec!["http://127.0.0.1:1/f.bin".to_string()],
+                uris: vec![origin.url("f.bin")],
                 options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
                 position: None,
             },

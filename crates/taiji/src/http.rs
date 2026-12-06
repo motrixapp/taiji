@@ -163,6 +163,13 @@ pub struct HttpArgs {
     /// writing is never stalled. aria2 has no such option).
     #[arg(long = "http-stall-window")]
     pub http_stall_window: Option<u64>,
+    /// How many seconds a task whose requests get no answer (connection
+    /// refused, unreachable, reset, timeout, name not resolving) keeps
+    /// waiting for the network before it fails (taiji extension
+    /// `--http-offline-wait`; default 600; 0 = never give up. aria2 has
+    /// no such option: an outage is spent against --max-tries).
+    #[arg(long = "http-offline-wait")]
+    pub http_offline_wait: Option<u64>,
     /// Scheduling mode (taiji extension `--http-scheduler=dynamic|static`;
     /// default dynamic = guided self-scheduling + the AIMD connection
     /// loop; static = fixed splitting as control/fallback (no AIMD or
@@ -972,6 +979,9 @@ impl HttpArgs {
         }
         if let Some(v) = self.http_stall_window {
             options.insert("http-stall-window".to_string(), v.to_string());
+        }
+        if let Some(v) = self.http_offline_wait {
+            options.insert("http-offline-wait".to_string(), v.to_string());
         }
         if let Some(v) = self
             .http_scheduler

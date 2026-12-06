@@ -502,9 +502,11 @@ pub enum HttpFailureKind {
     Bare,
     /// `taiji.http.unexpected_response`: the original HTTP status code.
     Status(u16),
-    /// `taiji.http.transport`: the read idle timeout (constructed
-    /// directly at the task-level stall closure, `--timeout` zero byte
-    /// growth).
+    /// `taiji.http.transport`: the read idle timeout. Constructed by the
+    /// single-connection driver when its own `--timeout` watch on the
+    /// stream is what ended the task, after the stream's restarts ran
+    /// out; an idle the client's read reports is a cut and keeps the
+    /// network's code.
     TransportTimeout,
 }
 
@@ -531,8 +533,8 @@ pub fn try_http_numeric_code(engine_code: &str, kind: HttpFailureKind) -> Option
             _ => None,
         },
         "taiji.http.transport" => match kind {
-            // The read idle timeout = the task-level stall-closure
-            // sub-kind (the transport face's only direct row).
+            // The read idle timeout = the single-connection driver's
+            // own watch (the transport face's only direct row).
             HttpFailureKind::TransportTimeout => Some(NUM_TIME_OUT),
             // DNS/connect refused/reset/TLS stay in the error-chain text,
             // always Bare -> the 6 fallback row (aria2's DNS-specific 19

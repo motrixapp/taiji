@@ -78,6 +78,11 @@ with the full disk-write/rename pipeline. Module map:
   replay).
 - `retry`: `--max-tries`/`--retry-wait` backoff parameters (consumed
   by the extent-level drivers).
+- `network`: the per-task wait for requests that get no answer
+  (`HttpError::Unreachable`): the wait ladder, the patience
+  (`--http-offline-wait`) and the wake-up on a reported network
+  change. A response that began and then failed is `HttpError::Cut`:
+  an answer, booked through the coordinator's held cut.
 - Block grid + dynamic extent two-layer scheduler (SPEC §4.3/§4.4,
   the SegmentSource abstraction); multi-source allocation (SPEC §4.7).
 - `grid`: block grid + bitmap accounting (the persistence-layer
@@ -577,7 +582,10 @@ Upstream anchor mapping:
 - URI-level retry: aria2's URI-level max-tries; the probe adds a
   50ms backoff floor so 5 attempts span 50/100/200/400ms and
   necessarily cross a same-moment connect-burst window (tens of ms)
-  — backoff absorbs connect-phase RST noise.
+  — backoff absorbs connect-phase RST noise. A probe that gets no
+  answer is not the end of the task: `probe_uri_waiting` books every
+  attempt with the task's wait, and the task's driver probes again
+  after a wait (`network.rs`).
 - Content-Range parsing covers the two RFC 7233 shapes; `bytes */*`
   and unparseable forms are outside the classification table.
 - The engine total-length cap (grid::MAX_TOTAL_LEN, 16 TiB) rejects
@@ -801,6 +809,15 @@ product):
 Single-source assembly (`spawn`/`spawn_dynamic`) assembles no source
 ledger: behavior stays byte-identical to the pre-existing semantics
 (Abandon/success reports bookkeep as no-ops).
+
+A multi-source static task assembles the same ledger
+(`spawn_static_multi`), on the static plan: the plan is one shared
+extent queue, so an abandoned extent returns to its head and a
+surviving source's workers take it. The ledger supplies the terminal
+rule. Without it a worker that reached the failure cap exited quietly
+and the supervisor refilled its slot with a fresh budget on the next
+tick, so a static task whose sources all failed stayed `downloading`
+until it was paused or removed.
 
 ### Actor boundary
 
@@ -1182,7 +1199,11 @@ surface) and the chain is expanded to one line. Before flattening into
 class) are carried typed as `HttpError::DnsPermanent` (retry semantics
 cross-checked against aria2 `NAME_RESOLVE_ERROR` direct failure,
 `AbstractCommand.cc`); the string code stays `taiji.http.transport`.
-`Other` is not counted.
+The classes that mean the request got no answer — the connection was
+not established, was refused, was reset or cut, timed out, or the
+name would not resolve for the moment — are carried typed as
+`HttpError::Unreachable` (`crate::network`, the worker's failure arm
+below); same code. `Other` is not counted.
 
 ### CA certificates
 
@@ -1396,6 +1417,73 @@ clamped (not fuzzed) window back to the pool, so no other worker
 claims the extent inside the server's wait window. Retry density
 stays bounded by `WORKER_FAILURE_CAP` and AIMD multiplicative
 decrease.
+
+### Requests that get no answer
+
+A failed request is one of three different things.
+
+Either the source answered — a status, a protocol contradiction, a TLS
+alert — and the answer is a fact about the source, booked in the
+failure budget and the source ledger.
+
+Or a response began and then failed (`HttpError::Cut`): the connection
+was cut, the body stopped short of what it stands for, a read went
+idle. The source answered that too — its head arrived — and the
+failure is booked, only not at once. At the start of an outage every
+request in flight ends this way in the same instant; booked as they
+came, five connections removed a source before anyone saw that the
+network was down, and a task with several sources failed inside a
+second or two. So the coordinator holds each cut
+(`CoordinatorMsg::AbandonCut`) and books one failure against the source
+for every window of two seconds (`CUT_WINDOW`) in which it goes on
+being cut with nothing else heard of it. A success, an answered failure
+or silence from the same source ends the stretch, so nothing from
+before it is booked afterwards, and a network that flaps — cut,
+refused, cut, refused — books nothing. What becomes of the booked
+failure is each budget's own rule, unchanged: a source that is cut only
+after it has delivered something keeps going on the default scheduler
+(the `mMadeProgress` rule — the first failure again — and every extent
+it completes clears what it had cut); one that is cut before it
+delivers anything is removed after five windows; a static worker and a
+small-file range count every cut against their own cap, and a task
+with one source has no ledger to hold cuts with.
+
+Or nothing answered (`HttpError::Unreachable`: connection refused or
+never established, timed out, name not resolving for the moment): a
+fact about the path, and true of every source at once while the local
+network is down. Spending the budgets on it ended the task within
+seconds of an outage beginning — about one on the grid paths, where
+`--max-tries` ran out for one source and the source ledger for
+several — and left the breakpoint behind.
+
+An unanswered request is therefore booked nowhere: not in the failure
+budget, not in the source ledger (the abandon goes back to the pool
+through `abandon_unreachable`), not in the single-source `--max-tries`
+verdict. The worker waits and asks again, releasing its host permit
+for a long wait as any backoff does. The task gives up only when no
+answer has come for longer than `--http-offline-wait`: `Fatal::Protocol`
+with the reason, so a source that is really down still ends the task,
+on a clock instead of a count. `network.rs` holds the wait, the ladder
+and the patience, and the decision itself (`NetworkWait::unanswered`),
+which every caller shares: a failure the source reported keeps the old
+accounting, and so does one that received bytes. Both are answers, and
+both end the stretch of silence. Whether a request received bytes is a
+fact about that request alone (`ByteTally`, counted for one fetch): the
+heartbeat ring has the same count but only the dynamic groups assemble
+one, and what the task wrote as a whole says nothing about a single
+request.
+
+A cut is an answer, but a weak one. A source that is only ever cut, or
+cut and left unanswered by turns, is never silent for a whole
+patience, never stays cut for a whole window and so is never booked —
+and delivers nothing. Nothing bounded that: the task stayed active at
+no progress for good. The patience bounds it as it bounds silence.
+When no byte of the file has landed for `--http-offline-wait`, the
+next cut ends the task (`NetworkWait::note_cut`: "no byte of the file
+has arrived for 600s (gave up: --http-offline-wait 600s): …"). A byte
+starts the patience over, a patience of zero never gives up, here as
+everywhere, and a failure the source reported is not judged by it —
+its own budget is.
 
 ### Per-host permit yield
 
@@ -1638,6 +1726,33 @@ The HTTP `SegmentTransport` implementations
   face has; its error shape keeps the `body overruns extent`
   Transport payload (no Range echo anchor exists, so any overrun
   contradicts the probe declaration and is not tolerated).
+- The bound cuts both ways: a response that ends before the length
+  the probe declared is a cut (`HttpError::Cut`, "response ended after
+  N bytes, short of the M it stands for"), not a finished body. A
+  response that carries no length of its own ends where the connection
+  ends, so a proxy or a server closing the connection early used to
+  read as a complete body, and the task took the part it had for the
+  whole file. The single-connection paths start such a stream again
+  (`core.md`, the degraded path) — unless the response carried a
+  length of its own and delivered exactly that many bytes: the server
+  is then saying the file has that many bytes where the probe said
+  otherwise (it changed, or a mirror disagrees), which no restart
+  repairs, and the request fails at once with a `Transport` error.
+  What no engine can tell apart: a response with no length anywhere
+  (`NoRangeNoLength`) ends where the connection ends, so a connection
+  closed cleanly mid-body is the end of the file as far as HTTP/1.1
+  says; a reset, a timeout or a silent connection are still cuts.
+- After the head, the failure is a cut whatever its text says: a
+  body read that fails — reset, short of its length, idle, chunked
+  and stopped between chunks — is `HttpError::Cut` (`client::cut_error`),
+  because the source did answer. The class of the error text is still
+  counted in `taiji_http_errors_total`. A request that fails before
+  any head arrived is classified by that text (`client.rs`, the
+  classification seam).
+- A status the request cannot use is `HttpError::UnexpectedResponse`
+  (`client::status_error`), with one exception: through a proxy, a 502
+  or 504 may be the proxy's own — it could not reach the source — and
+  is `HttpError::Unreachable` instead (`network.rs`).
 - Outbound URIs in logs/errors pass `redact_uri` (query/fragment
   stripped), the crate-wide single redaction point. Both
   transports feed `request_seconds{phase=total}` at extent level,
@@ -1669,6 +1784,13 @@ Per-source health ledger and EWMA-weighted share arbitration
 - All removed with pool work remaining → `taiji.http.no_source`
   (re-entry would let a faulty source pollute shard progress
   repeatedly). Unregistered ordinals count as removed.
+- Not booked: an extent whose request got no answer
+  (`CoordinatorMsg::AbandonUnreachable`). The failure says nothing
+  about the source — while the local network is down it is true of
+  every source at once — so it neither demotes nor removes one. An
+  unreachable source keeps its workers and its share for as long as
+  the task waits (`--http-offline-wait`, `network.rs`); what removes
+  a source is its own answers.
 - Runtime length drift: probe-time mismatches are decided by the
   `crate::probe` merge table (`mirror_mismatch` / `--checksum`
   length-group elimination); runtime drift surfaces as that
@@ -1782,6 +1904,90 @@ Retry/backoff parameters (`crates/taiji-http/src/retry.rs`):
   decisions only (exhaustion and non-retryable failures do not
   count); `retry_with_counted` is the registry-injectable form for
   tests.
+
+## network.rs
+
+The per-task wait for requests that get no answer
+(`crates/taiji-http/src/network.rs`); the worker-side rule is the
+failure arm above.
+
+- What counts: `HttpError::Unreachable` — the client seam's classes
+  connect (including the OS wordings for a network that went away
+  under a connection in flight: no route, network or host down),
+  refused, reset and timeout, and transient DNS — and a permanent name
+  failure, which for a task that has heard from the network before is
+  what an offline machine's lookup looks like on some systems (macOS
+  answers a lookup the same way whether the name does not exist or the
+  machine is offline). A TLS failure is an answer and does not count,
+  including what the peer said during the handshake — an alert, a
+  message it should not have sent. Nor does a failure the source
+  reported — a status, a protocol fact — nor a response that began and
+  then failed (`HttpError::Cut`).
+- Through a proxy (`HttpClient::status_error`): a 502 or 504 may be
+  the proxy's own — it could not reach the source — and is no answer,
+  like the same proxy's tunnel failing ("tunnel error: unsuccessful").
+  A proxy's refusal of the tunnel (407, wrong credentials) is an
+  answer. A 503 stays the source's, and every status is the source's
+  when no proxy is in the way.
+- The decision (`NetworkWait::unanswered`): one place for every
+  caller. `None` = something answered; the caller books the failure as
+  it always did, and the stretch of silence starts over. `Some` = no
+  answer: booked nowhere, the caller asks again after the wait it is
+  given — or ends the task with the reason once the patience is out.
+  A cut is `None` — booked by the caller, held or not — except when no
+  byte of the file has landed for a whole patience (`note_cut`): then
+  it is `Some(Err(..))` too. The bytes a request received come from
+  `ByteTally`, a sink that counts what lands through it for one fetch.
+- The wait (`NetworkWait`, one per task activation, shared by all of
+  its connections): 200ms after the first unanswered request, doubling
+  with each one in a row, capped at 2s (`BACKOFF_CAP`), with the retry
+  fuzz. A request every two seconds per connection is little to ask of
+  a network that is down, and short enough to see one come back. Any
+  answer — a response, bytes into a failed request — starts a new
+  stretch, and so does every byte a fetch lands, told for the first
+  and then at most twice a second (`ByteTally`,
+  `PROGRESS_NOTE_EVERY`): a transfer that outlasts the patience must
+  not leave open the stretch that ended before it began — nor the one
+  a mirror that is gone keeps opening on its own connections while the
+  other source is still writing.
+- The patience (`--http-offline-wait`, default 600s; 0 = never give
+  up): the task gives up when the stretch without an answer is as long
+  as the patience, and keeps giving up until an answer comes (`GaveUp`:
+  "no answer from the network for 600s (gave up: --http-offline-wait
+  600s): …") — and when no byte of the file has landed for as long,
+  whatever its sources answered in between: a cut, and only a cut, is
+  judged by that. A name that has not resolved for the task before is not
+  asked for longer than 10s (`FIRST_NAME_WAIT`): a name that does not
+  exist must still fail, and only a task whose row remembers an earlier
+  probe or earlier progress can tell the two apart. With no patience at
+  all that wait has no end either.
+- The wake-up: `SharedDns::network_changed` (the
+  `taiji.notifyNetworkChange` command) publishes the change on a
+  watch; a task parked in a wait asks again at once. A host that does
+  not report the change gets the ceiling.
+- Where it applies: the grid worker's failure arm, on both schedulers;
+  the probe (while no source is usable and nothing has answered, the
+  unanswered sources are probed again after a wait — an answer from any
+  source means the network reaches a source, and the sources' failure
+  stands as before); the small-file path's two arms — where a range
+  that started on a source that does not answer goes to the next one,
+  and a range of another task's (a batch group's cross-file steal) is
+  waited for on its own task's clock; the single-connection paths in
+  `core.md`, where a stream that ends early — a cut connection, a read
+  idle for `--timeout` — is started again from zero, those paths having
+  no breakpoint, for as long as the wait allows and at most five times
+  for streams whose response began before they died - except that a cut
+  followed by a request that gets no answer was the outage's, and its
+  restart is given back.
+- What a source that keeps failing looks like: a source that answers
+  with an error, again and again, is failing, not silent. Its failures
+  are booked as before, and the task ends on the budget that always
+  ended it. A source that keeps being cut is failing too; it is booked
+  one window at a time ("Requests that get no answer") — and one that
+  is cut and left unanswered by turns, which no window catches, is
+  ended by the patience without a byte.
+- FTP sources are not covered: an FTP connect failure keeps its
+  ordinary meaning.
 
 ## traits.rs
 
@@ -1920,7 +2126,8 @@ materializes decision-face numbers as real worker spawn/exit:
   registered workers claim out, and failover leaves the source no
   participation face.
 - `fixed` is the static baseline: constant per-source desired, no
-  snapshots, `should_stop` always false.
+  snapshots. `should_stop` stays false except for a source the ledger
+  removed (want = 0): its workers claim out at their extent boundary.
 - All-atomic counters, lock-free; race face = single writer
   (supervisor) many readers (workers via `should_stop`/`note_exit`);
   no locks across await.

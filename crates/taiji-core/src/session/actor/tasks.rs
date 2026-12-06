@@ -4055,8 +4055,10 @@ impl SessionActor {
         http_task::release_output_claims(&gid.to_string(), &row.config_json);
         self.jobs.insert(
             gid,
+            // The same sources the task was added with: the row's url
+            // plus its mirrors, as the restart path restores them.
             Job::Http(Box::new(HttpJob {
-                uris: vec![row.url.clone()],
+                uris: http_task::uris_from_mirrors(row.mirrors_json.as_deref(), &row.url),
                 dir: PathBuf::from(&row.dir),
                 out: (!row.out.is_empty()).then(|| row.out.clone()),
                 max_download_limit: 0,

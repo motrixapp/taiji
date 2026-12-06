@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use taiji_http::error::HttpError;
 use taiji_http::finalize::{FinalizeOutcome, Finalizer, RenameIntent, RenameJournal};
+use taiji_http::naming::IncompleteSuffix;
 use taiji_http::partfile::HandlesClosed;
-use taiji_store::persist::{HttpTaskRow, TaskPhase};
+use taiji_store::persist::{
+    HttpTaskRow, HttpTaskSnapshot, PersistHandle, PersistOutcome, TaskPhase,
+};
 use tokio::sync::Notify;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -98,6 +101,320 @@ pub(super) async fn store(
     }
     *crate::lock(mirror) = row;
     Ok(())
+}
+
+/// Rows written before HTTP publication existed recorded a pending
+/// rename as `done` + `rename_pending=true`, with no record. The startup
+/// read loads the active word set only, so such a row would surface as
+/// an ordinary completed task with its data still in the `.part`. Adopt
+/// it: rebuild the record from the row and move it to `finalizing` in
+/// the same write — the restore path drives it from there. Returns the
+/// adopted gids: an adopted row re-entered the active set, so the caller
+/// reads it back.
+///
+/// `active` is the active set as just loaded: a legacy row whose output
+/// paths are in use by an active task — or by a legacy row adopted just
+/// before it — is left alone. Its `.part` is then that task's live file,
+/// not the legacy task's data.
+pub(super) async fn adopt_pending_renames(
+    persist: &PersistHandle,
+    active: &[HttpTaskSnapshot],
+) -> Vec<String> {
+    let rows = match persist.load_http_pending_rename_rows().await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "taiji::core::session", %error,
+                "startup read of pending-rename rows failed (rows left as they are)");
+            return Vec::new();
+        }
+    };
+    // Nothing to adopt: no path is resolved, no file is looked at.
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut taken: Vec<OutputPaths> = Vec::new();
+    for snap in active {
+        let cfg = HttpPersistConfig::from_json(&snap.row.config_json);
+        let suffix = IncompleteSuffix::restore_from_config(
+            Some(&cfg.incomplete_suffix),
+            &IncompleteSuffix::default(),
+        )
+        .map(|s| s.as_str().to_string())
+        .unwrap_or(cfg.incomplete_suffix);
+        if let Some(paths) = output_paths(&snap.row.dir, &snap.row.out, &suffix).await {
+            taken.push(paths);
+        }
+        // A storage move the restart finds in flight: the file may sit in
+        // the row's directory or already in the target one.
+        if let Some(pending) = &cfg.move_pending {
+            if let Some(paths) = output_paths(&pending.to_dir, &snap.row.out, &suffix).await {
+                taken.push(paths);
+            }
+        }
+    }
+    let mut adopted = Vec::new();
+    for row in rows {
+        let Some(record) = legacy_record(&row, &taken).await else {
+            continue;
+        };
+        let adopted_paths = OutputPaths::new(
+            record.intent.part_path.clone(),
+            record.intent.final_path.clone(),
+        )
+        .await;
+        let payload = {
+            let mut cfg = HttpPersistConfig::from_json(&row.config_json);
+            cfg.publication = Some(record);
+            cfg.to_json()
+        };
+        let gid = row.gid.clone();
+        match persist
+            .reopen_http_task_with(&gid, TaskPhase::Finalizing.as_v1_str(), &payload)
+            .await
+        {
+            Ok(PersistOutcome::Written) => {
+                tracing::info!(target: "taiji::core::session", gid = %gid,
+                    "pre-publication pending-rename row adopted (finalizing)");
+                taken.push(adopted_paths);
+                adopted.push(gid);
+            }
+            Ok(_) => {
+                tracing::warn!(target: "taiji::core::session", gid = %gid,
+                    "pending-rename row is no longer terminal; left as it is");
+            }
+            Err(error) => {
+                tracing::warn!(target: "taiji::core::session", gid = %gid, %error,
+                    "pending-rename row adoption write failed; retried at the next start");
+            }
+        }
+    }
+    adopted
+}
+
+/// The two paths a publication touches, each next to the key it is
+/// compared by: the canonical path where it exists (one output reached
+/// through a symlinked or differently spelled directory is still
+/// recognised), the path as written where it does not.
+#[derive(Clone)]
+struct OutputPaths {
+    part: PathBuf,
+    final_path: PathBuf,
+    key_part: PathBuf,
+    key_final: PathBuf,
+}
+
+impl OutputPaths {
+    async fn new(part: PathBuf, final_path: PathBuf) -> OutputPaths {
+        let key_part = path_key(&part).await;
+        let key_final = path_key(&final_path).await;
+        OutputPaths {
+            part,
+            final_path,
+            key_part,
+            key_final,
+        }
+    }
+
+    /// Either of one output's two paths being either of the other's.
+    /// Across kinds too: an output name may end with the suffix, which
+    /// puts one task's final file where another's `.part` goes.
+    fn shares_a_path_with(&self, other: &OutputPaths) -> bool {
+        self.keys().iter().any(|key| other.keys().contains(key))
+    }
+
+    fn keys(&self) -> [&PathBuf; 2] {
+        [&self.key_part, &self.key_final]
+    }
+}
+
+async fn path_key(path: &std::path::Path) -> PathBuf {
+    let path = taiji_io::winpath::to_fs_path(path);
+    if let Ok(key) = tokio::fs::canonicalize(&*path).await {
+        return key;
+    }
+    // Not there yet (the usual case for a final path): its directory
+    // still can be.
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = tokio::fs::canonicalize(dir).await {
+            if let Some(name) = path.file_name() {
+                return dir.join(name);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// `<dir>/<out>` and the same with the incomplete suffix; None for a row
+/// that names no output.
+async fn output_paths(dir: &str, out: &str, suffix: &str) -> Option<OutputPaths> {
+    if dir.is_empty() || out.is_empty() {
+        return None;
+    }
+    let final_path = PathBuf::from(dir).join(out);
+    let mut os = final_path.clone().into_os_string();
+    os.push(suffix);
+    Some(OutputPaths::new(PathBuf::from(os), final_path).await)
+}
+
+/// The record for a pre-publication pending-rename row, or None when the
+/// row had better stay as it is.
+///
+/// The row is the authority. Its paths name the two files; its recorded
+/// length says what they must measure up to — v0.2.0 wrote
+/// `total_done = total_len` at the completion close-out of its range
+/// paths (the block grid and the small-batch drive). The disk has to
+/// agree with the row: the `.part` with exactly that length (the rename
+/// never landed), or no `.part` and a final file of that length (the
+/// rename landed and the flag was never cleared). The degraded
+/// single-connection path of v0.2.0 closed out with no length; for those
+/// rows (0 on record) the `.part` is the only evidence, and only while
+/// it exists — a bare final file could be anybody's. And a `.part` must
+/// not be newer than the row: the data was on disk before the close-out
+/// wrote the row, and a file modified since — a re-added download's
+/// leftover, anybody's file — is not what the row describes. The length
+/// alone cannot tell those apart (`.part` files are preallocated to the
+/// full length), hence the age rule for the shapes that rename. A final
+/// file already in place is only confirmed, nothing moves, so its age is
+/// not held against it. The age rule costs the adoption where the
+/// storage stamps files with a clock of its own (some network file
+/// systems): the row is then left as it is, and the warn names both
+/// stamps. Anything else is not adopted either: a file of another
+/// length, a non-regular file, or an output another task uses is left
+/// where it is.
+async fn legacy_record(row: &HttpTaskRow, taken: &[OutputPaths]) -> Option<PublicationRecord> {
+    let cfg = HttpPersistConfig::from_json(&row.config_json);
+    if cfg.publication.is_some() {
+        return None;
+    }
+    if !cfg.rename_pending {
+        // The store matched the pending flag as text, the payload did
+        // not parse into it: the row is not understood here.
+        tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+            "pending-rename row: config payload does not parse; left as it is");
+        return None;
+    }
+    let suffix = match IncompleteSuffix::restore_from_config(
+        Some(&cfg.incomplete_suffix),
+        &IncompleteSuffix::default(),
+    ) {
+        Ok(suffix) => suffix,
+        Err(error) => {
+            tracing::warn!(target: "taiji::core::session", gid = %row.gid, %error,
+                "pending-rename row: incomplete suffix is not valid; left as it is");
+            return None;
+        }
+    };
+    let Some(paths) = output_paths(&row.dir, &row.out, suffix.as_str()).await else {
+        tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+            "pending-rename row names no output; left as it is");
+        return None;
+    };
+    if taken.iter().any(|t| paths.shares_a_path_with(t)) {
+        tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+            path = %paths.final_path.display(),
+            "pending-rename row: its output is taken by another task; left as it is");
+        return None;
+    }
+    let recorded = match u64::try_from(row.total_done) {
+        Ok(0) => None,
+        Ok(len) => Some(len),
+        Err(_) => {
+            tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+                recorded = row.total_done,
+                "pending-rename row: no usable length; left as it is");
+            return None;
+        }
+    };
+    let (part, final_file) = (
+        file_facts(&paths.part).await,
+        file_facts(&paths.final_path).await,
+    );
+    let (expected_len, shape, renames, file) = match (recorded, part.as_ref(), final_file.as_ref())
+    {
+        (Some(len), Some(file), _) if file.len == len => {
+            (len, "the rename never landed", true, file)
+        }
+        (Some(len), None, Some(file)) if file.len == len => {
+            (len, "the rename landed, flag not cleared", false, file)
+        }
+        (None, Some(file), _) => (
+            file.len,
+            "no length on record: the temporary file as it is",
+            true,
+            file,
+        ),
+        (recorded, found_part, found_final) => {
+            tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+                part = ?found_part, final = ?found_final, recorded = ?recorded,
+                "pending-rename row: no file this row can vouch for; left as it is");
+            return None;
+        }
+    };
+    if renames && !file.not_newer_than(row.updated_at) {
+        tracing::warn!(target: "taiji::core::session", gid = %row.gid,
+            modified = ?file.modified, row = row.updated_at,
+            "pending-rename row: the temporary file is newer than the row; left as it is");
+        return None;
+    }
+    tracing::info!(target: "taiji::core::session", gid = %row.gid, shape,
+        "pending-rename row: data found for the row");
+    Some(PublicationRecord {
+        intent: RenameIntent {
+            gid: row.gid.clone(),
+            part_path: paths.part,
+            final_path: paths.final_path,
+            expected_len,
+            // Minted by the finalizer's own prepare step.
+            reservation_token: String::new(),
+            // The rule every publication follows ([`finish`]): imported
+            // data meeting an occupied target is a conflict, never a
+            // silent rename; anything else takes a numbered name.
+            auto_rename: !cfg.imported_progress || cfg.host_finalize,
+        },
+        phase: PublicationPhase::Publishing,
+        external: false,
+        error: None,
+    })
+}
+
+/// What one of the row's two paths holds on disk.
+#[derive(Debug)]
+struct FileFacts {
+    len: u64,
+    /// `None` where the platform cannot tell.
+    modified: Option<std::time::SystemTime>,
+}
+
+/// How much later than the row a file may look: both stamps are whole
+/// seconds taken from one clock at two moments close together.
+const ROW_TIME_SLACK_SECS: i64 = 2;
+
+impl FileFacts {
+    /// The file was last written no later than the row (within the
+    /// slack). A modification time that cannot be read is no evidence
+    /// either way.
+    fn not_newer_than(&self, row_updated_at: i64) -> bool {
+        let Some(modified) = self.modified else {
+            return true;
+        };
+        let secs = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(i64::MIN, |since| since.as_secs() as i64);
+        secs <= row_updated_at.saturating_add(ROW_TIME_SLACK_SECS)
+    }
+}
+
+/// A regular file's length and modification time. A symlink or any other
+/// non-regular entry does not count: the finalizer's own probe rejects
+/// those, and an adopted row has to be able to close out.
+async fn file_facts(path: &std::path::Path) -> Option<FileFacts> {
+    let meta = tokio::fs::symlink_metadata(taiji_io::winpath::to_fs_path(path))
+        .await
+        .ok()?;
+    meta.is_file().then(|| FileFacts {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }
 
 pub(super) async fn finish(

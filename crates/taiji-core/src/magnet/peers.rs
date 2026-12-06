@@ -497,16 +497,20 @@ pub(super) fn retry_metadata_rendezvous(
                 queue_metadata_peer(queue, face, peer.address, "relay-utp");
                 continue;
             }
-            if book.rendezvous_target(&target, now).is_some() {
-                if peer
+            // The ask is recorded only after the connection took the
+            // command (the liveness and the negotiation checks are
+            // above): a rendezvous that does not go out never burns the
+            // backoff window.
+            if !book.in_ask_window(&target, now)
+                && peer
                     .handle
                     .command(PeerCommand::SendHolepunch(UtHolepunch::Rendezvous {
                         ep: target,
                     }))
                     .is_ok()
-                {
-                    info!(target: "taiji::core::magnet", target = %target, relay = %peer.address, "metadata holepunch rendezvous sent");
-                }
+            {
+                book.note_rendezvous_ask(&target, now);
+                info!(target: "taiji::core::magnet", target = %target, relay = %peer.address, "metadata holepunch rendezvous sent");
             }
         }
     }

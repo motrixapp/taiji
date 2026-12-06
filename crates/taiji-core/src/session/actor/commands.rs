@@ -3981,6 +3981,10 @@ pub(super) fn http_runtime_option_echo(o: &http_task::HttpTaskOpts) -> BTreeMap<
         o.stall_window.as_secs().to_string(),
     );
     m.insert(
+        "http-offline-wait".into(),
+        o.offline_wait.as_secs().to_string(),
+    );
+    m.insert(
         "http-scheduler".into(),
         match o.scheduler {
             taiji_http::scheduler::SchedulerMode::Dynamic => "dynamic".to_string(),

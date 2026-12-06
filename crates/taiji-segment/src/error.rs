@@ -154,6 +154,32 @@ pub enum HttpError {
     #[error("taiji.http.transport: dns permanent failure: {0}")]
     DnsPermanent(String),
 
+    /// The request got no answer: the connection could not be
+    /// established (refused, network or host unreachable), was reset or
+    /// timed out before the response's head arrived, or the name would
+    /// not resolve for the moment (the `taiji_http_errors_total` classes
+    /// `connect`, `refused`, `reset`, `timeout` and the transient
+    /// `dns`). Payload = the error-chain text, URL stripped. Nothing on
+    /// the path spoke for the source, so the failure is no verdict on
+    /// the source or on the task: it says nothing about either when the
+    /// local network is down. Consumers wait and ask again instead of
+    /// spending a failure budget (see `taiji_http::network`). A TLS
+    /// handshake failure is an answer and stays [`HttpError::Transport`].
+    /// The code face is the same `taiji.http.transport`.
+    #[error("taiji.http.transport: unreachable: {0}")]
+    Unreachable(String),
+
+    /// The response began - its head arrived - and then the transfer
+    /// failed: the connection was cut, the body stopped short of what
+    /// it stands for, a read went idle. The source did answer, so this
+    /// is no silence ([`HttpError::Unreachable`]) and is never waited
+    /// out. Whether the source or the network cut it is decided after
+    /// the fact (a burst of cuts at one instant is an outage beginning;
+    /// a source cut again and again is failing). Payload = the
+    /// error-chain text, URL stripped - the reset-signature domain.
+    #[error("taiji.http.transport: cut: {0}")]
+    Cut(String),
+
     /// Authentication challenges exhausted/unanswerable (one code for
     /// HTTP/FTP/SFTP; the numeric face maps to 24 HTTP_AUTH_FAILED).
     /// Payload is diagnostics only (no credentials). A 401 without
@@ -300,9 +326,20 @@ impl HttpError {
     /// constantly false.
     pub fn is_connection_reset(&self) -> bool {
         match self {
-            HttpError::Transport(msg) | HttpError::Ftp(msg) => is_reset_signature(msg),
+            HttpError::Transport(msg)
+            | HttpError::Unreachable(msg)
+            | HttpError::Cut(msg)
+            | HttpError::Ftp(msg) => is_reset_signature(msg),
             _ => false,
         }
+    }
+
+    /// The request got no answer ([`HttpError::Unreachable`]): no
+    /// connection, a cut connection, a timeout or a name that would not
+    /// resolve for the moment. The data plane waits these out; every
+    /// other transport failure keeps the failure budget.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, HttpError::Unreachable(_))
     }
 
     /// Engine-side error classification (the FTP/status-code feed
@@ -334,7 +371,10 @@ impl HttpError {
             // The transport class is already counted at the client's
             // classification seam (before flattening) — None here
             // prevents a double count.
-            HttpError::Transport(_) | HttpError::DnsPermanent(_) => None,
+            HttpError::Transport(_)
+            | HttpError::DnsPermanent(_)
+            | HttpError::Unreachable(_)
+            | HttpError::Cut(_) => None,
             // Other variants have no transport attribution, not
             // counted.
             _ => None,
@@ -360,7 +400,9 @@ impl HttpError {
             Self::RedirectToRestrictedIp { .. } => "taiji.http.redirect_to_restricted_ip",
             Self::CookieFileTooLarge { .. } => "taiji.http.cookie_file_too_large",
             Self::CookieFile(_) => "taiji.http.cookie_file",
-            Self::Transport(_) | Self::DnsPermanent(_) => "taiji.http.transport",
+            Self::Transport(_) | Self::DnsPermanent(_) | Self::Unreachable(_) | Self::Cut(_) => {
+                "taiji.http.transport"
+            }
             Self::AuthFailed(_) => "taiji.auth.failed",
             Self::ChecksumMismatch { .. } => "taiji.http.checksum_mismatch",
             Self::OptionInvalid { .. } => "taiji.option.invalid",

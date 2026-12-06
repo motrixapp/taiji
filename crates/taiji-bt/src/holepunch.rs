@@ -293,7 +293,8 @@ pub const RENDEZVOUS_ASK_BACKOFF: Duration = Duration::from_secs(60);
 /// - `introduced`: ut_pex-delivered address -> delivering connection cuid
 ///   (same bookkeeping as libtorrent's `find_introducer`, `torrent.cpp`);
 /// - `next_ask`: per-target rendezvous backoff (window not elapsed =
-///   the trigger is ignored).
+///   the trigger is ignored; a lapsed window is swept like the other
+///   two memories, so the table never outlives the targets it names).
 #[derive(Debug, Default)]
 pub struct HolepunchBook {
     failed: HashMap<SocketAddr, Instant>,
@@ -358,18 +359,26 @@ impl HolepunchBook {
         self.introduced.insert(addr, (from, now));
     }
 
-    /// Trigger decision: `addr` really failed direct dialing AND a live
-    /// introducer exists AND the backoff has elapsed -> `Some(introducer
-    /// cuid)` (and records the backoff); otherwise None (out-of-window asks
-    /// are ignored, not re-queued — libtorrent fires and forgets at its
-    /// trigger point, `peer_connection.cpp`).
+    /// Every failed target — the trigger's candidates (`addr` really
+    /// failed direct dialing). Which of them carry an introducer is the
+    /// lookup's answer ([`Self::introducer`]).
     pub fn failed_targets(&mut self, now: Instant) -> Vec<SocketAddr> {
         self.prune(now);
         self.failed.keys().copied().collect()
     }
+
+    /// A connection is gone: nothing it delivered can be relayed through
+    /// it any more, so its entries leave the book and a later live
+    /// announcement of the same address may name a new introducer
+    /// (first-wins would otherwise keep the departed one until its TTL).
     pub fn remove_introducer(&mut self, connection: u64) {
         self.introduced.retain(|_, (from, _)| *from != connection);
     }
+
+    /// The introducer of a failed target. A lookup records nothing (it
+    /// only sweeps expired entries), so the caller may look as often as
+    /// it likes; whether that connection is still live and negotiated
+    /// ut_holepunch is the caller's to check before asking.
     pub fn introducer(&mut self, address: &SocketAddr, now: Instant) -> Option<u64> {
         self.prune(now);
         if !self.failed.contains_key(address) {
@@ -377,26 +386,32 @@ impl HolepunchBook {
         }
         self.introduced.get(address).map(|(from, _)| *from)
     }
-    pub fn rendezvous_target(&mut self, addr: &SocketAddr, now: Instant) -> Option<u64> {
-        self.prune(now);
-        if !self.failed.contains_key(addr) {
-            return None;
-        }
-        if self.next_ask.get(addr).is_some_and(|at| *at > now) {
-            return None;
-        }
-        let (cuid, _) = *self.introduced.get(addr)?;
+
+    /// Whether the previous rendezvous ask for `addr` is still inside its
+    /// window — the trigger's gate (an ask inside the window is ignored,
+    /// not re-queued; libtorrent fires and forgets at its trigger point,
+    /// `peer_connection.cpp`). This peek sweeps nothing; a lapsed window
+    /// leaves the table with the next `prune`.
+    pub fn in_ask_window(&self, addr: &SocketAddr, now: Instant) -> bool {
+        self.next_ask.get(addr).is_some_and(|at| *at > now)
+    }
+
+    /// Record a rendezvous ask for `addr`: the window starts now. The
+    /// caller records it once the ask was handed to the introducer, so an
+    /// introducer that could not be asked never burns the window.
+    pub fn note_rendezvous_ask(&mut self, addr: &SocketAddr, now: Instant) {
         self.next_ask.insert(*addr, now + RENDEZVOUS_ASK_BACKOFF);
-        Some(cuid)
     }
 
     /// TTL sweep (run at every entry point; entry counts are <= cap, so a
-    /// full scan per call is cheap).
+    /// full scan per call is cheap). A lapsed backoff is no backoff: its
+    /// entry goes with the rest.
     fn prune(&mut self, now: Instant) {
         self.failed
             .retain(|_, at| now.duration_since(*at) < HOLEPUNCH_ENTRY_TTL);
         self.introduced
             .retain(|_, (_, at)| now.duration_since(*at) < HOLEPUNCH_ENTRY_TTL);
+        self.next_ask.retain(|_, at| *at > now);
     }
 }
 
@@ -570,10 +585,10 @@ mod tests {
         }
     }
 
-    /// Trigger-decision table (rendezvous_target): failure gate / backoff
-    /// gate / TTL gate / introducer gate, each table-driven.
+    /// Trigger-decision table: the failure gate and the introducer gate
+    /// on the lookup, the backoff gate on the ask — each table-driven.
     #[test]
-    fn rendezvous_target_gates_table() {
+    fn introducer_lookup_and_ask_gates_table() {
         let t0 = Instant::now();
         let target = v4([203, 0, 113, 30], 6881);
         let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
@@ -581,26 +596,30 @@ mod tests {
         // No failure memory: no trigger (only addresses with a real
         // direct-dial failure).
         book.note_introduced(target, 11, t0);
-        assert_eq!(book.rendezvous_target(&target, t0), None);
+        assert_eq!(book.introducer(&target, t0), None);
 
-        // Failure + introducer: triggers and returns the introducer cuid.
+        // Failure + introducer: the lookup names the introducer cuid.
         book.note_dial_failed(target, t0);
-        assert_eq!(book.rendezvous_target(&target, t0), Some(11));
+        assert_eq!(book.introducer(&target, t0), Some(11));
 
-        // Backoff gate: ignored within 60s (ignore rather than retry-storm).
-        assert_eq!(
-            book.rendezvous_target(&target, t0 + Duration::from_secs(59)),
-            None
+        // Backoff gate: no previous ask, the window is closed; a recorded
+        // ask opens it and asks inside it are refused (ignore rather than
+        // retry-storm) until it lapses.
+        assert!(!book.in_ask_window(&target, t0));
+        book.note_rendezvous_ask(&target, t0);
+        assert!(
+            book.in_ask_window(&target, t0 + Duration::from_secs(59)),
+            "inside the window"
         );
-        assert_eq!(
-            book.rendezvous_target(&target, t0 + RENDEZVOUS_ASK_BACKOFF),
-            Some(11)
+        assert!(
+            !book.in_ask_window(&target, t0 + RENDEZVOUS_ASK_BACKOFF),
+            "the window elapsed: the next ask goes out"
         );
 
         // Connect succeeded: failure memory cleared, never triggers again.
         book.note_dial_connected(&target);
         assert_eq!(
-            book.rendezvous_target(&target, t0 + RENDEZVOUS_ASK_BACKOFF * 2),
+            book.introducer(&target, t0 + RENDEZVOUS_ASK_BACKOFF * 2),
             None
         );
 
@@ -609,7 +628,78 @@ mod tests {
         // when find_introducer is None, peer_connection.cpp).
         let lonely = v4([203, 0, 113, 31], 6881);
         book.note_dial_failed(lonely, t0);
-        assert_eq!(book.rendezvous_target(&lonely, t0), None);
+        assert_eq!(book.introducer(&lonely, t0), None);
+    }
+
+    /// A lookup never records: however many times an introducer is looked
+    /// up, the first ask still goes out.
+    #[test]
+    fn introducer_lookup_does_not_consume_the_ask_window() {
+        let t0 = Instant::now();
+        let target = v4([203, 0, 113, 33], 6881);
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        book.note_introduced(target, 5, t0);
+        book.note_dial_failed(target, t0);
+        for _ in 0..4 {
+            assert_eq!(book.introducer(&target, t0), Some(5));
+        }
+        assert!(!book.in_ask_window(&target, t0), "lookups are not asks");
+    }
+
+    /// A departed introducer frees its targets: a later announcement
+    /// names the new introducer, and a target introduced by a connection
+    /// that is still up is untouched.
+    #[test]
+    fn remove_introducer_frees_its_targets_for_a_live_announcer() {
+        let t0 = Instant::now();
+        let a = v4([203, 0, 113, 50], 6881);
+        let b = v4([203, 0, 113, 51], 6881);
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        book.note_introduced(a, 7, t0);
+        book.note_introduced(b, 8, t0);
+        book.note_dial_failed(a, t0);
+        book.note_dial_failed(b, t0);
+
+        book.remove_introducer(7);
+        assert_eq!(book.introducer(&a, t0), None, "the departed connection");
+        assert_eq!(book.introducer(&b, t0), Some(8), "the live one stays");
+        // First-wins no longer blocks the departed introducer's slot.
+        book.note_introduced(a, 9, t0);
+        assert_eq!(book.introducer(&a, t0), Some(9));
+        // The same for the next introducer when it leaves.
+        book.remove_introducer(9);
+        assert_eq!(book.introducer(&a, t0), None);
+        book.note_introduced(a, 10, t0);
+        assert_eq!(book.introducer(&a, t0), Some(10));
+    }
+
+    /// A lapsed backoff is swept with the other memories: the ask table
+    /// does not outgrow the targets it still throttles.
+    #[test]
+    fn lapsed_ask_windows_are_swept() {
+        let t0 = Instant::now();
+        let target = v4([203, 0, 113, 52], 6881);
+        let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
+        book.note_introduced(target, 5, t0);
+        book.note_dial_failed(target, t0);
+        book.note_rendezvous_ask(&target, t0);
+        assert_eq!(book.next_ask.len(), 1);
+        // Inside the window the entry stays (it is the throttle).
+        assert_eq!(
+            book.introducer(&target, t0 + Duration::from_secs(30)),
+            Some(5)
+        );
+        assert!(book.in_ask_window(&target, t0 + Duration::from_secs(30)));
+        assert_eq!(book.next_ask.len(), 1);
+        // Past the window the entry goes; a later ask records again.
+        assert_eq!(
+            book.introducer(&target, t0 + RENDEZVOUS_ASK_BACKOFF),
+            Some(5)
+        );
+        assert!(!book.in_ask_window(&target, t0 + RENDEZVOUS_ASK_BACKOFF));
+        assert!(book.next_ask.is_empty(), "a lapsed backoff is no backoff");
+        book.note_rendezvous_ask(&target, t0 + RENDEZVOUS_ASK_BACKOFF);
+        assert_eq!(book.next_ask.len(), 1);
     }
 
     /// Book TTL: failure/introducer memories expire past the window (no
@@ -621,11 +711,11 @@ mod tests {
         let mut book = HolepunchBook::new(HOLEPUNCH_BOOK_CAP);
         book.note_dial_failed(target, t0);
         book.note_introduced(target, 5, t0);
-        assert_eq!(book.rendezvous_target(&target, t0), Some(5));
+        assert_eq!(book.introducer(&target, t0), Some(5));
         // After the backoff window (2xTTL) the entries have TTL-expired: no
         // trigger.
         let late = t0 + HOLEPUNCH_ENTRY_TTL * 2 + RENDEZVOUS_ASK_BACKOFF;
-        assert_eq!(book.rendezvous_target(&target, late), None);
+        assert_eq!(book.introducer(&target, late), None);
     }
 
     /// Bounded eviction: introducer and failure books each evict their
@@ -646,35 +736,22 @@ mod tests {
         book.note_introduced(c, 3, t0 + Duration::from_secs(20));
         // a: failure memory still present but introducer evicted -> no
         // trigger.
-        assert_eq!(
-            book.rendezvous_target(&a, t0 + Duration::from_secs(30)),
-            None
-        );
-        // b: failure + introducer intact -> triggers (introducer cuid
-        // returned).
-        assert_eq!(
-            book.rendezvous_target(&b, t0 + Duration::from_secs(30)),
-            Some(2)
-        );
+        assert_eq!(book.introducer(&a, t0 + Duration::from_secs(30)), None);
+        // b: failure + introducer intact -> the lookup names the introducer.
+        assert_eq!(book.introducer(&b, t0 + Duration::from_secs(30)), Some(2));
         // c: introducer present, failure memory missing -> no trigger;
-        // after registering the failure it triggers.
-        assert_eq!(
-            book.rendezvous_target(&c, t0 + Duration::from_secs(30)),
-            None
-        );
+        // after registering the failure the lookup names it.
+        assert_eq!(book.introducer(&c, t0 + Duration::from_secs(30)), None);
         // Failure book full (a/b) -> c's entry evicts the oldest a (failure
         // book); introducer book unaffected.
         book.note_dial_failed(c, t0 + Duration::from_secs(40));
         assert_eq!(
-            book.rendezvous_target(&c, t0 + Duration::from_secs(50)),
+            book.introducer(&c, t0 + Duration::from_secs(50)),
             Some(3),
             "new failure + live introducer"
         );
         // a: failure memory evicted -> never triggers (its introducer was
         // evicted too; both gates unsatisfied).
-        assert_eq!(
-            book.rendezvous_target(&a, t0 + Duration::from_secs(50)),
-            None
-        );
+        assert_eq!(book.introducer(&a, t0 + Duration::from_secs(50)), None);
     }
 }

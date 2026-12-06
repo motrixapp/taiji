@@ -36,6 +36,7 @@ pub mod grid;
 pub mod heartbeat;
 pub mod limiter;
 pub mod naming;
+pub mod network;
 pub mod partfile;
 pub mod perhost;
 pub mod pool;

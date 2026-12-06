@@ -128,7 +128,7 @@ Note: aria2's 19/15/16 (NAME_RESOLVE/FILE_OPEN/FILE_CREATE) have no production-r
 |---|---|---|---|
 | `Bare` | 无子维度 | 对齐(单值码/fallback 行语义) | transport 链文本与 disk 载荷恒为 Bare(error.rs:215-223) |
 | `Status(u16)` | 原始 HTTP 状态码 | 对齐(HttpSkipResponseCommand.cc 状态开关) | 仅 unexpected_response 家族携带 |
-| `TransportTimeout` | 读空闲超时(`--timeout` 零字节增长) | 对齐(EX_TIME_OUT 槽位) | 任务级 stall 闭包构造(error.rs:230-235) |
+| `TransportTimeout` | 读空闲超时(`--timeout` 零字节增长) | 对齐(EX_TIME_OUT 槽位) | 单连接驱动自身的 `--timeout` 看门狗最终结束任务时构造(流先重开,重启预算耗尽才算;客户端读超时报的是被掐,走 6;core.md 单连接路径) |
 
 ### D. HTTP failure → aria2 numeric-code mapping table (`try_http_numeric_code`/`http_numeric_code`, error.rs:244-304; key domain = taiji-segment/src/error.rs:347-373 `HttpError::code()`)
 
@@ -444,6 +444,7 @@ Method face (not counted in the entry totals):
 | http-scheduler | dynamic\|static;默认 dynamic | taiji 扩展 | |
 | http-block-size | 2 的幂 256KiB..16MiB;默认 4MiB | taiji 扩展 | 任务内不可变(changeOption 显式拒) |
 | http-max-chunk | size≥block-size;默认 32MiB | taiji 扩展 | 引导 extent 帽;跨键校验 |
+| http-offline-wait | 秒≥0;默认 600 | taiji 扩展 | 无人应答多久才放弃,0=永不放弃 |
 | http-protocol | auto\|h1\|h2;默认 auto | taiji 扩展(实验窗) | h2=h2c 先验知识 |
 | http2-adaptive-window | bool;默认 false | taiji 扩展(实验窗) | |
 | http2-stream-window | 字节 65535..=2^31-1;默认 8MiB | taiji 扩展(实验窗) | |

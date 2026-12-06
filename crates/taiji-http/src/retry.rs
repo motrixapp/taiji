@@ -199,9 +199,84 @@ fn splitmix64(seed: u64) -> u64 {
 /// retry face.
 pub fn transport_retryable(e: &HttpError) -> bool {
     match e {
-        HttpError::Transport(_) => true,
+        HttpError::Transport(_) | HttpError::Unreachable(_) | HttpError::Cut(_) => true,
         HttpError::DnsPermanent(_) => false,
         _ => false,
+    }
+}
+
+/// [`retry_with_counted`] for a request of a task that waits out an
+/// outage ([`crate::network`]). The policy is unchanged — the caller
+/// owns the long wait and asks again — but every request that gets no
+/// answer is booked with `wait`, so the caller learns that the task's
+/// patience has run out at this attempt and not one round later. A
+/// request that got an answer counts as one.
+pub async fn retry_with_wait<T, F, Fut>(
+    metrics: &taiji_io::metrics::HttpMetrics,
+    policy: &RetryPolicy,
+    wait: &crate::network::NetworkWait,
+    op: F,
+) -> Result<T, HttpError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, HttpError>>,
+{
+    let answered = retry_with_hook(metrics, policy, op, transport_retryable, |e| {
+        if wait.is_loss(e) {
+            if wait.note_unanswered(e.clone()).is_err() {
+                return std::ops::ControlFlow::Break(());
+            }
+        } else {
+            // The source answered, though with a failure.
+            wait.note_answer();
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .await;
+    if answered.is_ok() {
+        wait.note_answer();
+    }
+    answered
+}
+
+/// The retry loop of [`retry_with_counted`] and [`retry_with_wait`]:
+/// `stop` sees each failure before the retry decision and may end the
+/// loop with it.
+async fn retry_with_hook<T, E, F, Fut, R, S>(
+    metrics: &taiji_io::metrics::HttpMetrics,
+    policy: &RetryPolicy,
+    mut op: F,
+    mut retryable: R,
+    mut stop: S,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    R: FnMut(&E) -> bool,
+    S: FnMut(&E) -> std::ops::ControlFlow<()>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                attempt += 1;
+                if stop(&e).is_break() || attempt >= policy.max_tries.max(1) || !retryable(&e) {
+                    return Err(e);
+                }
+                metrics.note_retries(1);
+                let wait = policy.wait_before_retry(attempt);
+                tracing::debug!(
+                    target: "taiji::http::retry",
+                    attempt,
+                    wait_ms = wait.as_millis() as u64,
+                    "retrying after failure"
+                );
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
     }
 }
 
@@ -235,37 +310,18 @@ where
 pub async fn retry_with_counted<T, E, F, Fut, R>(
     metrics: &taiji_io::metrics::HttpMetrics,
     policy: &RetryPolicy,
-    mut op: F,
-    mut retryable: R,
+    op: F,
+    retryable: R,
 ) -> Result<T, E>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
     R: FnMut(&E) -> bool,
 {
-    let mut attempt: u32 = 0;
-    loop {
-        match op().await {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                attempt += 1;
-                if attempt >= policy.max_tries.max(1) || !retryable(&e) {
-                    return Err(e);
-                }
-                metrics.note_retries(1);
-                let wait = policy.wait_before_retry(attempt);
-                tracing::debug!(
-                    target: "taiji::http::retry",
-                    attempt,
-                    wait_ms = wait.as_millis() as u64,
-                    "retrying after failure"
-                );
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-            }
-        }
-    }
+    retry_with_hook(metrics, policy, op, retryable, |_| {
+        std::ops::ControlFlow::Continue(())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -514,6 +570,9 @@ mod tests {
         use crate::error::HttpError;
         // Transient face: Transport retryable.
         assert!(transport_retryable(&HttpError::Transport("reset".into())));
+        // An unanswered request is retried by the caller's own wait
+        // (see `retry_with_wait`); it is not a failure of the source.
+        assert!(transport_retryable(&HttpError::Unreachable("reset".into())));
         // Permanent DNS: not retried (the reference semantics — a
         // name-resolution failure is terminal).
         assert!(!transport_retryable(&HttpError::DnsPermanent(
@@ -525,6 +584,104 @@ mod tests {
             status: 404
         }));
         assert!(!transport_retryable(&HttpError::CoordinatorStopped));
+    }
+
+    /// The waiting form: every unanswered request is booked with the
+    /// task's wait, and the loop stops at the attempt at which the
+    /// patience runs out, not `max_tries` attempts later; an answered
+    /// failure keeps the attempt cap; an answer ends the stretch.
+    #[tokio::test(start_paused = true)]
+    async fn retry_with_wait_books_unanswered_requests_with_the_task() {
+        use crate::network::NetworkWait;
+        use std::sync::Arc;
+        use taiji_io::metrics::MetricsRegistry;
+        let registry = Arc::new(MetricsRegistry::new());
+        let p = RetryPolicy {
+            max_tries: 50,
+            base_wait: Duration::ZERO,
+            max_wait: Duration::ZERO,
+        };
+        // Five unanswered requests, then an answer: nothing gives up
+        // before it, and the answer ends the stretch.
+        let wait = NetworkWait::new(Duration::from_secs(10), false);
+        let calls = Cell::new(0u32);
+        let res = retry_with_wait(registry.http(), &p, &wait, || {
+            let n = calls.replace(calls.get() + 1);
+            async move {
+                if n < 5 {
+                    Err(HttpError::Unreachable("refused".into()))
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .await;
+        assert_eq!(res, Ok(5));
+        assert_eq!(calls.get(), 6);
+        assert_eq!(wait.outage(), None, "the answer ended the stretch");
+
+        // A patience of 10s and a request that takes 4s to go
+        // unanswered: the silence is measured from the first failure,
+        // at 4s. The fourth request is booked 12s into it and is the
+        // last — far short of the fifty attempts the cap would allow,
+        // and not four requests later either.
+        let wait = NetworkWait::new(Duration::from_secs(10), false);
+        let calls = Cell::new(0u32);
+        let res: Result<u32, HttpError> = retry_with_wait(registry.http(), &p, &wait, || {
+            let _ = calls.replace(calls.get() + 1);
+            async move {
+                tokio::time::advance(Duration::from_secs(4)).await;
+                Err(HttpError::Unreachable("refused".into()))
+            }
+        })
+        .await;
+        assert!(
+            matches!(&res, Err(HttpError::Unreachable(m)) if m == "refused"),
+            "the request's own error comes back for the task to report: {res:?}"
+        );
+        assert_eq!(calls.get(), 4);
+
+        // An answered failure that is worth retrying is the policy's
+        // business, not the wait's: the cap ends it, and it is no
+        // silence.
+        let p = RetryPolicy {
+            max_tries: 3,
+            ..p.clone()
+        };
+        let wait = NetworkWait::new(Duration::from_secs(600), true);
+        let calls = Cell::new(0u32);
+        let res: Result<(), HttpError> = retry_with_wait(registry.http(), &p, &wait, || {
+            let _ = calls.replace(calls.get() + 1);
+            async move { Err(HttpError::Transport("tls handshake eof".into())) }
+        })
+        .await;
+        assert!(
+            matches!(&res, Err(HttpError::Transport(m)) if m == "tls handshake eof"),
+            "{res:?}"
+        );
+        assert_eq!(calls.get(), 3);
+        assert!(wait.outage().is_none(), "an answered failure is no silence");
+
+        // An answered failure ends a stretch of silence that went before
+        // it: the patience is measured again from the next silent one.
+        let wait = NetworkWait::new(Duration::from_secs(10), false);
+        let calls = Cell::new(0u32);
+        let res: Result<(), HttpError> = retry_with_wait(registry.http(), &p, &wait, || {
+            let n = calls.replace(calls.get() + 1);
+            async move {
+                match n {
+                    0 => Err(HttpError::Unreachable("refused".into())),
+                    _ => Err(HttpError::Transport("tls handshake eof".into())),
+                }
+            }
+        })
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.get(), 3, "the cap ends it, not the patience");
+        assert!(
+            wait.outage().is_none(),
+            "the answered failures ended the silence"
+        );
     }
 
     /// Retry-decision-point counting (independent registry injection —

@@ -1763,7 +1763,9 @@ URI userinfo > the ftp slot > anonymous/anonymous@. FTP has no proxy face
   `--max-tries`/`--retry-wait`, `--user-agent`, `--header`,
   `--http-user/--http-passwd`, `--all-proxy` (http/https),
   `--check-certificate`, `--remote-time`, `--http-max-per-host`
-  (session-shared per-host registry). Scheduling group: `--split`/
+  (session-shared per-host registry), `--http-offline-wait` (how long
+  a task asks a network that does not answer; "Requests that get no
+  answer" below). Scheduling group: `--split`/
   `--min-split-size` (redefined semantics in dynamic mode - an
   initial-extent reference only; static = segment count / minimum segment
   length), `--max-connection-per-server` (the AIMD growth cap, 1..=64),
@@ -1783,21 +1785,32 @@ URI userinfo > the ftp slot > anonymous/anonymous@. FTP has no proxy face
   (`DECLARED_UNWIRED_OPTION_NAMES`); persistence/bookkeeping stay
   block-aligned.
 - Multi-source: probing is serial in user order; segmentation consumes the
-  multi-source assembly - the source ledger (EWMA weighted share
-  arbitration, demotion after repeated degradation, removal after repeated
-  failures, the all-sources-removed negative close-out) belongs to the
-  coordinator's `spawn_dynamic_multi` (active when sources > 1); per-source
+  multi-source assembly - the source ledger (demotion after repeated
+  degradation, removal after repeated failures, the all-sources-removed
+  negative close-out) belongs to the coordinator's multi-source
+  assemblies, `spawn_dynamic_multi` and (the static plan, without the
+  weighted share arbitration) `spawn_static_multi`, active when
+  sources > 1; per-source
   rates are measured at sink write points (`SourceTaggedSink` attribution).
+  A probe that gets no answer is no verdict on its source: while
+  nothing is usable and nothing has answered, the unanswered sources
+  are probed again after a wait ("Requests that get no answer").
 - ftp/ftps sources are always accepted: probing =
   `FtpTransport::probe` (SIZE + `REST 0`; SIZE unsupported drops the source
   - a declared divergence; aria2 can stream without a total). `ftps://`
   scheme URIs are refused - FTPS is expressed as `ftp://` + `--ftp-ssl`.
   The PASV/EPSV data-connection address check defaults to the SSRF-hardened
   aligned state (`--ftp-pasv-address-check`).
-- renamePending close-out is three-layer (bootstrap replay of done+pending
-  rows, in-session periodic polling, the in-process driver-side journal
-  ledger); `--remote-time` is not replayed on close-out retries (they carry
-  no probe record - an honest gap).
+- HTTP publication is owned by one record in `config_json` with
+  `state=finalizing` ([HTTP publication](../http-publication.md)); a
+  pending rename stored before that (`done` + `rename_pending`, no
+  record) is adopted at bootstrap when the row's own file is on disk
+  (of the recorded length, or the temporary file alone when the row
+  carries no length; a temporary file must not be newer than the row)
+  and no active task uses the output; it is then restored like any
+  other pending publication. `--remote-time` is not replayed on a
+  publication resumed after a restart (it carries no probe record -
+  an honest gap).
 - The cancel path never forces an fsync (1s shutdown budget): the bitmap may
   lag by at most ~2s and refetching unconfirmed blocks is the safe direction
   - prefer under-recording progress to overstating it.
@@ -1809,3 +1822,87 @@ URI userinfo > the ftp slot > anonymous/anonymous@. FTP has no proxy face
   row-level comparison, RFC 6265 §5.4 condensed request-face replay,
   clear on completion/removal - never on activation; cookies survive error
   terminals in the resident form (24h GC + shutdown sweep own cleanup).
+
+### Requests that get no answer
+
+An HTTP task does not fail because the network dropped. A request that
+got no answer at all - refused, never connected, timed out, name not
+resolving - says nothing about the source or the task, and nothing is
+booked for it: the task waits and asks again, from the
+breakpoint, and gives up only when no answer has come for
+`--http-offline-wait` (default 600s, 0 = never) - or when no byte of
+the file has arrived for as long, whatever its sources answered in
+between: a source that is only ever cut never goes silent and never
+delivers. The wait, the ladder
+and the one decision every path shares are `taiji_http::network`
+([http.md](http.md), "Requests that get no answer"); what follows is
+where the task's driver meets them.
+
+- Probing. Every source is probed once, in user order, as before. If
+  nothing is usable, some probe got no answer, and no source answered
+  (`any_source_answered`), the unanswered sources are probed again
+  after a wait that grows by round (`NetworkWait::backoff_for`), for
+  as long as the patience lasts. An answer from any source - a
+  verdict, or a failure the source itself reported - means the network
+  reaches a source: what is left is the sources' failure, and the task
+  fails on it as before. The state stays `probing` while the task
+  waits, and the sources report `Waiting`.
+- The grid path. Both schedulers: a worker whose extent request got
+  no answer hands the extent back unbilled
+  (`CoordinatorHandle::abandon_unreachable`), waits, and asks again. A
+  response that began and then failed is an answer: the worker hands
+  the extent back through `abandon_cut` and the coordinator books the
+  failure only if the source keeps being cut
+  (`http.md`, "Requests that get no answer").
+- The small-file path, both of its arms (the shared queue of a
+  single-source task in `small_batch_worker`, the per-range workers of
+  a multi-source task). A range that got no answer goes back to the
+  queue and is taken again after the wait; nothing is spent against
+  `SMALL_PATH_FAILURE_CAP`. In the per-range arm every failure moves
+  the range on to the next source, an unanswered one included, so a
+  mirror that cannot be reached does not hold a range while the others
+  would deliver it. In the batch arm the range carries its task's wait
+  and token (`SmallBatchItem`): a worker that took another task's
+  range waits on that task's clock, and gives up on it at that task's
+  patience, not its own. A worker that goes away with a range - a
+  cancelled wait or backoff, an aborted fetch - puts it back (`Taken`);
+  one that used to be lost with the worker left its task waiting for
+  it forever, which under cross-file steal was another task. The cause
+  of an abort goes with the file (`BatchGroups::abort_with`), so the
+  task reports it even when the worker that gave up was not its own.
+- Pausing during an outage. The workers stop in their waits, and the
+  task lands in `paused` on every path. The small-file driver's loop
+  can also end by draining while the cancellation was not taken: it
+  checks the token once more after the drain and closes out as the
+  cancel branch does - not in a failure on a stopped range's report,
+  and not in a completion.
+- The single-connection paths (`drive_degraded`), which have no
+  breakpoint: a stream that ends early with no verdict from the source
+  - a cut connection, a read idle for `--timeout`, a body that stops
+  short of the length the probe declared - is started again from zero
+  (`stream_restart`). A stream that received nothing follows the task's
+  wait. A stream whose response began counts a restart, with data or
+  without: at most `STREAM_RESTART_BUDGET` (5) per activation, because
+  a stream that dies again and again after its response began is not
+  an outage, and starting it from zero forever would never finish. An
+  outage gives its restart back: the stream it cuts is followed by a
+  request that gets no answer, and that gives the restart back - once
+  per cut, so that a stream the network answered after all stays
+  counted. The task's own watch on an idle stream (`--timeout` without
+  a byte; the client's read usually notices first) types it as the
+  client's read would have - a cut once the response began, silence
+  before that (`stream_idle`) - and when that watch is what ends the
+  task, the failure is the read timeout's
+  (`EngineFailureKind::TransportTimeout`). Between two streams the
+  task shows no connection and its source `waiting`, as the other
+  paths do while they wait.
+- Retry keeps the mirrors. `unpause_http_result` (`tasks.rs`) rebuilds
+  the task from the row's whole source list (`uris_from_mirrors`), not
+  from its first URI; a multi-source task that failed and is retried
+  comes back with all of its sources.
+- What did not change: runtime options are not persisted and not
+  carried into a retry, so a retried task waits for the default
+  patience; TLS failures and FTP connect failures are answers and keep
+  their meaning; a source that fails - with a status, or by being cut
+  again and again - is still ended by the budgets that always ended
+  it.

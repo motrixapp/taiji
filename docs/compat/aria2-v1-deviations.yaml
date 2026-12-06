@@ -502,6 +502,14 @@
   refs: >-
     差分审计表 aria2_compat_live_diff.rs:198-309(2026-10-28 live run + 2026-10-30 media 增补,38 键逐键裁定;2026-11-14 起按键映射台账条目,机器校验 key ∈ 所映射条目 what+refs);docs/rpc-api-diff.md §3:68-104(taiji-only echo keys 两族声明);细分条目 media-option-family / four-pool-budgets / bt-tracker-rpc-union / http-max-per-host-extension / declared-extension-option-keys / getglobaloption-echo-subset
 
+- id: http-offline-wait
+  kind: taiji-extension
+  where: "taiji/crates/taiji-http/src/network.rs:1-27"
+  what: >-
+    扩展选项 --http-offline-wait(秒,默认 600,0=永不放弃——域名从未解析成功过的任务也一样;2026-12-06 起):HTTP 请求完全无人应答(连接被拒/未建立/超时/域名暂时不解析)不计入任何失败预算——任务保持 active、退避等待并从断点续传,只有连续无人应答超过该时长才以明确原因失败。aria2 无此选项:断网时的连接失败同样计入 --max-tries(默认 5),耗尽即判任务失败(taiji 修复前网格路径约一秒内、小文件路径约十四秒内失败),断点遗留,只能手动重试。带应答的失败仍按原预算计:状态码、TLS 握手中对端说了什么、代理拒绝隧道(407)。响应头到达后正文失败(HttpError::Cut)也算有应答,只是多源动态调度下不立即记账:断网瞬间在途连接同时被掐,协调器按 2s 窗口暂记(CUT_WINDOW),源持续被掐才每窗口记一次失败,成功、有应答的失败或无人应答都会清掉暂记;静态 worker、小文件 range 与单连接的重启预算没有账本,照旧按各自上限计每一次。任务整整一个该时长没有收到文件的一个字节时,下一次被掐同样以明确原因失败——只被掐、或被掐与无人应答交替的源既不会静默到耐心耗尽,也永远交不出字节,原先没有任何上界。经代理的明文 HTTP 收到 502/504 可能是代理自己到不了源,按无人应答等待(503 仍算源的回答)。
+  refs: >-
+    taiji-http/src/network.rs:1-27(module doc "Requests that get no answer");docs/design/http.md "Requests that get no answer" 与 network.rs 节;docs/design/core.md "Requests that get no answer"(探测/网格/小文件/单连接四条路径,断网中暂停);taiji-core/src/session/actor/mod.rs:888(HTTP_TASK_OPTION_TABLE 行);taiji/src/http.rs:166-171("aria2 has no such option");会话级测试 taiji-core/src/session/actor/tests/http_network.rs(http_task_waits_out_an_outage_and_resumes 等 27 项)与 taiji-http/tests/network_mock.rs(TLS 对端告警、代理隧道、经代理的网关状态 3 项)
+
 # ------------------------------------------------------------------------------
 # kind: fold(2 条)—— 多相位折叠共用一个状态词(行态域零新增,投影面声明)
 # ------------------------------------------------------------------------------

@@ -237,9 +237,11 @@ not while waiting for a metadata slot.
 native-only, authenticated write operation. Hosts call it after observing a
 network/DNS configuration change or resume. It invalidates positive/negative
 DNS cache entries, retires prior-generation results and causes tracker actors
-to refresh connection state. Existing DNS callers retry within their original
-deadlines; running system calls retain their real resource permits until they
-finish. The operation does not change OS DNS settings or provide DNS servers.
+to refresh connection state. An HTTP task that is waiting for a network that
+does not answer asks again right away instead of after its backoff. Existing
+DNS callers retry within their original deadlines; running system calls retain
+their real resource permits until they finish. The operation does not change
+OS DNS settings or provide DNS servers.
 `/metrics` exposes `taiji_dns_network_changes_total` and separate system queue
 and lookup duration histograms to distinguish local contention from resolver
 latency.

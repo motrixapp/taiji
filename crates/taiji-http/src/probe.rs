@@ -345,9 +345,50 @@ pub async fn probe_uri(
         crate::retry::transport_retryable,
     )
     .await?;
+    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
+    // the source (`HttpClient::status_error`).
+    if let Some(e) = client.proxy_gateway_error(
+        followed.final_url.as_str(),
+        followed.response.status().as_u16(),
+    ) {
+        return Err(e);
+    }
     // Read the response headers and close the stream: classify takes
     // only the headers, the Response drops with it, the body is never
     // read.
+    classify(followed)
+}
+
+/// [`probe_uri`] for a task that waits out an outage
+/// ([`crate::network`]): the same attempts, but a request that gets no
+/// answer is booked with `wait`, and the probe gives up at once once
+/// the task's patience has run out. The caller decides whether a
+/// failed probe ends the task or is asked again later.
+pub async fn probe_uri_waiting(
+    client: &HttpClient,
+    uri: &str,
+    ctx: &RequestCtx,
+    wait: &crate::network::NetworkWait,
+) -> Result<ProbeVerdict, HttpError> {
+    let mut policy = client.retry_policy().clone();
+    policy.base_wait = policy.base_wait.max(std::time::Duration::from_millis(
+        PROBE_RETRY_BACKOFF_FLOOR_MS,
+    ));
+    let followed = crate::retry::retry_with_wait(
+        taiji_io::metrics::registry_default().http(),
+        &policy,
+        wait,
+        || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
+    )
+    .await?;
+    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
+    // the source: no answer, for the caller to wait out like any other.
+    if let Some(e) = client.proxy_gateway_error(
+        followed.final_url.as_str(),
+        followed.response.status().as_u16(),
+    ) {
+        return Err(e);
+    }
     classify(followed)
 }
 

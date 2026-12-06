@@ -126,9 +126,11 @@ impl WorkerPool {
 
     /// Fixed-ring construction (the static comparison baseline):
     /// per-source desired = `per_source` (clamped >= 1); snapshots do
-    /// not participate — the supervisor never calls `apply`, so the
-    /// desired count is constant with zero scaling (`should_stop` is
-    /// always false: the registered count matches the fixed desired).
+    /// not participate — an empty snapshot keeps the desired count
+    /// constant with zero scaling. The supervisor still calls `apply`
+    /// (a worker that exited is refilled); the one value it can lower is
+    /// a removed source's count, to zero (`should_stop` then lets that
+    /// source's workers out at their extent boundary).
     pub fn fixed(source_count: usize, per_source: u32) -> Self {
         WorkerPool {
             initial: u64::from(per_source.max(1)),
@@ -434,6 +436,39 @@ mod tests {
         );
         assert_eq!(pool.want(1), 0);
         assert_eq!(pool.want(0), 4);
+    }
+
+    /// The fixed pool (the static plan): the snapshot moves nothing, and
+    /// the one count `apply` lowers is a removed source's — to zero, with
+    /// no spawn directive, so every worker it still has registered claims
+    /// an exit and none is ever refilled.
+    #[test]
+    fn fixed_pool_lowers_only_a_removed_source_and_stops_its_workers() {
+        let pool = WorkerPool::fixed(2, 2);
+        assert_eq!(pool.apply(&[], &[]), vec![(0, 2), (1, 2)]);
+        pool.note_spawn(0, 2);
+        pool.note_spawn(1, 2);
+        assert_eq!(
+            pool.apply(&[], &[]),
+            Vec::new(),
+            "nothing to refill while both workers are alive"
+        );
+
+        assert_eq!(pool.apply(&[], &[1]), Vec::new());
+        assert_eq!(pool.want(1), 0);
+        assert_eq!(pool.want(0), 2);
+        assert_eq!((0..2).filter(|_| pool.should_stop(1)).count(), 2);
+        assert!(!pool.should_stop(1), "nothing left to claim");
+        assert!(
+            !pool.should_stop(0),
+            "the surviving source's workers keep going"
+        );
+        assert_eq!(
+            pool.apply(&[], &[1]),
+            Vec::new(),
+            "a removed source is never refilled"
+        );
+        assert_eq!(pool.alive(1), 0);
     }
 
     /// Snapshot value defensive clamping: over-cap clamped to the

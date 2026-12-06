@@ -23,7 +23,8 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -32,7 +33,8 @@ use taiji_bt::dht::{
     DhtEngineConfig, DhtEvent, DhtFamily, DhtHandle, DhtSwarmKind, DhtTarget, DhtTransport,
     EVENT_CHANNEL_CAPACITY, spawn_dht_engine,
 };
-use taiji_bt::peer_wire::ExtHandshake;
+use taiji_bt::peer_wire::{ExtHandshake, Message};
+use taiji_bt::pex::{PexCandidate, PexMessage, PexPeer, UploadOnly};
 use taiji_bt::ut_metadata::{UtMetadata, serve_request as ut_serve};
 use taiji_core::engine::EngineEnd;
 use taiji_core::gid::GidAllocator;
@@ -1514,4 +1516,211 @@ async fn session_magnet_upgrade_reports_real_totals_through_completion() {
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---- ut_pex in the metadata phase -------------------------------------
+
+/// A wire-level peer's handshake reply: the extension protocol (BEP 10)
+/// and fast extension (BEP 6) flags in the reserved bytes, and the peer
+/// id given (the engine drops a second connection from one peer id).
+fn wire_handshake(info_hash: &[u8; 20], peer_id: &[u8; 20]) -> [u8; 68] {
+    let mut resp = [0u8; 68];
+    resp[0] = 19;
+    resp[1..20].copy_from_slice(b"BitTorrent protocol");
+    resp[25] = 0x10;
+    resp[27] = 0x04;
+    resp[28..48].copy_from_slice(info_hash);
+    resp[48..68].copy_from_slice(peer_id);
+    resp
+}
+
+const ANNOUNCER_ID: [u8; 20] = *b"PEXANNOUNCERPEXANN00";
+const LEAF_ID: [u8; 20] = *b"PEXLEAF0000000000000";
+
+async fn read_frame(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    sock.read_exact(&mut len_buf).await.ok()?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut body = vec![0u8; len];
+    sock.read_exact(&mut body).await.ok()?;
+    Some(body)
+}
+
+/// Wire-level ut_pex announcer: answers the handshake, reads the
+/// engine's extension handshake (recording whether it offers ut_pex) and
+/// sends one ut_pex `added` carrying `leaf`. It sends no extension
+/// handshake of its own, so it negotiated no ut_holepunch and cannot
+/// relay a rendezvous.
+fn spawn_pex_announcer(
+    listener: tokio::net::TcpListener,
+    ih: [u8; 20],
+    leaf: SocketAddr,
+    offered_pex: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap_or_else(|e| panic!("{e}"));
+        let mut hs = [0u8; 68];
+        sock.read_exact(&mut hs)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(hs[28..48], ih, "the announcer joined the right swarm");
+        sock.write_all(&wire_handshake(&ih, &ANNOUNCER_ID))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Read frames until the engine's extension handshake.
+        let adv = loop {
+            let Some(body) = read_frame(&mut sock).await else {
+                return;
+            };
+            if body.is_empty() {
+                continue;
+            }
+            let Ok(Message::Extended { ext_id: 0, payload }) = Message::decode_body(&body) else {
+                continue;
+            };
+            let Ok(ext) = ExtHandshake::decode(&payload) else {
+                return;
+            };
+            break ext.m_ut_pex;
+        };
+        offered_pex.store(adv.is_some(), Ordering::Relaxed);
+        let Some(ext_id) = adv else {
+            return;
+        };
+        let mut msg = PexMessage::new();
+        let now = Instant::now();
+        msg.add_fresh_peer(
+            &PexCandidate::fresh(PexPeer::new(leaf, UploadOnly::Yes), now),
+            now,
+        );
+        let Ok(payload) = msg.encode() else {
+            return;
+        };
+        let frame = Message::Extended {
+            ext_id,
+            payload: payload.into(),
+        }
+        .encode();
+        let _ = sock.write_all(&frame).await;
+        while read_frame(&mut sock).await.is_some() {}
+    })
+}
+
+/// Wire-level leaf: answers handshakes, counts them, holds the line.
+/// `open` counts the connections still up (a handshake the engine drops
+/// right after the handshake leaves it again).
+fn spawn_wire_leaf(
+    listener: tokio::net::TcpListener,
+    ih: [u8; 20],
+    accepts: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let accepts = Arc::clone(&accepts);
+            let open = Arc::clone(&open);
+            tokio::spawn(async move {
+                let mut hs = [0u8; 68];
+                if sock.read_exact(&mut hs).await.is_err() || hs[28..48] != ih {
+                    return;
+                }
+                if sock
+                    .write_all(&wire_handshake(&ih, &LEAF_ID))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                accepts.fetch_add(1, Ordering::Relaxed);
+                open.fetch_add(1, Ordering::Relaxed);
+                while read_frame(&mut sock).await.is_some() {}
+                open.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+    })
+}
+
+/// A ut_pex sender that cannot relay (no ut_holepunch) still gets the
+/// address it announces dialed. The introducer booking is the only thing
+/// gated on the sender's ability to relay; the dial queue is not.
+/// (Regression: a gate placed on the whole PEX arm dropped every address
+/// announced by such a sender.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pex_address_from_a_sender_without_holepunch_is_still_dialed() {
+    init_log();
+    let content: Vec<u8> = (0..2 * L as usize).map(|i| (i * 31 % 251) as u8).collect();
+    let (_info_bytes, btih) = build_v1_info(&content, b"pex-leaf.bin");
+    let tmp = tmp_dir("pex-no-holepunch");
+
+    // The leaf on a second loopback address where the host has one, so
+    // no per-address connection rule merges the two fixtures.
+    let leaf_listener = match tokio::net::TcpListener::bind("127.0.0.2:0").await {
+        Ok(l) => l,
+        Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("leaf bind: {e}")),
+    };
+    let leaf_addr = leaf_listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let open = Arc::new(AtomicUsize::new(0));
+    let _leaf = spawn_wire_leaf(leaf_listener, btih, Arc::clone(&accepts), Arc::clone(&open));
+
+    let announcer_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let announcer_addr = announcer_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let offered_pex = Arc::new(AtomicBool::new(false));
+    let _announcer = spawn_pex_announcer(
+        announcer_listener,
+        btih,
+        leaf_addr,
+        Arc::clone(&offered_pex),
+    );
+    let tracker_url = fake_tracker(vec![announcer_addr]).await;
+
+    let cfg = test_config(
+        GidAllocator::new().allocate(),
+        magnet_uri_btih(btih, &tracker_url),
+        tmp.clone(),
+        None,
+        None,
+        free_port().await,
+        MagnetOptions::default(),
+    );
+    let root = CancellationToken::new();
+    let engine = MagnetEngine::spawn(cfg, &root);
+    tokio::pin!(engine);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let dialed = async {
+        while accepts.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        _ = dialed => {}
+        end = &mut engine => panic!("the metadata phase ended before the announced address was dialed: {end:?}"),
+    }
+    // Long enough for a dial that only meant to drop the peer again.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let live = open.load(Ordering::Relaxed);
+    root.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), engine).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        offered_pex.load(Ordering::Relaxed),
+        "precondition: the metadata phase offers ut_pex"
+    );
+    assert!(
+        accepts.load(Ordering::Relaxed) >= 1,
+        "an address announced by a sender without ut_holepunch must still be dialed"
+    );
+    assert_eq!(live, 1, "the dialed leaf is a peer the engine keeps");
 }

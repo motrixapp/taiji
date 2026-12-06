@@ -65,7 +65,9 @@ The driver resumes the exact publication record before constructing any HTTP
 client. The startup hold protects admission until the host restores task
 ownership. A ready task waits for host acceptance; an accepted publication
 retries its saved target, and a published receipt waits for the host database
-commit. No filename inference or additional transfer is involved.
+commit. No filename inference or additional transfer is involved, with one
+exception: a row from before 0.3.0 (the pre-0.3.0 row of the table) has
+no record, and its paths are rebuilt from the row.
 
 | Interruption | Recovery |
 | --- | --- |
@@ -73,6 +75,7 @@ commit. No filename inference or additional transfer is involved.
 | Ready, before host acceptance | Replay ready; run eligible host hooks |
 | Accepted, before rename | Retry persisted publication; do not rerun hooks |
 | Rename succeeded, journal not cleared | Confirm source absence and the recorded target length; retry directory sync |
+| Pending rename written before 0.3.0 (`done` + `rename_pending`, no record) | Adopted at startup when the task's own file is on disk and no active task — nor an earlier legacy row — uses the output. The temporary file, of the recorded length (of any length when the row carries none) and not newer than the row; or, once the temporary file is gone, the final file of the recorded length. Rebuilt into a record and published; left as it is otherwise |
 | Native publication succeeded, host DB commit failed | Retry only the logical host transaction |
 | Host DB committed, result not removed | Retire the native receipt on retry/startup |
 

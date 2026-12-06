@@ -67,6 +67,7 @@ use tracing::{debug, info, warn};
 use super::super::{EngineFailure, EngineFailureKind};
 use super::*;
 use taiji_http::aimd::AimdConfig;
+use taiji_http::batch::AbortCause;
 use taiji_http::client::{ClientConfig, HttpClient};
 use taiji_http::cookies::{CookieStore, NetscapeCookie};
 use taiji_http::coordinator;
@@ -80,10 +81,11 @@ use taiji_http::naming::{
     CreationPolicy, FALLBACK_NAME, IncompleteSuffix, OutputPaths, engine_name_budget, plan_output,
     sanitize_generated_name_with_budget, sanitize_user_name_with_budget,
 };
+use taiji_http::network::{ByteTally, NetworkWait};
 use taiji_http::partfile::{FileAllocation, FileSink, HandlesClosed, PartFile, PartOpenPolicy};
 use taiji_http::perhost::HostCap;
 use taiji_http::probe::{
-    MergeInput, MergedPlan, ProbeResult, ProbeVerdict, ProbedSource, probe_uri,
+    MergeInput, MergedPlan, ProbeResult, ProbeVerdict, ProbedSource, probe_uri_waiting,
 };
 use taiji_http::retry::RetryPolicy;
 use taiji_http::scheduler::{GuidedConfig, GuidedPlan, SchedulerConfig, SchedulerMode, StaticPlan};
@@ -306,9 +308,69 @@ struct SmallBatchItem {
     live: Arc<HttpLive>,
     /// Owner file handle (completion / requeue / terminal bookkeeping).
     owner: taiji_http::batch::BatchFile<SmallBatchItem>,
+    /// The owner task's wait and token. A request that gets no answer
+    /// is waited out on the owner's clock (its backoff, its patience)
+    /// and stops with the owner - not with the task of whichever worker
+    /// took the item.
+    net: Arc<NetworkWait>,
+    token: CancellationToken,
     /// Failure retry count (exhausting [`SMALL_PATH_FAILURE_CAP`] aborts the
     /// file).
     attempts: u32,
+}
+
+/// An item a batch worker has taken and not settled yet. If the worker
+/// goes away with it - a cancelled wait or backoff, an aborted fetch -
+/// the item is put back: one that is neither done nor in its queue
+/// would leave its file unfinished for good, and under cross-file steal
+/// that is another task's file, whose own workers would then wait
+/// forever. A file that was aborted or has left the group takes nothing
+/// back (`requeue` drops the item there), which is what it wants.
+struct Taken(Option<SmallBatchItem>);
+
+impl Taken {
+    /// The item, for as long as the worker holds it.
+    fn get(&self) -> &SmallBatchItem {
+        self.0
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("taken: the item is gone"))
+    }
+
+    fn get_mut(&mut self) -> &mut SmallBatchItem {
+        self.0
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("taken: the item is gone"))
+    }
+
+    /// The item is booked done, or its file aborted: nothing to put
+    /// back.
+    fn settled(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(item) = self.0.take() {
+            let owner = item.owner.clone();
+            small_batch().requeue(&owner, item);
+        }
+    }
+}
+
+/// The log line of an unanswered request booked with `$net`: the
+/// first of a stretch says at info that the task is now waiting for
+/// the network, the rest is the wait running its course.
+macro_rules! log_unanswered {
+    ($net:expr, $($field:tt)*) => {
+        if $net.streak() == 1 {
+            tracing::info!(target: "taiji::core::http", $($field)*,
+                "request got no answer; waiting for the network")
+        } else {
+            tracing::debug!(target: "taiji::core::http", $($field)*,
+                "request got no answer; waiting for the network")
+        }
+    };
 }
 
 /// Backoff for a rejected batch-gate overflow attempt: an over-budget
@@ -621,6 +683,11 @@ pub(super) struct HttpTaskOpts {
     /// (task-level read idle still belongs to `--timeout`; the two windows are
     /// separate domains).
     pub stall_window: Duration,
+    /// `--http-offline-wait` (default 600s; 0 = never give up; taiji
+    /// extension): how long a task whose requests get no answer (see
+    /// [`taiji_http::network`]) keeps waiting for the network before it
+    /// fails. A task whose sources answer and fail is not held by it.
+    pub offline_wait: Duration,
     /// `--http-scheduler` (default dynamic; taiji extension): the scheduler
     /// mode — dynamic = guided self-scheduling + the AIMD connection loop;
     /// static = fixed segmentation, the control/fallback baseline
@@ -731,6 +798,7 @@ impl Default for HttpTaskOpts {
             min_split_size: DEFAULT_MIN_SPLIT_SIZE,
             max_conn_per_server: DEFAULT_MAX_CONN_PER_SERVER,
             stall_window: Duration::from_secs(DEFAULT_STALL_WINDOW),
+            offline_wait: taiji_http::network::DEFAULT_OFFLINE_WAIT,
             scheduler: SchedulerMode::default(),
             block_size: DEFAULT_BLOCK_SIZE,
             max_chunk: DEFAULT_MAX_CHUNK,
@@ -832,11 +900,12 @@ impl HttpTaskOpts {
     /// parameters. Scheduling/timeout domains are not projected (they belong to
     /// assembly/drive); built once per drive attempt (from the values folded
     /// after import).
-    pub(super) fn worker_opts(&self) -> WorkerOpts {
+    pub(super) fn worker_opts(&self, net: Arc<NetworkWait>) -> WorkerOpts {
         WorkerOpts {
             http_auth: self.auth.clone(),
             ftp_auth: self.ftp_auth.clone(),
             retry: self.retry.clone(),
+            net,
         }
     }
 }
@@ -1275,11 +1344,12 @@ pub(super) struct HttpEnd {
 }
 
 /// The store half of RenameJournal (the "DB as journal" injection face):
-/// record_intent = a single `UpsertHttpTask` row write — state=done and
-/// the http sub-dictionary `rename_pending=true` land in one statement
-/// (the done state and the intent share one transaction); clear_intent
-/// clears the flag the same way. The pending list is session in-memory
-/// bookkeeping (cross-restart read-back is the bootstrap replay face).
+/// record_intent = a single `UpsertHttpTask` row write — the intent in
+/// the record's slot of `config_json.publication`, `state=finalizing`
+/// and `rename_pending=true` land in one statement (the state and the
+/// intent share one transaction); clear_intent clears the flag the same
+/// way. The pending list is session in-memory bookkeeping (cross-restart
+/// read-back rides on the row: the startup read restores the record).
 pub(super) struct PersistJournal {
     persist: Option<PersistHandle>,
     /// Row mirror (shared with the driver; the critical section only
@@ -1729,18 +1799,36 @@ pub(super) fn spawn_http_task(
 /// Drive error (internal convergence).
 enum HttpDriveError {
     Cancelled,
+    /// The single-connection stream ended early without a verdict from
+    /// the source: [`drive_degraded`] decides whether to start another.
+    Ended(StreamStop),
     Failed {
         failure: super::super::EngineFailure,
         message: String,
     },
 }
 
-/// Return guard for the degraded path's rate tick: any return path
-/// (Done/Cancelled/Failed) aborts the tick task.
-struct TickGuard(tokio::task::JoinHandle<()>);
-impl Drop for TickGuard {
-    fn drop(&mut self) {
-        self.0.abort();
+/// How the single-connection paths ended without a file to publish.
+enum StreamEnd {
+    Cancelled,
+    Failed {
+        failure: super::super::EngineFailure,
+        message: String,
+    },
+}
+
+/// Why a single-connection stream ended early.
+enum StreamStop {
+    /// The request got no answer, or its response began and then failed
+    /// (`taiji_http::network`).
+    Lost(HttpError),
+}
+
+/// A stream that failed and the task fails with.
+fn drive_failure(e: HttpError) -> HttpDriveError {
+    HttpDriveError::Failed {
+        failure: EngineFailure::of_http_error(&e),
+        message: e.to_string(),
     }
 }
 
@@ -1771,6 +1859,17 @@ async fn drive(
             .await;
     }
     let gid_hex = run.gid.to_string();
+    // The task's wait for requests that get no answer
+    // (`taiji_http::network`). A row that remembers an earlier probe or
+    // earlier progress tells a name that stopped resolving from one that
+    // never resolved.
+    let net = Arc::new(NetworkWait::new(run.opts.offline_wait, {
+        let m = crate::lock(&mirror);
+        m.probe_json.is_some()
+            || m.validator_digest.is_some()
+            || m.total_done > 0
+            || m.block_bitmap.is_some()
+    }));
     let mut restarts_left = CONTENT_RESTART_BUDGET;
     loop {
         let stop = drive_attempt(
@@ -1778,6 +1877,7 @@ async fn drive(
             Arc::clone(&live),
             Arc::clone(&mirror),
             Arc::clone(&pause),
+            &net,
         )
         .await;
         if !matches!(stop, DriveStop::ContentRestart) {
@@ -1834,6 +1934,7 @@ async fn drive_attempt(
     live: Arc<HttpLive>,
     mirror: Arc<StdMutex<HttpTaskRow>>,
     pause: Arc<AtomicBool>,
+    net: &Arc<NetworkWait>,
 ) -> DriveStop {
     let gid_hex = run.gid.to_string();
     let mut row = crate::lock(&mirror).clone();
@@ -1905,6 +2006,7 @@ async fn drive_attempt(
     }
 
     // ---- Probing ----
+    net.set_patience(run.opts.offline_wait);
     set_state(&mirror, TaskPhase::Probing);
     row.state = TaskPhase::Probing.as_v1_str().into();
     let _ = upsert_row(run.persist.as_ref(), &row).await;
@@ -1944,38 +2046,6 @@ async fn drive_attempt(
         ..RequestCtx::default()
     };
     ctx.cookies = restored_cookie_pairs(&run.uris, &run.cookies);
-    let mut probed: Vec<ProbedSource> = Vec::new();
-    for uri in &run.uris {
-        let kind = if uri.starts_with("ftp://") || uri.starts_with("ftps://") {
-            TransportKind::Ftp
-        } else {
-            TransportKind::Http
-        };
-        // Cancellation: a pause/shutdown during probing exits immediately
-        // (a probe can park for a long time — slow origins / hung
-        // connections; the token wins).
-        let probe: Pin<Box<dyn Future<Output = HttpResult<ProbeVerdict>> + Send>> = match kind {
-            TransportKind::Ftp => Box::pin(probe_ftp_source(&run.opts, uri, &ctx)),
-            _ => Box::pin(probe_uri(&client, uri, &ctx)),
-        };
-        let outcome = tokio::select! {
-            _ = run.token.cancelled() => {
-                return cancelled_row(run, &mirror, &pause).await;
-            }
-            r = probe => r,
-        };
-        if let Err(e) = &outcome {
-            warn!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
-                uri = %redact_uri(uri), "probe failed; source dropped");
-            live.set_source_state(probed.len(), super::super::HttpSourceState::Failed);
-        }
-        probed.push(ProbedSource {
-            uri: uri.clone(),
-            kind,
-            outcome,
-        });
-    }
-    trace.trace.mark("probe_ret");
     // `--checksum` (merge table): a length mismatch is not a hard failure —
     // the verifiable-by-checksum source wins (the first source's length
     // group is authoritative), and the completion-time verdict decides.
@@ -1985,19 +2055,117 @@ async fn drive_attempt(
         let digest = digest.trim();
         (!scheme.is_empty() && !digest.is_empty()).then(|| (scheme.to_string(), digest.to_string()))
     });
-    let plan = match taiji_http::probe::merge_probes(MergeInput {
-        sources: probed,
-        checksum,
-    }) {
-        Ok(p) => p,
-        Err(e) => {
-            return fail(
-                run.persist.as_ref(),
-                &mirror,
-                EngineFailure::of_http_error(&e),
-                format!("{}: probe merge failed", e.code()),
-            )
-            .await;
+    // Every source is probed once, in user order. A probe that got no
+    // answer (`taiji_http::network`) is no verdict on the source: while
+    // no source is usable and nothing has answered, the unanswered ones
+    // are probed again after a wait, for as long as the task's patience
+    // lasts. A probe that got an answer drops its source for good — and
+    // an answer from any source means the network reaches a source, so
+    // what is left is the sources' failure, not the network's.
+    let mut probed: Vec<ProbedSource> = Vec::new();
+    let mut to_probe: Vec<usize> = (0..run.uris.len()).collect();
+    let mut first_round = true;
+    let mut rounds = 0u32;
+    let plan = loop {
+        for &i in &to_probe {
+            let uri = &run.uris[i];
+            let kind = if uri.starts_with("ftp://") || uri.starts_with("ftps://") {
+                TransportKind::Ftp
+            } else {
+                TransportKind::Http
+            };
+            // Cancellation: a pause/shutdown during probing exits immediately
+            // (a probe can park for a long time — slow origins / hung
+            // connections; the token wins).
+            let probe: Pin<Box<dyn Future<Output = HttpResult<ProbeVerdict>> + Send>> = match kind {
+                TransportKind::Ftp => Box::pin(probe_ftp_source(&run.opts, uri, &ctx)),
+                _ => Box::pin(probe_uri_waiting(&client, uri, &ctx, net)),
+            };
+            let outcome = tokio::select! {
+                _ = run.token.cancelled() => {
+                    return cancelled_row(run, &mirror, &pause).await;
+                }
+                r = probe => r,
+            };
+            match &outcome {
+                Err(e) if net.is_loss(e) => {
+                    debug!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
+                        uri = %redact_uri(uri), "probe got no answer");
+                }
+                Err(e) => {
+                    warn!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
+                        uri = %redact_uri(uri), "probe failed; source dropped");
+                    live.set_source_state(i, super::super::HttpSourceState::Failed);
+                }
+                Ok(_) => {}
+            }
+            let source = ProbedSource {
+                uri: uri.clone(),
+                kind,
+                outcome,
+            };
+            if first_round {
+                probed.push(source);
+            } else {
+                probed[i] = source;
+            }
+        }
+        trace.trace.mark("probe_ret");
+        let unanswered: Vec<&HttpError> = to_probe
+            .iter()
+            .filter_map(|&i| probed[i].outcome.as_ref().err())
+            .filter(|e| net.is_loss(e))
+            .collect();
+        match taiji_http::probe::merge_probes(MergeInput {
+            sources: probed.clone(),
+            checksum: checksum.clone(),
+        }) {
+            Ok(plan) => break plan,
+            // Nothing usable, a probe got no answer and nothing answered:
+            // ask again once the wait is over, unless the patience has
+            // run out.
+            Err(e) if !unanswered.is_empty() && !any_source_answered(&probed, net) => {
+                if let Err(gave_up) = net.note_unanswered(unanswered[0].clone()) {
+                    return fail(
+                        run.persist.as_ref(),
+                        &mirror,
+                        EngineFailure::of_http_error(&gave_up.error),
+                        format!("{}: probe {}", e.code(), gave_up),
+                    )
+                    .await;
+                }
+                // The wait grows with each round, not with the task's
+                // streak: one round already holds several attempts.
+                rounds += 1;
+                let backoff = NetworkWait::backoff_for(rounds);
+                // Once per outage: the rounds after the first are the
+                // wait running its course.
+                if rounds == 1 {
+                    info!(target: "taiji::core::http", gid = %gid_hex,
+                        "probe got no answer; waiting for the network");
+                }
+                for &i in &to_probe {
+                    live.set_source_state(i, super::super::HttpSourceState::Waiting);
+                }
+                to_probe = to_probe
+                    .iter()
+                    .copied()
+                    .filter(|&i| probed[i].outcome.as_ref().is_err_and(|e| net.is_loss(e)))
+                    .collect();
+                first_round = false;
+                if net.wait(backoff, Some(&run.token)).await.is_none() {
+                    return cancelled_row(run, &mirror, &pause).await;
+                }
+            }
+            Err(e) => {
+                return fail(
+                    run.persist.as_ref(),
+                    &mirror,
+                    EngineFailure::of_http_error(&e),
+                    format!("{}: probe merge failed", e.code()),
+                )
+                .await;
+            }
         }
     };
     let authoritative_url = match &plan {
@@ -2201,6 +2369,7 @@ async fn drive_attempt(
                 authoritative,
                 client,
                 ctx,
+                net,
             )
             .await
         }
@@ -2223,6 +2392,7 @@ async fn drive_attempt(
                 client,
                 ctx,
                 &mut trace.trace,
+                net,
             )
             .await
         }
@@ -2231,7 +2401,9 @@ async fn drive_attempt(
 
 /// The degraded path: single connection, no bitmap, resume is from zero.
 /// A known total length runs the full taiji-http `DegradedJob` chain; with
-/// no total length, EOF delimits and this function drives directly.
+/// no total length, EOF delimits and this function drives directly. A
+/// stream that ends early with no verdict from the source is started
+/// again from zero, for as long as `net` allows.
 #[expect(
     clippy::too_many_arguments,
     reason = "drive-chain hand-off passes the run state explicitly; bundling is a later phase"
@@ -2248,6 +2420,7 @@ async fn drive_degraded(
     authoritative: ProbeResult,
     client: HttpClient,
     ctx: RequestCtx,
+    net: &Arc<NetworkWait>,
 ) -> DriveStop {
     let gid_hex = run.gid.to_string();
     set_state(mirror, TaskPhase::Downloading);
@@ -2255,33 +2428,6 @@ async fn drive_degraded(
     let _ = upsert_row(run.persist.as_ref(), &row).await;
     live.connections.store(1, Ordering::Relaxed);
     live.note_source_busy(0, 1);
-    // Driver tick (the rate-conversion face): the degraded path has no
-    // segmented driver loop, so a standalone tick feeds `note_tick` plus
-    // `.part` size deltas into written/done (the DegradedJob's own sink has
-    // no counting seam; without it live.rate stays 0 and getGlobalStat/
-    // tellActive under-report degraded tasks). The guard-style
-    // abort covers every return path.
-    let _tick_guard = TickGuard({
-        let live = Arc::clone(live);
-        let part_path = paths.part_path.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(DRIVER_TICK);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_len = 0u64;
-            loop {
-                tick.tick().await;
-                if let Ok(m) = tokio::fs::metadata(&part_path).await {
-                    let len = m.len();
-                    let delta = len.saturating_sub(last_len);
-                    last_len = len;
-                    live.note_progress(delta);
-                }
-                live.note_tick();
-                live.source_rate_tick();
-            }
-        })
-    });
-
     let total = authoritative.total_len;
     // Backfill totalLength mid-download: a known total is visible from
     // activation (filling it only at close-out would leave the
@@ -2301,79 +2447,118 @@ async fn drive_degraded(
     // full GET stream. The no-total-length FTP shape is already dropped at
     // probe time ([`probe_ftp_source`]), so the EOF-delimited path is
     // always HTTP.
-    // Checksum pipelining (shared by the degraded/EOF streams): with
-    // `--checksum` and a valid scheme, the digest advances with the
-    // sequential stream through the feed closure (a single connection's
-    // write order IS byte order, zero coordination); at completion the
-    // final value is compared directly, with no re-read of the final file —
-    // the hash is absorbed by the download duration. An invalid/unset
-    // scheme leaves the feed absent and completion falls back to the
-    // existing full post-hoc verification (same error timing and shape).
-    let (cs_opt, digest_holder, feed) = degraded_checksum_faces(&row.config_json);
-    let outcome: Result<(u64, HandlesClosed), HttpDriveError> = match total {
-        Some(total) => {
-            let transport: Box<dyn SegmentTransport> = match source.kind {
-                TransportKind::Ftp => {
-                    let t = match FtpTransport::for_uri(run.opts.to_ftp_config(), &source.uri) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            return fail(
-                                run.persist.as_ref(),
-                                mirror,
-                                EngineFailure::of_http_error(&e),
-                                e.to_string(),
-                            )
-                            .await;
+    //
+    // A stream that ends early without a verdict from the source — a cut
+    // connection, a read that goes idle, a name that stops resolving —
+    // is started again from zero ([`stream_restart`]). These paths have
+    // no breakpoint to resume from, so waiting the network out costs the
+    // bytes received so far and nothing else.
+    let mut restarts = StreamRestarts::default();
+    // Whether the stream that ended last had gone idle by the task's
+    // own watch; set for every stream that ends early.
+    let mut idle;
+    let (outcome, cs_opt, digest_holder) = loop {
+        // The readings and the digest belong to this stream: a restart
+        // begins at zero again.
+        live.done_bytes.store(0, Ordering::Relaxed);
+        // Driver tick (the rate-conversion face): the degraded path has no
+        // segmented driver loop, so a standalone tick feeds `note_tick` plus
+        // `.part` size deltas into written/done (the DegradedJob's own sink has
+        // no counting seam; without it live.rate stays 0 and getGlobalStat/
+        // tellActive under-report degraded tasks). Aborted below, on every
+        // way the stream ends.
+        let tick = tokio::spawn({
+            let live = Arc::clone(live);
+            let part_path = paths.part_path.clone();
+            let net = Arc::clone(net);
+            async move {
+                let mut tick = tokio::time::interval(DRIVER_TICK);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_len = 0u64;
+                loop {
+                    tick.tick().await;
+                    if let Ok(m) = tokio::fs::metadata(&part_path).await {
+                        let len = m.len();
+                        let delta = len.saturating_sub(last_len);
+                        last_len = len;
+                        live.note_progress(delta);
+                        // A byte of the file landed: the wait hears of
+                        // it, as it does from every other path.
+                        if delta > 0 {
+                            net.note_progress();
                         }
-                    };
-                    Box::new(t)
+                    }
+                    live.note_tick();
+                    live.source_rate_tick();
                 }
-                _ => Box::new(HttpBodyTransport::new(
-                    client,
-                    source.uri.clone(),
-                    run.metrics.io_registry().clone(),
-                )),
-            };
-            let job = DegradedJob {
-                gid: gid_hex.clone(),
-                final_path: paths.final_path.clone(),
-                suffix,
-                total_len: total,
-                allocation: FileAllocation::None,
-                // Throttle gate: the degraded path shares the grid path's
-                // assembly — the DegradedJob wraps the sink in a
-                // ThrottledSink internally.
-                limiter: HttpLimiter::new(run.limiter.clone()),
-                checksum_feed: feed,
-            };
-            let fut = job.download(transport.as_ref(), &ctx);
-            tokio::select! {
-                biased;
-                r = fut => r.map(|o| (total, o))
-                    .map_err(|e| HttpDriveError::Failed { failure: EngineFailure::of_http_error(&e), message: e.to_string() }),
-                _ = run.token.cancelled() => Err(HttpDriveError::Cancelled),
             }
-        }
-        None => {
-            let transport = HttpBodyTransport::new(
-                client,
-                source.uri.clone(),
-                run.metrics.io_registry().clone(),
-            );
-            match download_eof_stream(
-                &run.token,
-                &transport,
-                &ctx,
-                &paths.part_path,
-                &run.limiter,
-                live,
-                run.opts.read_timeout,
-                feed.clone(),
-            )
+        });
+        // Checksum pipelining (shared by the degraded/EOF streams): with
+        // `--checksum` and a valid scheme, the digest advances with the
+        // sequential stream through the feed closure (a single connection's
+        // write order IS byte order, zero coordination); at completion the
+        // final value is compared directly, with no re-read of the final file
+        // — the hash is absorbed by the download duration. An invalid/unset
+        // scheme leaves the feed absent and completion falls back to the
+        // existing full post-hoc verification (same error timing and shape).
+        let (cs_opt, digest_holder, feed) = degraded_checksum_faces(&row.config_json);
+        let stream = tokio::select! {
+            biased;
+            r = degraded_stream(
+                run, live, &paths, total, &source, &client, &ctx, &suffix, feed, net,
+            ) => r,
+            _ = run.token.cancelled() => Err(HttpDriveError::Cancelled),
+        };
+        tick.abort();
+        let error = match stream {
+            Err(HttpDriveError::Ended(StreamStop::Lost(error))) => {
+                idle = went_idle(&error);
+                error
+            }
+            Err(HttpDriveError::Cancelled) => {
+                break (Err(StreamEnd::Cancelled), cs_opt, digest_holder);
+            }
+            Err(HttpDriveError::Failed { failure, message }) => {
+                break (
+                    Err(StreamEnd::Failed { failure, message }),
+                    cs_opt,
+                    digest_holder,
+                );
+            }
+            Ok(done) => break (Ok(done), cs_opt, digest_holder),
+        };
+        // Neither path preallocates: the `.part` length is what the
+        // stream received.
+        let received = tokio::fs::metadata(&paths.part_path)
             .await
-            {
-                Err(e) => Err(e),
-                Ok((written, closed)) => Ok((written, closed)),
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        match stream_restart(net, error, received, &mut restarts) {
+            Ok(wait) => {
+                info!(target: "taiji::core::http", gid = %gid_hex,
+                    "stream ended early; restarting from zero");
+                // Between two streams the task has no connection: it is
+                // waiting, as the other paths show it.
+                live.connections.store(0, Ordering::Relaxed);
+                live.note_source_busy(0, -1);
+                live.set_source_state(0, super::super::HttpSourceState::Waiting);
+                let waited = net.wait(wait, Some(&run.token)).await;
+                live.connections.store(1, Ordering::Relaxed);
+                live.note_source_busy(0, 1);
+                live.set_source_state(0, super::super::HttpSourceState::Active);
+                if waited.is_none() {
+                    break (Err(StreamEnd::Cancelled), cs_opt, digest_holder);
+                }
+            }
+            Err(error) => {
+                break (
+                    Err(StreamEnd::Failed {
+                        failure: stream_end_failure(&error, idle),
+                        message: error.to_string(),
+                    }),
+                    cs_opt,
+                    digest_holder,
+                );
             }
         }
     };
@@ -2411,13 +2596,225 @@ async fn drive_degraded(
             )
             .await;
         }
-        Err(HttpDriveError::Cancelled) => {
+        Err(StreamEnd::Cancelled) => {
             return cancelled_row(run, mirror, pause).await;
         }
-        Err(HttpDriveError::Failed { failure, message }) => {
+        Err(StreamEnd::Failed { failure, message }) => {
             return fail(run.persist.as_ref(), mirror, failure, message).await;
         }
     };
+}
+
+/// Whether any source's probe got an answer — a verdict, or a failure
+/// the source itself reported. One answer from anywhere means the
+/// network reaches a source.
+fn any_source_answered(probed: &[ProbedSource], net: &NetworkWait) -> bool {
+    probed.iter().any(|source| match &source.outcome {
+        Ok(_) => true,
+        Err(e) => !net.is_loss(e),
+    })
+}
+
+/// One single-connection stream from zero: the known-length
+/// [`DegradedJob`] chain, or the EOF-delimited stream when the length is
+/// unknown. A stream that ends early with no verdict from the source
+/// comes back as [`HttpDriveError::Ended`] for [`drive_degraded`]; every
+/// other failure is final.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "drive-chain hand-off passes the run state explicitly; bundling is a later phase"
+)]
+async fn degraded_stream(
+    run: &HttpTaskRun,
+    live: &Arc<HttpLive>,
+    paths: &OutputPaths,
+    total: Option<u64>,
+    source: &PlanSource,
+    client: &HttpClient,
+    ctx: &RequestCtx,
+    suffix: &IncompleteSuffix,
+    checksum_feed: Option<taiji_http::checksum::ByteFeed>,
+    net: &NetworkWait,
+) -> Result<(u64, HandlesClosed), HttpDriveError> {
+    let ended = |e: HttpError| {
+        if stream_was_cut(net, &e) {
+            HttpDriveError::Ended(StreamStop::Lost(e))
+        } else {
+            drive_failure(e)
+        }
+    };
+    let Some(total) = total else {
+        let transport = HttpBodyTransport::new(
+            client.clone(),
+            source.uri.clone(),
+            run.metrics.io_registry().clone(),
+        );
+        return download_eof_stream(
+            &run.token,
+            &transport,
+            ctx,
+            &paths.part_path,
+            &run.limiter,
+            live,
+            run.opts.read_timeout,
+            checksum_feed,
+            net,
+        )
+        .await;
+    };
+    let transport: Box<dyn SegmentTransport> = match source.kind {
+        TransportKind::Ftp => {
+            let t = match FtpTransport::for_uri(run.opts.to_ftp_config(), &source.uri) {
+                Ok(t) => t,
+                Err(e) => return Err(drive_failure(e)),
+            };
+            Box::new(t)
+        }
+        _ => Box::new(HttpBodyTransport::new(
+            client.clone(),
+            source.uri.clone(),
+            run.metrics.io_registry().clone(),
+        )),
+    };
+    // Throttle gate: the degraded path shares the grid path's
+    // assembly — the DegradedJob wraps the sink in a ThrottledSink
+    // internally.
+    let job = DegradedJob {
+        gid: run.gid.to_string(),
+        final_path: paths.final_path.clone(),
+        suffix: suffix.clone(),
+        total_len: total,
+        allocation: FileAllocation::None,
+        limiter: HttpLimiter::new(run.limiter.clone()),
+        checksum_feed,
+    };
+    job.download(transport.as_ref(), ctx)
+        .await
+        .map(|closed| (total, closed))
+        .map_err(ended)
+}
+
+/// Whether a failed single-connection stream was cut rather than
+/// refused: no answer at all, or a response that began and then failed.
+fn stream_was_cut(net: &NetworkWait, e: &HttpError) -> bool {
+    net.is_loss(e) || matches!(e, HttpError::Cut(_))
+}
+
+/// How the text of a stream the task's own watch saw go idle begins.
+const READ_IDLE: &str = "read idle: ";
+
+/// The failure of a stream after no byte arrived for `--timeout`, as
+/// the client's read types the same stream ([`HttpError::Cut`]): a cut
+/// when its response had begun, silence when it had not.
+fn idle_error(head_arrived: bool, timeout: Duration) -> HttpError {
+    let text = format!(
+        "{READ_IDLE}no byte progress for {}s (--timeout)",
+        timeout.as_secs()
+    );
+    if head_arrived {
+        HttpError::Cut(text)
+    } else {
+        HttpError::Unreachable(text)
+    }
+}
+
+/// [`idle_error`] for a stream of `transport`, whose response head
+/// arrived or did not.
+fn stream_idle(transport: &HttpBodyTransport, timeout: Duration) -> HttpError {
+    idle_error(transport.head_arrived(), timeout)
+}
+
+/// Whether a stream ended by the task's own watch going idle.
+fn went_idle(error: &HttpError) -> bool {
+    matches!(error, HttpError::Cut(text) | HttpError::Unreachable(text) if text.starts_with(READ_IDLE))
+}
+
+/// The failure of a single-connection task whose stream is not started
+/// again. The stream had gone idle by the task's own watch: the read
+/// timeout is what ended the task, and that is a timeout - the code it
+/// carried before streams were started again at all. Any other end
+/// carries its error's own code.
+fn stream_end_failure(error: &HttpError, idle: bool) -> EngineFailure {
+    if idle {
+        EngineFailure {
+            code: error.code().to_string(),
+            kind: EngineFailureKind::TransportTimeout,
+        }
+    } else {
+        EngineFailure::of_http_error(error)
+    }
+}
+
+/// Restarts of a single-connection stream that died after its response
+/// began. An outage cuts the stream that way too, at its start, and
+/// gives the restart back ([`StreamRestarts::unanswered`]). What is
+/// left is a stream that dies again and again while the network goes on
+/// answering: not an outage, and starting it from zero forever would
+/// never finish.
+const STREAM_RESTART_BUDGET: u32 = 5;
+
+/// The restarts of one activation of a single-connection task.
+#[derive(Default)]
+struct StreamRestarts {
+    /// How many streams have died after their response began.
+    cut: u32,
+    /// The restarts not given back.
+    counted: u32,
+    /// The last restart is still counted and nothing has been heard
+    /// since: a request that now gets no answer gives it back.
+    owed: bool,
+}
+
+impl StreamRestarts {
+    /// A stream died after its response began: its restart is counted.
+    /// `false` = over [`STREAM_RESTART_BUDGET`].
+    fn cut(&mut self) -> bool {
+        self.cut += 1;
+        self.counted += 1;
+        self.owed = true;
+        self.counted <= STREAM_RESTART_BUDGET
+    }
+
+    /// A request of the task got no answer: the network is down. A
+    /// restart counted just before it was the outage's doing, not the
+    /// source's, and is given back - once per counted restart, so that
+    /// a stream the network did answer in between stays counted.
+    fn unanswered(&mut self) {
+        if self.owed {
+            self.owed = false;
+            self.counted = self.counted.saturating_sub(1);
+        }
+    }
+}
+
+/// What follows a single-connection stream that ended early with no
+/// verdict from the source: how long to wait before starting it again,
+/// or the error the task fails with.
+fn stream_restart(
+    net: &NetworkWait,
+    error: HttpError,
+    received: bool,
+    restarts: &mut StreamRestarts,
+) -> Result<Duration, HttpError> {
+    if received || matches!(error, HttpError::Cut(_)) {
+        // The stream had an answer - its head, at least: the stretch
+        // without one starts over, and the restart is counted - unless
+        // nothing has arrived for a whole patience.
+        net.note_cut(&error)
+            .map_err(taiji_http::network::GaveUp::into_error)?;
+        if !restarts.cut() {
+            return Err(HttpError::Unreachable(format!(
+                "{error}; the stream ended early {} times, each after its response began",
+                restarts.cut
+            )));
+        }
+        return Ok(taiji_http::retry::fuzz_delay(Duration::from_millis(200)));
+    }
+    let wait = net
+        .note_unanswered(error.clone())
+        .map_err(taiji_http::network::GaveUp::into_error)?;
+    restarts.unanswered();
+    Ok(wait)
 }
 
 /// The degraded path's flow-control-wait liveness feed (the h2 flow-wait
@@ -2456,6 +2853,7 @@ async fn download_eof_stream(
     live: &Arc<HttpLive>,
     stall_window: Duration,
     checksum_feed: Option<taiji_http::checksum::ByteFeed>,
+    net: &NetworkWait,
 ) -> Result<(u64, HandlesClosed), HttpDriveError> {
     let part = PartFile::open(
         part_path.to_path_buf(),
@@ -2464,10 +2862,7 @@ async fn download_eof_stream(
         FileAllocation::None,
     )
     .await
-    .map_err(|e| HttpDriveError::Failed {
-        failure: EngineFailure::of_http_error(&e),
-        message: e.to_string(),
-    })?;
+    .map_err(drive_failure)?;
     // `--checksum` sequential-stream tee (the EOF stream is also a
     // single-connection sequential write — the digest is fixed as it
     // writes; the inner throttle assembly matches the DegradedJob shape).
@@ -2486,29 +2881,28 @@ async fn download_eof_stream(
     let fetch = transport.fetch(&extent, ctx, sink.as_ref());
     tokio::select! {
         _ = token.cancelled() => return Err(HttpDriveError::Cancelled),
-        // Task-level stall (the `--timeout` home; the heartbeat is fed via
-        // the TickGuard's disk-size deltas).
+        // Task-level stall (the `--timeout` home; the heartbeat is fed by
+        // the caller's tick from the `.part` size). The client reads with
+        // the same `--timeout` and is usually the one that notices an
+        // idle stream first. When this arm is, the stream is typed as the
+        // client's read would have typed it ([`stream_idle`]) - a cut
+        // once the response began, silence before that - and the caller
+        // starts it again.
         _ = live.wait_stalled(stall_window) => {
-            return Err(HttpDriveError::Failed {
-                failure: EngineFailure {
-                    code: "taiji.http.transport".into(),
-                    kind: EngineFailureKind::TransportTimeout,
-                },
-                message: format!(
-                    "read idle: no byte progress for {}s (--timeout)",
-                    stall_window.as_secs()
-                ),
-            });
+            return Err(HttpDriveError::Ended(StreamStop::Lost(stream_idle(
+                transport,
+                stall_window,
+            ))));
         }
-        r = fetch => r.map_err(|e| HttpDriveError::Failed {
-            failure: EngineFailure::of_http_error(&e),
-            message: e.to_string(),
+        r = fetch => r.map_err(|e| {
+            if stream_was_cut(net, &e) {
+                HttpDriveError::Ended(StreamStop::Lost(e))
+            } else {
+                drive_failure(e)
+            }
         })?,
     }
-    part.sync_all().await.map_err(|e| HttpDriveError::Failed {
-        failure: EngineFailure::of_http_error(&e),
-        message: e.to_string(),
-    })?;
+    part.sync_all().await.map_err(drive_failure)?;
     // Bytes received = the `.part` length (sequential writes advance from
     // 0; the sink face has no counter — FileSink drives directly, the
     // count takes the disk's word).
@@ -2586,6 +2980,7 @@ async fn drive_segmented(
     client: HttpClient,
     ctx: RequestCtx,
     trace: &mut ChainTrace,
+    net: &Arc<NetworkWait>,
 ) -> DriveStop {
     let gid_hex = run.gid.to_string();
     // Block granularity: immutable per task — a row with a persisted
@@ -2824,6 +3219,7 @@ async fn drive_segmented(
             client,
             ctx,
             trace,
+            net,
         )
         .await;
     }
@@ -3094,8 +3490,22 @@ async fn drive_segmented(
                 HttpLimiter::new(run.limiter.clone()),
                 Arc::new(FlowWaitPulse(live.stall.clone())) as Arc<dyn RateSampleReporter>,
             ));
-            let (coord, join) =
-                coordinator::spawn(&gid_hex, grid, plan, Arc::clone(&throttled), workers_bound);
+            // A multi-source task carries the source ledger (the terminal
+            // rule of all sources failing — see
+            // [`taiji_http::coordinator::spawn_static_multi`]); a
+            // single-source task keeps the bare static assembly.
+            let (coord, join) = if sources.len() > 1 {
+                coordinator::spawn_static_multi(
+                    &gid_hex,
+                    grid,
+                    plan,
+                    Arc::clone(&throttled),
+                    workers_bound,
+                    sources.len() as u32,
+                )
+            } else {
+                coordinator::spawn(&gid_hex, grid, plan, Arc::clone(&throttled), workers_bound)
+            };
             (Arc::new(coord), Some(join), throttled, None)
         }
     };
@@ -3113,8 +3523,9 @@ async fn drive_segmented(
     // first round = the slow-start start (the snapshot-absent domain after
     // the explicit-intent raise); the static control baseline has no AIMD —
     // a fixed split loop (each source = `--split` workers, the connection
-    // face of aria2's fixed segmentation), constant desired, zero
-    // grow/shrink.
+    // face of aria2's fixed segmentation): the desired count is constant
+    // except for a source the ledger removed (multi-source tasks), whose
+    // count drops to zero.
     let pool = Arc::new(match sched_mode {
         SchedulerMode::Dynamic => {
             // The start and the decision face share the same source and
@@ -3134,7 +3545,7 @@ async fn drive_segmented(
     // constant within the attempt): slotted credentials + the Retry-After
     // clamp face, injected into the protocol loop via the WorkerOpts
     // carrier.
-    let worker_opts = run.opts.worker_opts();
+    let worker_opts = run.opts.worker_opts(Arc::clone(net));
     let rig = WorkerRig {
         gid: gid_hex.clone(),
         http_metrics: run.metrics.io_registry().clone(),
@@ -3436,9 +3847,10 @@ async fn drive_segmented(
                         // source-removal set -> spawn directives honored
                         // (shrink = a lowered desired count; workers exit
                         // gracefully at extent boundaries via should_stop).
-                        // The static baseline's snapshot is always empty ->
-                        // apply is idempotent with zero directives (the
-                        // fixed loop).
+                        // The static baseline's snapshot carries no AIMD
+                        // values, so a healthy source's desired count stays
+                        // the fixed one; a removed source's drops to zero
+                        // and is not refilled.
                         for (source, n) in supervisor_directives(&pool, &stats) {
                             for _ in 0..n {
                                 launch_worker(
@@ -3786,6 +4198,7 @@ async fn drive_small(
     client: HttpClient,
     ctx: RequestCtx,
     trace: &mut ChainTrace,
+    net: &Arc<NetworkWait>,
 ) -> DriveStop {
     let gid_hex = run.gid.to_string();
     // If-Match conditional resume (the fast-path face, same semantics as
@@ -3904,6 +4317,8 @@ async fn drive_small(
                 sink: Arc::clone(&throttled),
                 live: Arc::clone(live),
                 owner: file.clone(),
+                net: Arc::clone(net),
+                token: run.token.clone(),
                 attempts: 0,
             })
             .collect::<Vec<_>>();
@@ -3990,6 +4405,7 @@ async fn drive_small(
             // Phase-timing feed handle (`request_seconds{phase=total}`;
             // same source as the session metrics aggregation seam).
             let http_metrics = run.metrics.io_registry().clone();
+            let net = Arc::clone(net);
             // Jump-off face clone (captured by the async move loop —
             // ProbeResult does not enter the loop; the connection
             // build-cost face, single-source only).
@@ -4024,11 +4440,14 @@ async fn drive_small(
                     }
                 }
                 // Source rotation: the starting source = Range ordinal %
-                // source count; failures switch sources.
+                // source count; every failure switches sources, an
+                // unanswered one included - a mirror that cannot be
+                // reached must not keep the range from the others.
                 let n_sources = sources.len();
                 let mut attempts = 0u32;
+                let mut turns = 0usize;
                 loop {
-                    let slot = (idx + attempts as usize) % n_sources;
+                    let slot = (idx + turns) % n_sources;
                     let plan_source = &sources[slot];
                     let worker_ctx = RequestCtx {
                         auth: auths[slot].clone(),
@@ -4056,6 +4475,7 @@ async fn drive_small(
                         inner: Arc::clone(&sink),
                         source: slot as u32,
                     });
+                    let tally = ByteTally::new(tagged.as_ref(), Arc::clone(&net));
                     let built = match plan_source.kind {
                         TransportKind::Ftp => {
                             FtpTransport::for_uri(ftp_cfg.clone(), &plan_source.uri)
@@ -4078,9 +4498,7 @@ async fn drive_small(
                     let outcome = match built {
                         Ok(t) => {
                             t.arm(seg);
-                            t.as_transport()
-                                .fetch(&extent, &worker_ctx, tagged.as_ref())
-                                .await
+                            t.as_transport().fetch(&extent, &worker_ctx, &tally).await
                         }
                         Err(e) => Err(e),
                     };
@@ -4088,7 +4506,10 @@ async fn drive_small(
                     live.note_source_busy(slot, -1);
                     live.connections.fetch_sub(1, Ordering::Relaxed);
                     match outcome {
-                        Ok(()) => return (idx, Ok(())),
+                        Ok(()) => {
+                            net.note_answer();
+                            return (idx, Ok(()));
+                        }
                         Err(e) => {
                             // Deterministic protocol contradictions do not
                             // burn the retry cap — once and done (the grid
@@ -4108,6 +4529,35 @@ async fn drive_small(
                                     | HttpError::BadRange
                             ) {
                                 return (idx, Err(e));
+                            }
+                            turns += 1;
+                            // A fetch that got no answer is no verdict
+                            // on the source ([`NetworkWait::unanswered`]):
+                            // nothing is booked, and the wait and the
+                            // patience are the task's.
+                            match net.unanswered(&e, tally.written() > 0) {
+                                None => {}
+                                Some(Ok(backoff)) => {
+                                    log_unanswered!(net, gid = %gid, range = idx,
+                                        source = slot, code = e.code(), error = %e);
+                                    if backoff >= BACKOFF_PERMIT_RELEASE_THRESHOLD {
+                                        drop(_permit);
+                                    }
+                                    if net.wait(backoff, Some(&token)).await.is_none() {
+                                        // Cancelled while waiting. The error
+                                        // is not a failure of the range: the
+                                        // driver's cancel branch - or its
+                                        // check after the drain - closes the
+                                        // task out (see its loop).
+                                        return (idx, Err(e));
+                                    }
+                                    continue;
+                                }
+                                Some(Err(gave_up)) => {
+                                    warn!(target: "taiji::core::http", gid = %gid, range = idx,
+                                        "{gave_up}; failing task");
+                                    return (idx, Err(gave_up.into_error()));
+                                }
                             }
                             attempts += 1;
                             warn!(target: "taiji::core::http", gid = %gid, range = idx,
@@ -4154,6 +4604,8 @@ async fn drive_small(
                                 drop(_permit);
                             }
                             tokio::select! {
+                                // Cancelled: no failure of the range (as
+                                // above - the driver closes the task out).
                                 _ = token.cancelled() => return (idx, Err(e)),
                                 _ = tokio::time::sleep(backoff) => {}
                             }
@@ -4170,27 +4622,17 @@ async fn drive_small(
     let mut tick = tokio::time::interval(DRIVER_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut first_error: Option<HttpError> = None;
-    loop {
+    // `true` = the task was cancelled. The loop can end by draining
+    // while the cancel branch was not taken: a range that stopped
+    // because of the pause reports at the same instant as the
+    // cancellation becomes ready, and which one the select takes is not
+    // decided. Drained while cancelled must land where the cancel branch
+    // lands - not in a failure on a stopped range's report, and not in
+    // a completion (a batch worker stopped by the pause reports
+    // nothing).
+    let cancelled = loop {
         tokio::select! {
-            _ = run.token.cancelled() => {
-                worker_set.abort_all();
-                while let Some(done) = worker_set.join_next().await {
-                    if let Err(e) = done {
-                        debug!(target: "taiji::core::http", gid = %gid_hex,
-                            error = %e, "small-path range aborted during cancel teardown");
-                    }
-                }
-                // Leave the batch group (cancel face): void remaining items
-                // + remove the sub-queue; gates return with the workers'
-                // abort Drops (budget back to the pool), and an empty group
-                // dissolves.
-                if let Some((_, file)) = batch_file.as_ref() {
-                    small_batch().abort(file);
-                    small_batch().leave(file);
-                }
-                part.close();
-                return cancelled_row(run, mirror, pause).await;
-            }
+            _ = run.token.cancelled() => break true,
             _ = tick.tick() => {
                 live.note_tick();
                 live.source_rate_tick();
@@ -4217,8 +4659,30 @@ async fn drive_small(
             }
         }
         if worker_set.is_empty() {
-            break;
+            break run.token.is_cancelled();
         }
+    };
+    if cancelled {
+        worker_set.abort_all();
+        // Leave the batch group (cancel face): void remaining items +
+        // remove the sub-queue; gates return with the workers' abort
+        // Drops (budget back to the pool), and an empty group dissolves.
+        // Before the workers are dropped: one aborted with a taken item
+        // puts it back as it goes, and the closed file is where that
+        // lands - nothing is left in the queue for another task's worker
+        // to take.
+        if let Some((_, file)) = batch_file.as_ref() {
+            small_batch().abort(file);
+            small_batch().leave(file);
+        }
+        while let Some(done) = worker_set.join_next().await {
+            if let Err(e) = done {
+                debug!(target: "taiji::core::http", gid = %gid_hex,
+                    error = %e, "small-path range aborted during cancel teardown");
+            }
+        }
+        part.close();
+        return cancelled_row(run, mirror, pause).await;
     }
     trace.mark("drained");
     // Leave the batch group (the completion/failure face): all workers gone
@@ -4252,7 +4716,11 @@ async fn drive_small(
         // straight to the RPC numeric code-8 family); other failures keep
         // the existing `taiji.http.failed` collapse (semantics unchanged).
         let failure = match &e {
-            HttpError::RangeIgnored | HttpError::BadRange => EngineFailure::of_http_error(&e),
+            // A failure that is the network's keeps the network's code
+            // (the grid path reports the same error the same way).
+            HttpError::RangeIgnored | HttpError::BadRange | HttpError::Unreachable(_) => {
+                EngineFailure::of_http_error(&e)
+            }
             _ => EngineFailure::bare("taiji.http.failed"),
         };
         // Failure = task-level error (the `.part` stays on disk, the same
@@ -4281,11 +4749,8 @@ async fn drive_small(
         return fail(
             run.persist.as_ref(),
             mirror,
-            EngineFailure::bare("taiji.http.failed"),
-            format!(
-                "small-batch file aborted with {} range(s) unfinished",
-                file.remaining()
-            ),
+            aborted_file_failure(file),
+            aborted_file_message(file),
         )
         .await;
     }
@@ -4389,6 +4854,44 @@ async fn batch_gate_acquire(
     }
 }
 
+/// Why a small-file task reports its file was aborted with ranges
+/// unfinished, when another task's worker aborted it
+/// (`BatchGroups::abort_with`): that worker's return value goes to its
+/// own task, so the file is the owner's only way of learning. The
+/// task's own workers report through their return values instead.
+fn aborted_file_cause<T>(file: &taiji_http::batch::BatchFile<T>) -> (String, EngineFailure) {
+    let cause = file.abort_note();
+    let failure = match &cause {
+        // The task gave up waiting for the network: the network's code,
+        // as its own worker would have reported it.
+        Some(AbortCause::Unanswered(_)) => {
+            EngineFailure::of_http_error(&HttpError::Unreachable(String::new()))
+        }
+        _ => EngineFailure::bare("taiji.http.failed"),
+    };
+    let note = cause
+        .map(|cause| format!(": {}", cause.note()))
+        .unwrap_or_default();
+    (
+        format!(
+            "small-batch file aborted with {} range(s) unfinished{}",
+            file.remaining(),
+            note
+        ),
+        failure,
+    )
+}
+
+/// [`aborted_file_cause`]: what the owner reports.
+fn aborted_file_message<T>(file: &taiji_http::batch::BatchFile<T>) -> String {
+    aborted_file_cause(file).0
+}
+
+/// [`aborted_file_cause`]: how the owner fails.
+fn aborted_file_failure<T>(file: &taiji_http::batch::BatchFile<T>) -> EngineFailure {
+    aborted_file_cause(file).1
+}
+
 /// The batch worker: a resident item-taking loop — connection gate (group
 /// budget soft cap + per-host permit) -> take from the group queue
 /// (cross-file rotating steal, items write straight to their owner's face)
@@ -4468,7 +4971,9 @@ async fn small_batch_worker(
         // Gate semantics unchanged: the
         // permit-holding window shrinks to "the take instant + the fetch",
         // and waits return it symmetrically to the pool.
-        let mut item = match batch.try_next(file) {
+        // From here on the item is this worker's to settle: if the
+        // worker goes away with it, `Taken` puts it back.
+        let mut taken = Taken(Some(match batch.try_next(file) {
             taiji_http::batch::Work::Item(item) => item,
             // Owner terminal: the labor exits (the gate returns to the pool
             // via the scope's Drop).
@@ -4480,7 +4985,8 @@ async fn small_batch_worker(
                 // equal footing with new permit contenders).
                 continue;
             }
-        };
+        }));
+        let item = taken.get();
         let t_next = loop_t0.elapsed();
         // fetch (owner attribution: live/write faces all go through the
         // item's owner handles).
@@ -4509,9 +5015,10 @@ async fn small_batch_worker(
             Arc::clone(&http_metrics),
         ));
         transport.arm(seg);
+        let tally = ByteTally::new(tagged.as_ref(), Arc::clone(&item.net));
         let outcome = transport
             .as_transport()
-            .fetch(&item.extent, &ctx, tagged.as_ref())
+            .fetch(&item.extent, &ctx, &tally)
             .await;
         debug!(target: "taiji::core::http", gid = %gid, range = item.idx,
             gate_us = t_gate.as_micros() as u64,
@@ -4525,10 +5032,50 @@ async fn small_batch_worker(
         drop(gate); // budget/host permit returns as soon as the fetch completes
         match outcome {
             Ok(()) => {
+                item.net.note_answer();
                 batch.note_item_done(&item.owner);
+                taken.settled();
             }
             Err(e) => {
-                item.attempts += 1;
+                // A fetch that got no answer is no verdict on the
+                // source ([`NetworkWait::unanswered`]): nothing is
+                // booked, and the item goes back to the queue and is
+                // taken again after the wait - on the owner's clock,
+                // whoever's worker took it.
+                match item.net.unanswered(&e, tally.written() > 0) {
+                    None => {}
+                    Some(Ok(backoff)) => {
+                        log_unanswered!(&item.net, gid = %gid, range = item.idx,
+                            code = e.code(), error = %e);
+                        // On the owner's token or this task's, the item
+                        // goes back (`Taken`): to a file its own close-out
+                        // is voiding, or to this one's. Only this task's
+                        // token ends the worker.
+                        tokio::select! {
+                            biased;
+                            _ = item.net.wait(backoff, Some(&item.token)) => {}
+                            _ = token.cancelled() => return (ordinal, Ok(())),
+                        }
+                        continue;
+                    }
+                    Some(Err(gave_up)) => {
+                        batch.abort_with(&item.owner, AbortCause::Unanswered(gave_up.to_string()));
+                        warn!(target: "taiji::core::http", gid = %gid, range = item.idx,
+                            "{gave_up}; file aborted");
+                        return if item.owner.id == file.id {
+                            (ordinal, Err(gave_up.into_error()))
+                        } else {
+                            (ordinal, Ok(()))
+                        };
+                    }
+                }
+                // The failure counts against the item.
+                let attempts = {
+                    let taken = taken.get_mut();
+                    taken.attempts += 1;
+                    taken.attempts
+                };
+                let item = taken.get();
                 // RangeIgnored fast-terminal — a deterministic protocol
                 // contradiction does not burn the retry cap (the per-item
                 // path's rule; the grid arm's fatal is the same idea). A 412
@@ -4542,11 +5089,11 @@ async fn small_batch_worker(
                 if matches!(
                     e,
                     HttpError::RangeIgnored | HttpError::PreconditionFailed | HttpError::BadRange
-                ) || item.attempts >= SMALL_PATH_FAILURE_CAP
+                ) || attempts >= SMALL_PATH_FAILURE_CAP
                 {
-                    batch.abort(&item.owner);
+                    batch.abort_with(&item.owner, AbortCause::Failed(e.to_string()));
                     warn!(target: "taiji::core::http", gid = %gid, range = item.idx,
-                        attempts = item.attempts, code = e.code(), %e,
+                        attempts, code = e.code(), %e,
                         "small-batch range exhausted retries; file aborted");
                     // Attribution close-out: under cross-file steal, the
                     // reporting worker's owner (this driver's file) and the
@@ -4570,7 +5117,7 @@ async fn small_batch_worker(
                     return (ordinal, Ok(()));
                 }
                 warn!(target: "taiji::core::http", gid = %gid, range = item.idx,
-                    attempts = item.attempts, code = e.code(), %e,
+                    attempts, code = e.code(), %e,
                     "small-batch range failed; requeued");
                 // The batch failure arm restores the three-way priority
                 // (the grid/per-item arms' rule): the server's
@@ -4593,8 +5140,7 @@ async fn small_batch_worker(
                     }
                     _ if e.is_connection_reset() => EXTENT_RETRY_BACKOFF_RESET,
                     _ => {
-                        Duration::from_millis(200)
-                            .saturating_mul(1u32 << (item.attempts - 1).min(4))
+                        Duration::from_millis(200).saturating_mul(1u32 << (attempts - 1).min(4))
                             + Duration::from_millis(7 * (item.idx % 16))
                     }
                 });
@@ -4602,8 +5148,7 @@ async fn small_batch_worker(
                     _ = token.cancelled() => return (ordinal, Ok(())),
                     _ = tokio::time::sleep(backoff) => {}
                 }
-                let owner = item.owner.clone();
-                batch.requeue(&owner, item);
+                // Back into the queue as this scope ends (`Taken`).
             }
         }
     }
@@ -7374,7 +7919,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let pool = Arc::new(taiji_http::pool::WorkerPool::new(2, 1));
         let fatal = Arc::new(StdMutex::new(None));
         let rig = WorkerRig {
@@ -7500,7 +8045,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let client =
             HttpClient::new(opts.to_client_config()).unwrap_or_else(|e| panic!("client: {e}"));
         let sources = vec![taiji_segment::traits::PlanSource {
@@ -7700,18 +8245,28 @@ mod tests {
     /// client-side transport sees the "connection reset" signature (the e2e
     /// face of the [`CongestionKind::Reset`] multiplicative-decrease wiring).
     async fn spawn_rst_origin(mode: RstMode, total: u64) -> String {
+        spawn_rst_origin_counted(mode, total).await.0
+    }
+
+    /// [`spawn_rst_origin`] with the number of connections the origin
+    /// has taken (the requests the client side sent).
+    async fn spawn_rst_origin_counted(mode: RstMode, total: u64) -> (String, Arc<AtomicU64>) {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|e| panic!("bind origin: {e}"));
         let addr = listener
             .local_addr()
-            .unwrap_or_else(|e| panic!("addr: {e}"));
+            .unwrap_or_else(|e| panic!("addr: {e}"))
+            .to_string();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&accepts);
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else {
                     return;
                 };
+                counter.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut sock = sock;
                     if matches!(mode, RstMode::ConnectPhase) {
@@ -7785,7 +8340,7 @@ mod tests {
                 });
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), accepts)
     }
 
     /// The budgeted RST origin (the loss-face recovery-ramp e2e fixture): the
@@ -7976,7 +8531,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let rig = WorkerRig {
             gid: "8000000000003501".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -8068,21 +8623,435 @@ mod tests {
             .unwrap_or_else(|e| panic!("actor: {e}"));
     }
 
-    /// The negative case for the Reset wiring (the phase discrimination): a
-    /// connect-phase RST (failure before the response head, zero bytes) must
-    /// not trigger the decrease — first-wave connect races are ramp-phase
-    /// noise handled by the existing failure retries + the first-wave stagger
-    /// ramp; a decrease triggered by them would knock the AIMD growth ramp
-    /// back (the slow-start amortization loss would return).
+    /// What follows a single-connection stream that ended early: a
+    /// stream that got no answer leaves it to the task's wait; one whose
+    /// response began - and then failed, with bytes or without - is
+    /// started again at once, up to the budget.
+    #[test]
+    fn stream_restart_follows_the_task_wait_or_the_restart_budget() {
+        let net = NetworkWait::new(Duration::from_secs(600), false);
+        let mut restarts = StreamRestarts::default();
+        // No answer: the first wait of the ladder, and no restart
+        // counted.
+        let wait = stream_restart(
+            &net,
+            HttpError::Unreachable("connection refused".into()),
+            false,
+            &mut restarts,
+        )
+        .unwrap_or_else(|gave_up| panic!("{gave_up}"));
+        assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
+        assert_eq!(restarts.counted, 0);
+        assert!(net.outage().is_some(), "the silence is being measured");
+        // A response that began and then failed with nothing received:
+        // the source answered (the stretch starts over) and the restart
+        // is counted.
+        let wait = stream_restart(
+            &net,
+            HttpError::Cut("end of file before message length reached".into()),
+            false,
+            &mut restarts,
+        )
+        .unwrap_or_else(|gave_up| panic!("{gave_up}"));
+        assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
+        assert_eq!(restarts.counted, 1);
+        assert!(net.outage().is_none(), "a response is an answer");
+        // Bytes received after a request that got no answer: the network
+        // carried them (the stretch starts over) and the restart is
+        // counted, for as long as the budget lasts.
+        for counted in 2..=STREAM_RESTART_BUDGET {
+            let _ = booked(&net);
+            let wait = stream_restart(
+                &net,
+                HttpError::Cut("connection reset".into()),
+                true,
+                &mut restarts,
+            )
+            .unwrap_or_else(|gave_up| panic!("{gave_up}"));
+            assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
+            assert_eq!(restarts.counted, counted);
+            assert!(net.outage().is_none());
+        }
+        let over = stream_restart(
+            &net,
+            HttpError::Cut("connection reset".into()),
+            true,
+            &mut restarts,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("a stream cut this often is not an outage"));
+        assert_eq!(
+            over.to_string(),
+            "taiji.http.transport: unreachable: taiji.http.transport: cut: connection reset; \
+             the stream ended early 6 times, each after its response began"
+        );
+    }
+
+    /// An outage cuts the stream that is running; the next request then
+    /// gets no answer, and that gives the restart back - once. A stream
+    /// the network answered in between stays counted.
+    #[test]
+    fn a_cut_followed_by_silence_is_given_back() {
+        let net = NetworkWait::new(Duration::from_secs(600), false);
+        let mut restarts = StreamRestarts::default();
+        let cut = HttpError::Cut("connection reset".into());
+        let silent = HttpError::Unreachable("connection refused".into());
+        // An outage: cut, then no answer.
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        assert_eq!(
+            restarts.counted, 0,
+            "the outage's cut is not the source's doing"
+        );
+        assert_eq!(restarts.cut, 1);
+        // The silence goes on: nothing left to give back.
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        assert_eq!(restarts.counted, 0);
+        // Two cuts with the network answering in between, then silence:
+        // only the last cut is given back.
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        assert_eq!(restarts.counted, 2);
+        let _ = stream_restart(&net, silent, false, &mut restarts);
+        assert_eq!(restarts.counted, 1, "the first cut was answered after all");
+        assert_eq!(restarts.cut, 3);
+        // The silence goes on after that too: the first cut stays counted.
+        let _ = stream_restart(
+            &net,
+            HttpError::Unreachable("connection refused".into()),
+            false,
+            &mut restarts,
+        );
+        assert_eq!(restarts.counted, 1);
+    }
+
+    /// A stream the task's own watch saw go idle is typed as the
+    /// client's read would have typed it, and when that is what ends the
+    /// task it ends as a timeout; any other end keeps its error's code.
+    #[test]
+    fn an_idle_stream_is_typed_by_whether_its_response_began() {
+        let timeout = Duration::from_secs(60);
+        let cut = idle_error(true, timeout);
+        let silent = idle_error(false, timeout);
+        assert!(matches!(cut, HttpError::Cut(_)), "{cut}");
+        assert!(matches!(silent, HttpError::Unreachable(_)), "{silent}");
+        assert_eq!(
+            silent.to_string(),
+            "taiji.http.transport: unreachable: read idle: no byte progress for 60s (--timeout)"
+        );
+        assert!(went_idle(&cut) && went_idle(&silent));
+        assert!(!went_idle(&HttpError::Cut("connection reset".into())));
+        assert!(!went_idle(&HttpError::Unreachable(
+            "connection refused".into()
+        )));
+        assert_eq!(
+            stream_end_failure(&cut, true).kind,
+            EngineFailureKind::TransportTimeout,
+            "the read timeout ended the task: the timeout code"
+        );
+        assert_eq!(
+            stream_end_failure(&cut, false).kind,
+            EngineFailureKind::Bare
+        );
+        assert_eq!(
+            stream_end_failure(&HttpError::Unreachable("connection refused".into()), false).kind,
+            EngineFailureKind::Bare
+        );
+    }
+
+    /// A single-connection stream that is only ever cut gives up like a
+    /// source that is: once nothing has arrived for a whole patience.
+    /// (Real time: this crate's tests cannot pause the clock.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn connect_phase_reset_does_not_trigger_aimd_decrease() {
+    async fn a_stream_that_is_only_cut_gives_up_after_the_patience() {
+        let net = NetworkWait::new(Duration::from_millis(300), false);
+        let mut restarts = StreamRestarts::default();
+        let cut = HttpError::Cut("connection reset".into());
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        assert!(stream_restart(&net, cut.clone(), true, &mut restarts).is_ok());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let over = stream_restart(&net, cut, true, &mut restarts)
+            .err()
+            .unwrap_or_else(|| panic!("nothing arrived for the patience"));
+        assert_eq!(
+            over.to_string(),
+            "taiji.http.transport: unreachable: no byte of the file has arrived for 0s \
+             (gave up: --http-offline-wait 0s): taiji.http.transport: cut: connection reset"
+        );
+        // The same stream after a byte: started again.
+        net.note_progress();
+        let _ = stream_restart(
+            &net,
+            HttpError::Cut("connection reset".into()),
+            true,
+            &mut restarts,
+        )
+        .unwrap_or_else(|gave_up| panic!("{gave_up}"));
+    }
+
+    /// Books an unanswered request that must not end the task.
+    fn booked(net: &NetworkWait) -> Duration {
+        net.note_unanswered(HttpError::Unreachable("connection refused".into()))
+            .unwrap_or_else(|gave_up| panic!("{gave_up}"))
+    }
+
+    /// A file another task's worker aborted is reported by its own task
+    /// with the cause that worker left; a file aborted with no cause is
+    /// reported by the count alone.
+    #[test]
+    fn an_aborted_file_is_reported_with_its_cause() {
+        use taiji_http::batch::BatchGroups;
+        let group = BatchGroups::<u64>::new();
+        let host = "http://cause.test:80";
+        let file = group.join(host);
+        group.push(&file, [1, 2, 3]);
+        group.abort_with(
+            &file,
+            AbortCause::Unanswered("no answer from the network for 2s".into()),
+        );
+        assert_eq!(
+            aborted_file_message(&file),
+            "small-batch file aborted with 3 range(s) unfinished: \
+             no answer from the network for 2s"
+        );
+        assert_eq!(
+            aborted_file_failure(&file).code,
+            "taiji.http.transport",
+            "the task gave up on the network: the network's code"
+        );
+        let failed = group.join(host);
+        group.push(&failed, [4, 5]);
+        group.abort_with(&failed, AbortCause::Failed("status 404".into()));
+        assert_eq!(
+            aborted_file_message(&failed),
+            "small-batch file aborted with 2 range(s) unfinished: status 404"
+        );
+        assert_eq!(
+            aborted_file_failure(&failed).code,
+            "taiji.http.failed",
+            "a failure of the ranges keeps the collapse"
+        );
+        let plain = group.join(host);
+        group.push(&plain, [6]);
+        group.abort(&plain);
+        assert_eq!(
+            aborted_file_message(&plain),
+            "small-batch file aborted with 1 range(s) unfinished"
+        );
+    }
+
+    /// An item a batch worker took is not lost with the worker: aborted
+    /// in a wait, in a backoff or in its fetch, it goes back to its
+    /// file's queue - and to nothing once the file is aborted. Booked
+    /// done, it stays where it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_taken_item_goes_back_when_its_worker_goes_away() {
+        type Batch = taiji_http::batch::BatchGroups<SmallBatchItem>;
+        type File = taiji_http::batch::BatchFile<SmallBatchItem>;
+        fn take(batch: &Batch, file: &File) -> SmallBatchItem {
+            match batch.try_next(file) {
+                taiji_http::batch::Work::Item(item) => item,
+                taiji_http::batch::Work::Empty => panic!("nothing in the queue"),
+                taiji_http::batch::Work::Terminal => panic!("the file is closed"),
+            }
+        }
+
+        static KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = KEY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let url = format!("http://taken-{n}.test/f.bin");
+        let host = HostCap::host_key(&url).unwrap_or_else(|| panic!("host key"));
+        let batch = small_batch();
+        let file = batch.join(&host);
+        let live = Arc::new(HttpLive::new(std::slice::from_ref(&url)));
+        let token = CancellationToken::new();
+        let item = |idx: u64| SmallBatchItem {
+            extent: Extent {
+                start: idx * 1024,
+                len: 1024,
+            },
+            idx,
+            uri: url.clone(),
+            sink: Arc::new(NullSink),
+            live: Arc::clone(&live),
+            owner: file.clone(),
+            net: Arc::new(NetworkWait::default()),
+            token: token.clone(),
+            attempts: 0,
+        };
+        batch.push(&file, (0..3u64).map(item));
+
+        // Taken is not done; booked done, the item is not put back.
+        let mut done = Taken(Some(take(batch, &file)));
+        assert_eq!(file.remaining(), 3, "a taken item is unfinished");
+        batch.note_item_done(&file);
+        done.settled();
+        drop(done);
+        assert_eq!(file.remaining(), 2);
+
+        // The worker goes away with the item: back it goes (behind what
+        // was queued already), as it was.
+        let mut lost = Taken(Some(take(batch, &file)));
+        assert_eq!(lost.get().idx, 1);
+        lost.get_mut().attempts = 3;
+        drop(lost);
+        assert_eq!(take(batch, &file).idx, 2);
+        let back = take(batch, &file);
+        assert_eq!(
+            (back.idx, back.attempts),
+            (1, 3),
+            "not the item the worker held"
+        );
+
+        // The same through an aborted future - what the worker of a
+        // cancelled or removed task is.
+        let (ready, is_ready) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::spawn(async move {
+            let _held = Taken(Some(back));
+            let _ = ready.send(());
+            std::future::pending::<()>().await;
+        });
+        is_ready
+            .await
+            .unwrap_or_else(|e| panic!("the worker never took the item: {e}"));
+        holder.abort();
+        let _ = holder.await;
+        let back = take(batch, &file);
+        assert_eq!(
+            (back.idx, back.attempts),
+            (1, 3),
+            "the aborted worker's item is back, as it was"
+        );
+        assert!(matches!(
+            batch.try_next(&file),
+            taiji_http::batch::Work::Empty
+        ));
+
+        // Its file aborted: nothing goes back into it.
+        let gone = Taken(Some(back));
+        batch.abort(&file);
+        drop(gone);
+        assert!(
+            matches!(batch.try_next(&file), taiji_http::batch::Work::Terminal),
+            "an aborted file takes nothing back"
+        );
+        batch.leave(&file);
+    }
+
+    /// A source that never answers ends the task on the clock, not on a
+    /// count: the worker asks for as long as the task's patience lasts
+    /// and then hands the task the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_source_ends_the_task_when_its_patience_runs_out() {
+        let bs = MIN_BLOCK_SIZE;
+        let total = bs;
+        let url = "http://127.0.0.1:1/f.bin".to_string();
+        let grid = BlockGrid::new(bs, total).unwrap_or_else(|e| panic!("grid: {e}"));
+        let plan = GuidedPlan::build(
+            total,
+            &GuidedConfig {
+                block_size: bs,
+                max_chunk: bs,
+            },
+            &|b| grid.is_recorded(b),
+        )
+        .unwrap_or_else(|e| panic!("plan: {e}"));
+        let throttled: Arc<dyn SegmentSink> = Arc::new(NullSink);
+        let (coord, actor) = coordinator::spawn_dynamic_multi(
+            "8000000000003503",
+            grid,
+            plan,
+            Arc::clone(&throttled),
+            1,
+            Duration::from_secs(15),
+            AimdConfig::new(1),
+            1,
+        );
+        let live = Arc::new(HttpLive::new(std::slice::from_ref(&url)));
+        live.total_len.store(total, Ordering::Relaxed);
+        live.blocks_total.store(1, Ordering::Relaxed);
+        let pool = Arc::new(taiji_http::pool::WorkerPool::new(1, 1));
+        let token = CancellationToken::new();
+        let fatal = Arc::new(StdMutex::new(None));
+        let opts = HttpTaskOpts::default();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::new(Duration::from_secs(2), false)));
+        let rig = WorkerRig {
+            gid: "8000000000003503".to_string(),
+            http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
+            client: HttpClient::new(opts.to_client_config())
+                .unwrap_or_else(|e| panic!("client: {e}")),
+            authoritative_final: None,
+            telemetry: Arc::new(LiveTelemetry(Arc::clone(&live))),
+            per_host: HostCap::new(32),
+            pool: Arc::clone(&pool),
+            token: token.clone(),
+            total_len: total,
+            bs,
+            count: 1,
+            ftp_cfg: opts.to_ftp_config(),
+            base_ctx: RequestCtx::default(),
+            fatal: Arc::clone(&fatal),
+            steal: true,
+        };
+        let sources = vec![taiji_segment::traits::PlanSource {
+            uri: url,
+            kind: TransportKind::Http,
+        }];
+        let mut set = JoinSet::new();
+        launch_worker(
+            &rig, &coord, &throttled, &mut set, 0, &sources, &wopts, None,
+        );
+        pool.note_spawn(0, 1);
+        let asked = Instant::now();
+        let ended = async {
+            loop {
+                if let Some(f) = crate::lock(&fatal).take() {
+                    break f;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let fatal = tokio::time::timeout(Duration::from_secs(15), ended)
+            .await
+            .unwrap_or_else(|_| panic!("the worker must hand the task the reason"));
+        assert!(
+            asked.elapsed() >= Duration::from_secs(2),
+            "the worker gave up {:?} into the silence",
+            asked.elapsed()
+        );
+        let Fatal::Protocol(error, message) = fatal else {
+            panic!("the task's patience running out is a terminal failure: {fatal:?}");
+        };
+        assert_eq!(error.code(), "taiji.http.transport");
+        assert!(
+            message.contains("no answer from the network for")
+                && message.contains("gave up: --http-offline-wait 2s"),
+            "{message}"
+        );
+        token.cancel();
+        while let Some(r) = set.join_next().await {
+            r.unwrap_or_else(|e| panic!("worker join: {e}"));
+        }
+        drop(coord);
+        let _ = tokio::time::timeout(Duration::from_secs(15), actor).await;
+    }
+
+    /// A connect-phase RST (failure before the response head, zero
+    /// bytes) is no answer (`taiji_http::network`): it enters neither
+    /// the congestion face nor the failure budget. A decrease triggered
+    /// by first-wave connect races would knock the AIMD growth ramp
+    /// back (the slow-start amortization loss would return), and a
+    /// budget spent on unanswered requests would end a task whose
+    /// network is down for a moment. The worker asks again, after a
+    /// wait, until it is stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_phase_reset_is_waited_out_without_aimd_decrease() {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
             .with_test_writer()
             .try_init();
         let bs = MIN_BLOCK_SIZE;
         let total = bs;
-        let url = spawn_rst_origin(RstMode::ConnectPhase, total).await;
+        let (url, accepts) = spawn_rst_origin_counted(RstMode::ConnectPhase, total).await;
         let grid = BlockGrid::new(bs, total).unwrap_or_else(|e| panic!("grid: {e}"));
         let plan = GuidedPlan::build(
             total,
@@ -8111,7 +9080,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let rig = WorkerRig {
             gid: "8000000000003502".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -8141,17 +9110,23 @@ mod tests {
             &rig, &coord, &throttled, &mut set, 0, &sources, &wopts, None,
         );
         pool.note_spawn(0, 1);
-        // After the workers close out at the failure cap, the AIMD snapshot is
-        // final — connect-phase RSTs are zero-byte throughout and never enter the
-        // congestion face (the count stays at the slow-start start of 2).
-        let drain = async {
-            while let Some(r) = set.join_next().await {
-                r.unwrap_or_else(|e| panic!("worker join: {e}"));
+        // Seven requests = six failures in a row: past the worker failure
+        // cap and past `--max-tries`, either of which used to end the
+        // worker. It is still asking.
+        let asking = async {
+            while accepts.load(Ordering::SeqCst) < 7 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), drain)
+        tokio::time::timeout(Duration::from_secs(40), asking)
             .await
-            .unwrap_or_else(|_| panic!("worker must exit at failure cap"));
+            .unwrap_or_else(|_| panic!("the worker must keep asking after a connect-phase RST"));
+        assert!(
+            !set.is_empty(),
+            "an unanswered request must not spend the failure budget"
+        );
+        // Connect-phase RSTs are zero-byte throughout and never enter the
+        // congestion face (the count stays at the slow-start start of 2).
         let snap = coord
             .aimd_snapshot()
             .await
@@ -8161,6 +9136,15 @@ mod tests {
             vec![(0, 2)],
             "a connect-phase RST (wave-ramp noise, zero bytes) must not trigger the decrease"
         );
+        token.cancel();
+        let drain = async {
+            while let Some(r) = set.join_next().await {
+                r.unwrap_or_else(|e| panic!("worker join: {e}"));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), drain)
+            .await
+            .unwrap_or_else(|_| panic!("worker must exit when stopped"));
         drop(coord);
         let outcome = tokio::time::timeout(Duration::from_secs(15), actor)
             .await
@@ -8271,7 +9255,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let rig = WorkerRig {
             gid: "8000000000003503".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -8455,7 +9439,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts();
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
         let rig = WorkerRig {
             gid: "8000000000003504".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),

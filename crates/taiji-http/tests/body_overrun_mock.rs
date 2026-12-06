@@ -221,3 +221,126 @@ async fn unbounded_eof_stream_within_cap_passes() {
         .unwrap_or_else(|e| panic!("an unknown-length stream within the cap must succeed: {e}"));
     assert_eq!(sink.written_bytes(), body.len() as u64);
 }
+
+/// An origin whose probe declares [`DECLARED`] bytes and whose data
+/// response ends after [`SENT`]: with a length of its own when
+/// `own_length`, closed without one otherwise.
+async fn short_body_origin(own_length: bool) -> SocketAddr {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut head = [0u8; 4096];
+                let Ok(n) = sock.read(&mut head).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                let probe = head.to_ascii_lowercase().contains("range: bytes=0-0");
+                let len = if probe { DECLARED } else { SENT };
+                let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+                if probe || own_length {
+                    resp.push_str(&format!("Content-Length: {len}\r\n"));
+                }
+                resp.push_str("Connection: close\r\n\r\n");
+                let body = vec![0u8; len];
+                if sock.write_all(resp.as_bytes()).await.is_err()
+                    || sock.write_all(&body).await.is_err()
+                {
+                    return;
+                }
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// What a short data response sends before the connection ends.
+const SENT: usize = 400;
+
+/// Brings a task's single connection to the origin and returns its
+/// transport with the probe's declared length.
+async fn single_connection(addr: SocketAddr) -> (HttpBodyTransport, u64, NoopSink) {
+    let uri = format!("http://{addr}/f.bin");
+    let client = HttpClient::new(ClientConfig::default()).unwrap_or_else(|e| panic!("client: {e}"));
+    let verdict = probe_uri(&client, &uri, &RequestCtx::default())
+        .await
+        .unwrap_or_else(|e| panic!("probe: {e}"));
+    let ProbeVerdict::NoRangeWithLength(probe) = verdict else {
+        panic!("expected row 3 verdict, got {verdict:?}");
+    };
+    let total_len = probe
+        .total_len
+        .unwrap_or_else(|| panic!("row 3 must record CL"));
+    let transport = HttpBodyTransport::new(
+        client,
+        uri,
+        Arc::new(taiji_io::metrics::MetricsRegistry::new()),
+    );
+    (transport, total_len, NoopSink::default())
+}
+
+/// A response that ends short of the declared length and carries no
+/// length of its own — what a proxy or a server going away looks like.
+/// Reading to the end of the connection used to pass as a finished
+/// body. It is a cut ([`HttpError::Cut`]): the source answered, the
+/// response began, and the stream is started again.
+#[tokio::test]
+async fn a_response_that_ends_short_of_its_length_is_a_cut_stream() {
+    let addr = short_body_origin(false).await;
+    let (transport, total_len, sink) = single_connection(addr).await;
+    let extent = Extent {
+        start: 0,
+        len: total_len,
+    };
+    let res = transport
+        .fetch(&extent, &RequestCtx::default(), &sink)
+        .await;
+    match res {
+        Err(HttpError::Cut(msg)) => {
+            assert!(
+                msg.contains("ended after 400 bytes, short of the 1000"),
+                "error shape: {msg}"
+            );
+        }
+        Err(other) => panic!("expected a cut, got {other}"),
+        // A finished body of 400 of 1000 bytes is the defect: the
+        // caller would publish it as the complete file.
+        Ok(()) => panic!("a response short of its length must not pass as a finished body"),
+    }
+}
+
+/// The same short response with a length of its own that it delivers
+/// whole. The server is saying the file has 400 bytes where the probe
+/// said 1000: a fact about the file, not a connection that was cut, and
+/// asking again cannot change it. The transport fails the request at
+/// once, and the task with it.
+#[tokio::test]
+async fn a_short_response_whole_by_its_own_length_is_not_a_cut() {
+    let addr = short_body_origin(true).await;
+    let (transport, total_len, sink) = single_connection(addr).await;
+    let extent = Extent {
+        start: 0,
+        len: total_len,
+    };
+    let res = transport
+        .fetch(&extent, &RequestCtx::default(), &sink)
+        .await;
+    match res {
+        Err(HttpError::Transport(msg)) => {
+            assert!(
+                msg.contains("response is 400 bytes by its own Content-Length"),
+                "error shape: {msg}"
+            );
+        }
+        Err(other) => panic!("expected the length contradiction, got {other}"),
+        Ok(()) => panic!("a response short of its length must not pass as a finished body"),
+    }
+}

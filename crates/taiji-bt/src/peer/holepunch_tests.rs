@@ -371,10 +371,15 @@ async fn three_way_nat_punch_establishes_swarm_link() {
     book.note_dial_failed(ep_c, t0); // the "really failed a handshake" gate
     book.note_introduced(ep_c, b1.cuid, t0); // B delivered C via ut_pex (bookkeeping surface)
     assert_eq!(
-        book.rendezvous_target(&ep_c, t0),
+        book.introducer(&ep_c, t0),
         Some(b1.cuid),
         "trigger must resolve to the introducer connection"
     );
+    assert!(
+        !book.in_ask_window(&ep_c, t0),
+        "the first rendezvous ask is not throttled"
+    );
+    book.note_rendezvous_ask(&ep_c, t0);
     a.handle
         .command(PeerCommand::SendHolepunch(
             crate::holepunch::UtHolepunch::Rendezvous { ep: ep_c },

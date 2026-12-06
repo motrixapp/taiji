@@ -129,6 +129,9 @@ requests: they retire old UDP connection IDs, pending operations and IPv6
 availability results, then make trackers eligible again.
 
 The host supplies changes through authenticated `taiji.notifyNetworkChange()`.
+An HTTP task parked in its wait for a network that does not answer wakes on
+the same report (`SharedDns::network_change_watch`; `http.md`, `network.rs`)
+and asks again at once.
 Motrix desktop and Server check interface and system DNS configuration
 fingerprints every 10 seconds while the engine is ready. macOS uses `scutil`,
 Windows observes adapter configuration and both NRPT registry locations, and

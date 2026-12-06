@@ -403,7 +403,10 @@ no backlog; aria2 pushes unbounded).
    releases at the **SeedingStarted** transfer (completion → the seed
    registry, download slot backfilled in the same pump); the Detached
    terminal variant survives as the semantic marker of a task that
-   once seeded, and `bt-detach-seed-only` reads as constant-true
+   once seeded. Each seeding notice identifies its engine activation and
+   waits for channel capacity if needed. The session ignores a late
+   notice from an activation that has stopped. The `bt-detach-seed-only`
+   option reads as constant-true
    (declared in the differential documentation).
 2. Task live stats (speed / completed length) return through the engine
    query seam; in this module's own views an active task's
@@ -1598,7 +1601,11 @@ reply and never an interruption of the other hot-changeable keys.
   pauseRequested per group over active + reserved; the force branch
   adds setForceHaltRequested(true, NONE) (skip tracker notification);
   per-group pause failures do not short-circuit; checking tasks get
-  the pause intent recorded and reserved rows persist paused.
+  the pause intent recorded and reserved rows persist paused. For a
+  torrent entering the paused queue, the writer must commit the pause
+  before the RPC succeeds. A failed commit leaves the task eligible for
+  retry. A bulk pause continues with the remaining tasks and reports the
+  first persistence failure.
 - MoveStorage is the implemented storage-migration extension:
   resolve the GID, adjudicate the location (waiting/active/seeding
   accept; checking/synthesis/results reject), journal the intent in
@@ -1678,7 +1685,11 @@ reply and never an interruption of the other hot-changeable keys.
   one atomic `SetFilePolicy` (no intermediate step between selection
   and priorities; an empty table means every file is normal, there
   is no placeholder entry), mirror + config_json; engineless tasks
-  persist only and push at activation.
+  persist only and push at activation. When a live seed's new selection
+  needs missing pieces, the engine exits after its normal teardown. The
+  session queues the same GID under the download budget, preserving its
+  written pieces. Expanding a parked seed's selection also routes the
+  next activation through the download queue.
 - setStreamingPlayhead: torrent + running engine only; forwarded to
   the engine and awaited; never mirrored or persisted (a transient
   cursor; the caller replays by progress after a restart).

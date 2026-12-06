@@ -406,28 +406,12 @@ impl SessionActor {
             // swallows false per group); the reserved face is marked
             // paused by both methods.
             C::PauseAll | C::ForcePauseAll => {
+                let mut first_error = None;
                 for gid in self.queue.active_gids() {
-                    if self.queue.request_user_pause(gid) {
-                        if let Some(t) = self.running.get(&gid) {
-                            // HTTP task: pause raises the
-                            // source-cancel flag (the drive finishes
-                            // into a paused row; torrent tasks have no
-                            // such face).
-                            if let Some(p) = t.backend.http_pause() {
-                                p.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            // Media task: the same cancel-source flag
-                            // shape (the driver teardown writes the
-                            // paused row — the single-task pause arm's
-                            // face; without it the teardown classifies
-                            // Cancelled and the row keeps its live
-                            // phase, losing the pause intent across a
-                            // restart).
-                            if let Some(p) = t.backend.media_pause() {
-                                p.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            t.token.cancel();
-                        }
+                    if self.queue.can_request_user_pause(gid)
+                        && let Err(error) = self.pause(gid).await
+                    {
+                        first_error.get_or_insert(error);
                     }
                 }
                 // In-recheck tasks: record the pause intent (staying
@@ -489,19 +473,19 @@ impl SessionActor {
                     if self.awaiting_torrent_selection(entry.gid) {
                         continue;
                     }
+                    if let Err(error) = self.persist_user_pause(entry.gid).await {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
                     if let Some(e) = self.queue.reserved_entry_mut(entry.gid) {
                         e.paused = true;
                     }
-                    // Persist the paused state of waiting tasks
-                    // (paused row; HTTP tasks via the http_task
-                    // table; media tasks via the media_task row).
                     self.http_reserved_transition(entry.gid, TaskPhase::Paused)
                         .await;
                     self.media_reserved_transition(entry.gid, TaskPhase::Paused)
                         .await;
-                    self.persist_transition(entry.gid, TaskPhase::Paused).await;
                 }
-                let _ = reply.send(Ok(CommandReply::Accepted));
+                let _ = reply.send(first_error.map_or(Ok(CommandReply::Accepted), Err));
             }
             C::UnpauseAll => {
                 self.queue.startup_held.clear();
@@ -1757,7 +1741,7 @@ impl SessionActor {
         pairs: Vec<(u32, i8)>,
     ) -> Result<CommandReply, SessionError> {
         let gid = self.resolve_gid(&raw_gid)?;
-        let (next_policy, cand_files) = {
+        let (next_policy, cand_files, expanded) = {
             let Some(Job::Torrent(tj)) = self.jobs.get(&gid) else {
                 return Err(SessionError::failed(format!(
                     "taiji.setFilePriority: requires a torrent task (GID#{raw_gid})"
@@ -1779,7 +1763,8 @@ impl SessionActor {
                 next_sel.as_deref(),
                 next_prio.as_deref(),
             );
-            (next, rows)
+            let expanded = next.adds_files_to(&current);
+            (next, rows, expanded)
         };
 
         let next_sel = next_policy.selected_files();
@@ -1809,6 +1794,9 @@ impl SessionActor {
             },
         )
         .await?;
+        if expanded {
+            self.reconsider_parked_seed(gid).await;
+        }
         info!(target: "taiji::core::session", gid = %gid, entries = pairs.len(),
             "file priority updated");
         Ok(CommandReply::Accepted)
@@ -2731,6 +2719,7 @@ impl SessionActor {
             None
         };
         // 预计算并先执行持久化提交：在 DB 接受写入之前，绝不修改内存镜像、限速器、DHT 或取消活跃任务。
+        let mut selection_expanded = false;
         let mut torrent_next_policy: Option<super::file_policy::FilePolicy> = None;
         let mut committed_torrent_row: Option<super::config_commit::CommittedTorrentRow> = None;
         let mut http_cand_restore: Option<taiji_store::persist::HttpTaskRow> = None;
@@ -2771,6 +2760,7 @@ impl SessionActor {
                         tj.file_priorities.as_deref(),
                     );
                     let next = cur.apply_select_file(sel)?;
+                    selection_expanded = next.adds_files_to(&cur);
                     let next_sel = next.selected_files();
                     let next_prio = next.file_priorities();
                     cand_cfg.selected_files = next_sel.clone();
@@ -3072,6 +3062,9 @@ impl SessionActor {
             if let Some(t) = self.running.get(&gid) {
                 t.token.cancel();
             }
+        }
+        if selection_expanded {
+            self.reconsider_parked_seed(gid).await;
         }
         Ok(CommandReply::Accepted)
     }

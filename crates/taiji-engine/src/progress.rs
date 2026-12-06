@@ -40,6 +40,9 @@ pub enum EngineEnd {
     /// (criteria met / shutdown signal) matches SeedStopped; only the
     /// returned variant differs.
     Detached,
+    /// A live file selection now needs missing pieces. Re-admit the task
+    /// under the download budget after the seed engine has flushed.
+    SelectionReopened(Option<(std::path::PathBuf, crate::config::PresetProgress)>),
     Failed(String),
     Cancelled,
 }
@@ -145,14 +148,10 @@ pub(super) fn progress_row(
     // only lag data, never run ahead). Advert/progress readings use each
     // face's verified model (faces.progress), kept apart from
     // persistence.
-    let v1_bitfield = faces
-        .first()
-        .map(|f| f.written_bitfield_bytes())
-        .filter(|b| !b.is_empty());
-    let v2_file_bits = faces
-        .iter()
-        .find(|f| f.kind == FaceKind::V2)
-        .and_then(|f| encode_v2_file_bits(&f.written_progress));
+    let crate::config::PresetProgress {
+        v1_bitfield,
+        v2_file_bits,
+    } = written_progress(faces);
     Some(TorrentProgressRow {
         gid: p.gid.clone(),
         piece_length: i64::from(piece_len),
@@ -172,6 +171,22 @@ pub(super) fn progress_row(
             .saturating_add(seed_secs)
             .min(i64::MAX as u64) as i64,
     })
+}
+
+/// The same verified-and-written bitmaps back SQLite and an in-memory restart.
+pub(super) fn written_progress(faces: &[FaceState]) -> crate::config::PresetProgress {
+    let v1_bitfield = faces
+        .first()
+        .map(|f| f.written_bitfield_bytes())
+        .filter(|b| !b.is_empty());
+    let v2_file_bits = faces
+        .iter()
+        .find(|f| f.kind == FaceKind::V2)
+        .and_then(|f| encode_v2_file_bits(&f.written_progress));
+    crate::config::PresetProgress {
+        v1_bitfield,
+        v2_file_bits,
+    }
 }
 
 /// v2_file_bits encoding (the `torrent_progress.v2_file_bits` BLOB

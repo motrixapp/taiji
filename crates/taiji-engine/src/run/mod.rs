@@ -871,7 +871,10 @@ pub(super) async fn run(
     // SeedStopped are both "seeding ended" paths.
     if matches!(
         end,
-        EngineEnd::Cancelled | EngineEnd::SeedStopped | EngineEnd::Detached
+        EngineEnd::Cancelled
+            | EngineEnd::SeedStopped
+            | EngineEnd::Detached
+            | EngineEnd::SelectionReopened(_)
     ) {
         drive_stopped_sequence(
             &mut state,

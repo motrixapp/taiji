@@ -263,6 +263,10 @@ impl SessionActor {
                 // borrow ends; injected into EngineConfig.disk_policy at
                 // activation).
                 let disk_tier = tj.disk_tier.clone();
+                let reopened_progress = tj
+                    .reopened_progress
+                    .take()
+                    .and_then(|(dir, bits)| (dir == tj.dir).then_some(bits));
                 let total_len = tj.total_len;
                 // listen-port + crypto policy injected from global options
                 // (CryptoPolicy semantics per face in engine.rs: outbound,
@@ -343,6 +347,7 @@ impl SessionActor {
                 };
                 // Attach the rate-limit topology (shared global bucket +
                 // this module's bucket).
+                config.preset_progress = reopened_progress;
                 config.limiter = Some(Arc::clone(&limiter));
                 // Hook runner (argv payload mirrors executeHookByOptName in
                 // util.cc: firstFilename = first requested file path,
@@ -355,52 +360,16 @@ impl SessionActor {
                 // DefaultPieceStorage.cc) comes back through here; spawning
                 // with an empty command set still costs nothing.
                 let bus = self.bus.clone();
-                let notice_tx = self.events.clone();
-                let notify: Arc<dyn Fn(HookEvent) + Send + Sync> = Arc::new(move |ev| {
-                    // Relay BtComplete only: Start/Pause/Stop/Complete/Error
-                    // are published directly by the actor (prevents double
-                    // publishing).
-                    if ev == HookEvent::BtComplete {
+                let notify = Arc::new(move |event| {
+                    if event == HookEvent::BtComplete {
                         let _ = bus.send(SessionEvent {
                             gid,
                             kind: EventKind::BtComplete,
                         });
-                        // Status snapshot cache invalidation notice (the
-                        // invalidation half of the STATUS_CACHE_TTL read
-                        // seam): BtComplete is not task teardown (the task
-                        // stays resident seeding, no Ended notice), so the
-                        // completion event must trigger invalidation itself
-                        // — otherwise post-completion polls hit the
-                        // pre-completion sample (a 0-byte snapshot). The
-                        // closure runs in the engine thread's sync context:
-                        // try_send degrades to the TTL fallback when full or
-                        // closed, never blocking the engine thread; the
-                        // notice is enqueued before the frontend can query
-                        // after receiving the completion event (WS frame
-                        // outbound + one RPC round trip), so the event arm
-                        // digests it first.
-                        let _ = notice_tx.try_send(TaskNotice::StatusDirty { gid });
-                        // Seed-pool transfer trigger: the
-                        // same completion-flips-to-seeding moment, the same
-                        // relay, one more notice — zero new channel (the
-                        // frozen engine protocol face's net addition). The
-                        // actor arm is idempotent; a dropped notice under
-                        // channel pressure degrades to the earlier shape
-                        // (that one task seeds on the active face) —
-                        // bounded by the same 64-slot budget that bounds
-                        // StatusDirty.
-                        let _ = notice_tx.try_send(TaskNotice::SeedingStarted { gid });
                     }
                 });
-                // Seeding relay (no completion edge): an engine that
-                // starts already complete reports the seeding entry
-                // through here — the same notice, so a task activated on
-                // the download side with its selection already on disk
-                // moves to the seed pool instead of sitting in it.
-                let seed_notice_tx = self.events.clone();
-                let seeding_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = seed_notice_tx.try_send(TaskNotice::SeedingStarted { gid });
-                });
+                let seeding_notify =
+                    super::seed_transition::relay(gid, token.clone(), self.events.clone());
                 let files = config.layout.files();
                 let num_files = files.iter().filter(|f| !f.padding).count();
                 let first_filename = files
@@ -660,34 +629,16 @@ impl SessionActor {
                 // attached — the upgraded engine's BtComplete relay (same as
                 // the Torrent branch) returns through this same instance.
                 let bus = self.bus.clone();
-                let notice_tx = self.events.clone();
-                let notify: Arc<dyn Fn(HookEvent) + Send + Sync> = Arc::new(move |ev| {
-                    // Relay BtComplete only (prevents double publishing with
-                    // the actor publish point).
-                    if ev == HookEvent::BtComplete {
+                let notify = Arc::new(move |event| {
+                    if event == HookEvent::BtComplete {
                         let _ = bus.send(SessionEvent {
                             gid,
                             kind: EventKind::BtComplete,
                         });
-                        // Status snapshot cache invalidation notice (same
-                        // point and rule as the Torrent branch; the metadata
-                        // phase backend has no cache slot so invalidation is
-                        // a no-op — only the post-upgrade engine shape holds
-                        // an entry).
-                        let _ = notice_tx.try_send(TaskNotice::StatusDirty { gid });
-                        // Seed-pool transfer trigger (same point and rule as
-                        // the Torrent branch — the upgraded engine's
-                        // completion relay grows the same one notice).
-                        let _ = notice_tx.try_send(TaskNotice::SeedingStarted { gid });
                     }
                 });
-                // Seeding relay (no completion edge) — the same mount as
-                // the Torrent branch; the upgraded engine reports through
-                // this same instance.
-                let seed_notice_tx = self.events.clone();
-                let seeding_notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = seed_notice_tx.try_send(TaskNotice::SeedingStarted { gid });
-                });
+                let seeding_notify =
+                    super::seed_transition::relay(gid, token.clone(), self.events.clone());
                 // The upgraded engine may lack layers (v2 metadata can have
                 // no piece layers) — the recovery event relay mounts in the
                 // same slot (same as the torrent path).
@@ -1302,7 +1253,7 @@ impl SessionActor {
     /// immediately; otherwise → DownloadResult + fillup. Teardown
     /// persistence (terminal rows / row deletion / requeue state rows)
     /// happens synchronously with the dispatch (persist_after_end).
-    pub(super) async fn handle_ended(&mut self, gid: Gid, outcome: TaskOutcome) {
+    pub(super) async fn handle_ended(&mut self, gid: Gid, mut outcome: TaskOutcome) {
         // Task teardown always withdraws the LSD announce (covers pause
         // requeue / upgrade residency / natural terminal states;
         // re-activation re-announces per the gate).
@@ -1320,6 +1271,7 @@ impl SessionActor {
             self.residency_upgraded_paused(gid, meta, torrent).await;
             return;
         }
+        self.prepare_reopened_selection(gid, &mut outcome);
         // Seeding-residence teardown: the engine of a
         // seed-slot resident ended — seed criteria met, a user
         // pause/remove, or a forceRecheck stop. The finalize works from
@@ -1920,6 +1872,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::new(meta),
                 tiers,
@@ -2035,6 +1988,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                reopened_progress: None,
                 selection_info: cfg.selection_pending.then(|| Arc::clone(&meta)),
                 metainfo: Arc::clone(&meta),
                 tiers,
@@ -2324,6 +2278,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::clone(&meta),
                 tiers: tiers.clone(),
@@ -3210,6 +3165,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::clone(&meta),
                 tiers,
@@ -3291,6 +3247,9 @@ impl SessionActor {
         // only mislead the waiting face in between).
         self.seed_parked.remove(&gid);
         self.persist_transition(gid, TaskPhase::Checking).await;
+        if let Some(Job::Torrent(job)) = self.jobs.get_mut(&gid) {
+            job.reopened_progress = None;
+        }
         self.queue.insert_check_pending(gid, paused);
         info!(target: "taiji::core::session", gid = %gid, parked =
             self.queue.check_pending_gids().len(),
@@ -3756,6 +3715,12 @@ impl SessionActor {
     /// removing is rejected for both). Success persists the row state
     /// paused.
     pub(super) async fn pause(&mut self, gid: Gid) -> Result<CommandReply, SessionError> {
+        let location = self.queue.find(gid);
+        if matches!(location, Some(Location::Reserved | Location::SeedWaiting))
+            || self.queue.can_request_user_pause(gid)
+        {
+            self.persist_user_pause(gid).await?;
+        }
         if let Some(resume) = self.queue.startup_held.get_mut(&gid) {
             *resume = false;
         }
@@ -3769,7 +3734,7 @@ impl SessionActor {
         if let Some(state) = self.renaming.get_mut(&gid) {
             state.user_paused = true;
         }
-        match self.queue.find(gid) {
+        match location {
             Some(Location::Active) => {
                 if self.queue.request_user_pause(gid) {
                     if let Some(t) = self.running.get(&gid) {
@@ -3787,10 +3752,6 @@ impl SessionActor {
                         }
                         t.token.cancel();
                     }
-                    // Row state paused (the teardown event rewrites the same
-                    // value when requeueing by the pause flag; skip-write
-                    // semantics absorb the duplicate).
-                    self.persist_transition(gid, TaskPhase::Paused).await;
                     Ok(CommandReply::Gid(gid))
                 } else {
                     Err(SessionError::failed(format!(
@@ -3807,7 +3768,6 @@ impl SessionActor {
                 // so the task auto-started after restart).
                 self.http_reserved_transition(gid, TaskPhase::Paused).await;
                 self.media_reserved_transition(gid, TaskPhase::Paused).await;
-                self.persist_transition(gid, TaskPhase::Paused).await;
                 Ok(CommandReply::Gid(gid))
             }
             // Check pool (in flight or parked — find locates both):
@@ -3825,11 +3785,10 @@ impl SessionActor {
             // existing pause path, only the registry source differs —
             // the seeding record's flag instead of the active record's).
             Some(Location::Seeding) => {
-                if self.queue.request_user_seed_pause(gid) {
+                if self.queue.request_user_pause(gid) {
                     if let Some(t) = self.running.get(&gid) {
                         t.token.cancel();
                     }
-                    self.persist_transition(gid, TaskPhase::Paused).await;
                     Ok(CommandReply::Gid(gid))
                 } else {
                     Err(SessionError::failed(format!(
@@ -3846,7 +3805,6 @@ impl SessionActor {
                 self.queue
                     .insert_reserved(ReservedEntry { gid, paused: true }, Some(0));
                 self.seed_parked.insert(gid);
-                self.persist_transition(gid, TaskPhase::Paused).await;
                 Ok(CommandReply::Gid(gid))
             }
             // Synthesis pool (§4.3): a gate-hung or
@@ -4753,9 +4711,8 @@ pub(super) fn ended_classification(
         TaskOutcome::Engine(EngineEnd::Completed)
         | TaskOutcome::Engine(EngineEnd::SeedStopped)
         | TaskOutcome::Engine(EngineEnd::Detached) => (StatusKind::Complete, total, None),
-        TaskOutcome::Engine(EngineEnd::Cancelled) | TaskOutcome::Cancelled => {
-            (StatusKind::Removed, 0, None)
-        }
+        TaskOutcome::Engine(EngineEnd::Cancelled | EngineEnd::SelectionReopened(_))
+        | TaskOutcome::Cancelled => (StatusKind::Removed, 0, None),
         TaskOutcome::Engine(EngineEnd::Failed(msg)) => (StatusKind::Error, 0, Some(msg.clone())),
         // HTTP task teardown: note = Some means a task-level error; Done
         // (including renamePending — the terminal completion where the file
@@ -4770,7 +4727,9 @@ pub(super) fn ended_classification(
             EngineEnd::Completed | EngineEnd::SeedStopped | EngineEnd::Detached => {
                 (StatusKind::Complete, total, None)
             }
-            EngineEnd::Cancelled => (StatusKind::Removed, 0, None),
+            EngineEnd::Cancelled | EngineEnd::SelectionReopened(_) => {
+                (StatusKind::Removed, 0, None)
+            }
             EngineEnd::Failed(msg) => (StatusKind::Error, 0, Some(msg.clone())),
         },
         TaskOutcome::Magnet(MagnetEnd::Failed(msg)) => (StatusKind::Error, 0, Some(msg.clone())),

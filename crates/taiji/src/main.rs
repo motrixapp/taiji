@@ -4470,7 +4470,7 @@ async fn run_download(
                         "download complete; seeding stopped (detached seed-only task)");
                     0
                 }
-                Ok(EngineEnd::Cancelled) => 0,
+                Ok(EngineEnd::Cancelled | EngineEnd::SelectionReopened(_)) => 0,
                 Ok(EngineEnd::Failed(msg)) => {
                     error!(target: "taiji::cli", %msg, "engine failed");
                     1

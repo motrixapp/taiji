@@ -461,6 +461,28 @@ impl SessionActor {
         self.rows.insert(row.gid.clone(), (row, files));
     }
 
+    /// Acknowledging a user pause commits restart intent. Stage it separately
+    /// from the best-effort progress mirror until the writer accepts it.
+    pub(super) async fn persist_user_pause(&mut self, gid: Gid) -> Result<(), SessionError> {
+        let key = gid.to_string();
+        let Some((row, files)) = self.rows.get(&key) else {
+            return Ok(());
+        };
+        let mut paused = row.clone();
+        paused.state = TaskPhase::Paused.as_v1_str().into();
+        if let Some(p) = &self.persist {
+            p.upsert_torrent(paused.clone(), files.clone())
+                .await
+                .map_err(|e| {
+                    SessionError::failed(format!("cannot persist pause for GID#{gid}: {e}"))
+                })?;
+        }
+        if let Some((row, _)) = self.rows.get_mut(&key) {
+            *row = paused;
+        }
+        Ok(())
+    }
+
     /// State-transition rewrite (update state on the mirror row; no
     /// mirror = never persisted, skip). The phase arrives as the unified
     /// vocabulary's enum and serializes through its canonical table —

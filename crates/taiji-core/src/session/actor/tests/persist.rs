@@ -800,3 +800,79 @@ async fn save_session_interval_periodic_save_writes_text() {
     let _ = std::fs::remove_dir_all(temp_dir("save-interval"));
     let _ = std::fs::remove_file(&db);
 }
+
+#[tokio::test]
+async fn torrent_pause_commits_before_acknowledgement_and_can_retry() {
+    let dir = temp_dir("pause-commit");
+    let db = dir.join("session.sqlite3");
+    let snapshot = dir.join("snapshot.sqlite3");
+    let options = SessionOptions {
+        global: GlobalOptions {
+            dir: dir.clone(),
+            enable_dht: false,
+            enable_dht6: false,
+            ..Default::default()
+        },
+    };
+    let (writer, wjoin) = ok(PersistWriter::spawn(db.clone()).await, "writer");
+    let (handle, join) = SessionActor::spawn_with_persist(options.clone(), Some(writer.clone()));
+    let bytes = build_v2_torrent(&vec![0x83; 128 * 1024], &dead_tracker());
+    let gid = gid_of(&call(&handle, torrent_cmd(bytes, &dir)).await);
+    let key = gid.to_string();
+    wait_until(async || num_active(&handle).await == 1).await;
+    {
+        let conn = ok(rusqlite::Connection::open(&db), "open");
+        ok(
+            conn.execute_batch(
+                "CREATE TRIGGER reject_pause BEFORE UPDATE ON torrent
+            WHEN NEW.state='paused' BEGIN SELECT RAISE(ABORT, 'pause rejected'); END;",
+            ),
+            "reject pause",
+        );
+    }
+    for cmd in [
+        SessionCommand::Pause { gid: key.clone() },
+        SessionCommand::ForcePauseAll,
+    ] {
+        let reply = call(&handle, cmd).await;
+        assert!(
+            matches!(reply, Err(SessionError::Failed { ref message }) if message.contains("pause rejected")),
+            "{reply:?}"
+        );
+        assert_eq!(tell_status_status(&handle, gid).await, StatusKind::Active);
+        assert_eq!(read_row_state(&db, &key), "downloading");
+    }
+    {
+        let conn = ok(rusqlite::Connection::open(&db), "open");
+        ok(
+            conn.execute_batch("DROP TRIGGER reject_pause"),
+            "allow pause",
+        );
+    }
+    ok(
+        call(&handle, SessionCommand::Pause { gid: key.clone() }).await,
+        "retry",
+    );
+    assert_eq!(read_row_state(&db, &key), "paused");
+    // Capture at RPC acknowledgement, before a later saveSession or shutdown
+    // can repair a stale row and make the recovery assertion pass accidentally.
+    {
+        let conn = ok(rusqlite::Connection::open(&db), "open");
+        ok(
+            conn.execute("VACUUM INTO ?1", params![snapshot.display().to_string()]),
+            "snapshot",
+        );
+    }
+    handle.shutdown().await;
+    let _ = join.await;
+    drop(writer);
+    let _ = wjoin.await;
+    let (writer, wjoin) = ok(PersistWriter::spawn(snapshot).await, "restore writer");
+    let (handle, join) = SessionActor::spawn_with_persist(options, Some(writer.clone()));
+    assert_eq!(tell_status_status(&handle, gid).await, StatusKind::Paused);
+    handle.shutdown().await;
+    let _ = join.await;
+    drop(writer);
+    let _ = wjoin.await;
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -4244,13 +4244,17 @@ async fn http_lifecycle_matrix_with_pause_resume_remove() {
     })
     .await;
     // Phase 5: an errored task -> unpause re-probes -> fails again
-    // (the migration arm closes).
+    // (the migration arm closes). A refused port is no answer, so the
+    // task waits for the network unless its patience is short.
     let gid_err = gid_of(
         &call(
             &handle,
             SessionCommand::AddUri {
                 uris: vec!["http://127.0.0.1:1/e.bin".to_string()],
-                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                options: BTreeMap::from([
+                    ("dir".to_string(), dir.display().to_string()),
+                    ("http-offline-wait".to_string(), "1".to_string()),
+                ]),
                 position: None,
             },
         )
@@ -4891,6 +4895,7 @@ fn http_task_option_tables_match_parsers() {
                     "min-split-size" => "4M",
                     "max-connection-per-server" => "16",
                     "http-stall-window" => "9",
+                    "http-offline-wait" => "7",
                     "http-scheduler" => "static",
                     // Batch budget: a legal in-domain value.
                     "http-batch-budget" => "7",
@@ -5015,6 +5020,28 @@ fn http_task_option_tables_match_parsers() {
                     .is_err()
                     && http_task_runtime_options(
                         &opts_of("max-connection-per-server", "x"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .is_err()
+            }
+            "http-offline-wait" => {
+                opts.offline_wait == std::time::Duration::from_secs(7)
+                    // 0 = never give up.
+                    && http_task_runtime_options(
+                        &opts_of("http-offline-wait", "0"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .offline_wait
+                    .is_zero()
+                    // Not a number of seconds: rejected, never truncated.
+                    && http_task_runtime_options(
+                        &opts_of("http-offline-wait", "-1"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .is_err()
+                    && http_task_runtime_options(
+                        &opts_of("http-offline-wait", "soon"),
                         &http_task::HttpTaskOpts::default(),
                     )
                     .is_err()
@@ -8311,26 +8338,23 @@ async fn set_task_cookies_overrides_waiting_task_and_gates_states() {
 /// immediately, in one-shot and resident modes alike, and the error
 /// clear publishes the `taiji.task.cookiesClearedOnError` alert
 /// (payload = gid/taskKind/count — never a cookie value).
-/// Seed = an HTTP task row pointing at a refusing port + one cookie:
+/// Seed = an HTTP task row whose source answers 404 + one cookie (a
+/// refused port would be no answer, and the task would wait for the
+/// network instead of failing):
 /// (a) one_shot: cleared at the error terminal (unchanged face);
 /// (b) resident (the old "kept" arm): **cleared at the error too** —
 /// the flip anchor; no 24h GC, no shutdown sweep exists anymore;
 /// (c) resident + graceful shutdown: the error clear already happened
 /// at the terminal; shutdown changes nothing (the retired sweep's
 /// assertion inverted).
-async fn sec17_seed(db: &std::path::Path, dir: &std::path::Path, gid_hex: &str) {
+async fn sec17_seed(db: &std::path::Path, dir: &std::path::Path, gid_hex: &str, url: &str) {
     let (w, join) = ok(
         TestPersistWriter::spawn(db.to_path_buf()).await,
         "seed writer",
     );
-    w.upsert_http_task(seeded_http_row(
-        gid_hex,
-        "http://127.0.0.1:1/f.bin",
-        dir,
-        "f.bin",
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("seed row: {e}"));
+    w.upsert_http_task(seeded_http_row(gid_hex, url, dir, "f.bin"))
+        .await
+        .unwrap_or_else(|e| panic!("seed row: {e}"));
     drop(w);
     join.await.unwrap_or_else(|e| panic!("writer exit: {e}"));
     let conn = ok(rusqlite::Connection::open(db), "seed cookie open");
@@ -8351,7 +8375,12 @@ async fn http_error_cookie_clears_on_terminal_all_modes_with_alert() {
         let dir = temp_dir("sec17-a");
         let db = tmp_db("sec17-a");
         let gid_hex = "8000000000000971".to_string();
-        sec17_seed(&db, &dir, &gid_hex).await;
+        let origin = spawn_drifting_origin(
+            Arc::new((0..24 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()),
+            404,
+        )
+        .await;
+        sec17_seed(&db, &dir, &gid_hex, &origin.url("f.bin")).await;
         let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn a");
         let (handle, join) = SessionActor::spawn_with_persist(
             SessionOptions {
@@ -8398,7 +8427,12 @@ async fn http_error_cookie_clears_on_terminal_all_modes_with_alert() {
         let dir = temp_dir("sec17-b");
         let db = tmp_db("sec17-b");
         let gid_hex = "8000000000000972".to_string();
-        sec17_seed(&db, &dir, &gid_hex).await;
+        let origin = spawn_drifting_origin(
+            Arc::new((0..24 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect()),
+            404,
+        )
+        .await;
+        sec17_seed(&db, &dir, &gid_hex, &origin.url("f.bin")).await;
         let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn b");
         let (handle, join) = SessionActor::spawn_with_persist(
             SessionOptions {
@@ -8448,7 +8482,7 @@ async fn http_error_cookie_clears_on_terminal_all_modes_with_alert() {
         let dir = temp_dir("sec17-c");
         let db = tmp_db("sec17-c");
         let gid_hex = "8000000000000973".to_string();
-        sec17_seed(&db, &dir, &gid_hex).await;
+        sec17_seed(&db, &dir, &gid_hex, "http://127.0.0.1:1/f.bin").await;
         let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn c");
         let (handle, join) = SessionActor::spawn_with_persist(
             SessionOptions {

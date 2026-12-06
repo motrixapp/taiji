@@ -108,6 +108,7 @@ include!("events.rs");
 include!("persist.rs");
 include!("bans.rs");
 include!("http.rs");
+include!("http_network.rs");
 include!("move_storage.rs");
 include!("change_uri.rs");
 include!("rename_file.rs");

@@ -271,3 +271,36 @@ async fn physical_queue_and_lookup_durations_are_measured_separately() {
     assert_eq!(snapshot.system_active, 0);
     assert_eq!(snapshot.system_queued, 0);
 }
+
+/// The watch moves with every change and carries the generation: a task
+/// parked in an offline backoff wakes on it and asks again.
+#[tokio::test]
+async fn network_change_watch_moves_with_every_change() {
+    let metrics = Arc::new(MetricsRegistry::new());
+    let dns = SharedDns::with_registry(
+        Arc::new(VersionedResolver {
+            version: Arc::new(AtomicUsize::new(1)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        metrics,
+    );
+    let mut seen = dns.network_change_watch();
+    dns.network_changed();
+    tokio::time::timeout(Duration::from_secs(3), seen.changed())
+        .await
+        .unwrap_or_else(|error| panic!("the watch did not move: {error}"))
+        .unwrap_or_else(|error| panic!("watch: {error}"));
+    assert_eq!(*seen.borrow_and_update(), dns.generation());
+    // Nothing more is published until the next change.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), seen.changed())
+            .await
+            .is_err()
+    );
+    dns.network_changed();
+    tokio::time::timeout(Duration::from_secs(3), seen.changed())
+        .await
+        .unwrap_or_else(|error| panic!("the watch did not move again: {error}"))
+        .unwrap_or_else(|error| panic!("watch: {error}"));
+    assert_eq!(*seen.borrow_and_update(), dns.generation());
+}

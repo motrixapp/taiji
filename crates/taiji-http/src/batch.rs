@@ -150,6 +150,29 @@ pub struct BatchFile<T> {
     /// Zero-count wakeup (the driver main loop's completion wait
     /// face).
     done: Arc<Notify>,
+    /// Why the file was aborted, for its owner to report
+    /// ([`BatchFile::abort_note`]).
+    abort_note: Arc<StdMutex<Option<AbortCause>>>,
+}
+
+/// Why a batch file was aborted, for its owner to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbortCause {
+    /// Its ranges failed.
+    Failed(String),
+    /// Its task gave up waiting for the network: no failure of the
+    /// source, and the owner reports the network's code, not its own
+    /// collapse of a failed range.
+    Unanswered(String),
+}
+
+impl AbortCause {
+    /// The text of the cause.
+    pub fn note(&self) -> &str {
+        match self {
+            AbortCause::Failed(note) | AbortCause::Unanswered(note) => note,
+        }
+    }
 }
 
 impl<T> Clone for BatchFile<T> {
@@ -160,6 +183,7 @@ impl<T> Clone for BatchFile<T> {
             id: self.id,
             remaining: Arc::clone(&self.remaining),
             done: Arc::clone(&self.done),
+            abort_note: Arc::clone(&self.abort_note),
         }
     }
 }
@@ -179,6 +203,12 @@ impl<T> BatchFile<T> {
     /// with zero holes must not be recorded as Done).
     pub fn remaining(&self) -> usize {
         self.remaining.load(Ordering::Acquire)
+    }
+
+    /// Why the file was aborted ([`BatchGroups::abort_with`]), when the
+    /// cause said so; the first cause is kept.
+    pub fn abort_note(&self) -> Option<AbortCause> {
+        crate::lock(&self.abort_note).clone()
     }
 
     /// Group-level first-wave stagger ordinal assignment (cross-file
@@ -311,6 +341,7 @@ impl<T> BatchGroups<T> {
             id,
             remaining: Arc::new(AtomicUsize::new(0)),
             done: Arc::new(Notify::new()),
+            abort_note: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -485,6 +516,21 @@ impl<T> BatchGroups<T> {
             }
         }
         file.group.notify.notify_waiters();
+    }
+
+    /// [`BatchGroups::abort`] with the cause, for the owner to report
+    /// ([`BatchFile::abort_note`]). The worker that gives up on a file
+    /// is often another task's (cross-file steal): its own workers then
+    /// exit without an error, and this is the only way the cause
+    /// reaches the owner. A file that has left the group takes no note.
+    pub fn abort_with(&self, file: &BatchFile<T>, cause: AbortCause) {
+        {
+            let files = crate::lock(&file.group.files);
+            if files.iter().any(|f| f.id == file.id) {
+                crate::lock(&file.abort_note).get_or_insert(cause);
+            }
+        }
+        self.abort(file);
     }
 
     /// File leaves the group (the final step of done/fail/cancel):
@@ -703,6 +749,39 @@ mod tests {
 
     /// remaining observation seam (test face: direct read of the
     /// unfinished count).
+    /// An abort carries its cause for the owner to report; the first
+    /// cause is kept, a file that has left the group takes none, and a
+    /// plain abort leaves none.
+    #[tokio::test]
+    async fn an_abort_carries_its_cause_for_the_owner() {
+        let g = BatchGroups::<u64>::new();
+        let host = "http://cause.test:80";
+        let f = g.join(host);
+        g.push(&f, [1]);
+        let unanswered = AbortCause::Unanswered("no answer from the network".into());
+        assert_eq!(f.abort_note(), None, "nothing aborted yet");
+        g.abort_with(&f, unanswered.clone());
+        assert_eq!(f.abort_note(), Some(unanswered.clone()));
+        g.abort_with(&f, AbortCause::Failed("a later cause".into()));
+        assert_eq!(
+            f.abort_note(),
+            Some(unanswered.clone()),
+            "the first cause is kept"
+        );
+        g.leave(&f);
+        g.abort_with(&f, AbortCause::Failed("too late".into()));
+        assert_eq!(
+            f.abort_note(),
+            Some(unanswered),
+            "a file that has left the group takes no note"
+        );
+        let other = g.join(host);
+        g.push(&other, [2]);
+        g.abort(&other);
+        assert_eq!(other.abort_note(), None, "a plain abort carries no cause");
+        g.leave(&other);
+    }
+
     fn f1_remaining<T>(_g: &BatchGroups<T>, f: &BatchFile<T>) -> usize {
         f.remaining.load(Ordering::Acquire)
     }

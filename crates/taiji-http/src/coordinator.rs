@@ -54,6 +54,11 @@ use crate::traits::{Extent, SegId, SegmentSink};
 /// at least one growth opportunity.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a source has to go on being cut - its responses beginning
+/// and then failing - before a failure is booked against it for that
+/// ([`CoordinatorMsg::AbandonCut`]); one booking per window.
+pub const CUT_WINDOW: Duration = Duration::from_millis(2000);
+
 /// worker -> coordinator message surface (only messages and `Bytes` cross the actor boundary).
 pub enum CoordinatorMsg {
     /// Claim the next extent (`source` = task-local source index, bookkeeping domain).
@@ -80,6 +85,26 @@ pub enum CoordinatorMsg {
     /// after a steal does not count — that is the tail of a write-ownership
     /// transfer, not a transport failure.
     Abandon {
+        /// The abandoned allocation (returned as-is).
+        allocation: Allocation,
+    },
+    /// Abandon an extent whose request got no answer. The extent goes
+    /// back exactly as for [`CoordinatorMsg::Abandon`], but nothing is
+    /// booked against the source: the failure says nothing about it —
+    /// while the local network is down the same is true of every
+    /// source — so it must neither demote nor remove one.
+    AbandonUnreachable {
+        /// The abandoned allocation (returned as-is).
+        allocation: Allocation,
+    },
+    /// Abandon an extent whose response began and then failed: the
+    /// connection was cut, a body stopped short, a stream went idle
+    /// ([`HttpError::Cut`]). The extent goes back as for
+    /// [`CoordinatorMsg::Abandon`]. The failure itself is held
+    /// ([`CUT_WINDOW`]): at the start of an outage every request in
+    /// flight fails this way at once, and booking them would remove
+    /// every source before anyone saw that the network is down.
+    AbandonCut {
         /// The abandoned allocation (returned as-is).
         allocation: Allocation,
     },
@@ -328,6 +353,26 @@ impl CoordinatorHandle {
     pub async fn abandon(&self, allocation: Allocation) -> Result<(), HttpError> {
         self.tx
             .send(CoordinatorMsg::Abandon { allocation })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)
+    }
+
+    /// Abandon an extent whose request got no answer (semantics in
+    /// [`CoordinatorMsg::AbandonUnreachable`]).
+    ///
+    /// `Err` = the coordinator has stopped (the task-level fault face, same as [`Self::acquire`]).
+    pub async fn abandon_unreachable(&self, allocation: Allocation) -> Result<(), HttpError> {
+        self.tx
+            .send(CoordinatorMsg::AbandonUnreachable { allocation })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)
+    }
+
+    /// Abandon an extent whose response began and then failed
+    /// (semantics in [`CoordinatorMsg::AbandonCut`]).
+    pub async fn abandon_cut(&self, allocation: Allocation) -> Result<(), HttpError> {
+        self.tx
+            .send(CoordinatorMsg::AbandonCut { allocation })
             .await
             .map_err(|_| HttpError::CoordinatorStopped)
     }
@@ -671,6 +716,38 @@ fn spawn_plan(
     sources: Option<crate::sources::SourceBook>,
 ) -> (CoordinatorHandle, JoinHandle<Result<(), HttpError>>) {
     // Capacity = 2 x workers; workers clamped >= 1 (single-worker tasks).
+    let (handle, actor) = assemble(
+        gid,
+        grid,
+        plan,
+        sink,
+        workers,
+        stall_window,
+        aimd,
+        rates,
+        sources,
+    );
+    (handle, tokio::spawn(actor.run()))
+}
+
+/// The actor and its handle, before the actor runs (the ledger-only
+/// tests drive the actor's methods with a clock of their own).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shared actor assembly seam passes the full execution surface explicitly; the arity is the seam contract"
+)]
+fn assemble(
+    gid: &str,
+    grid: BlockGrid,
+    plan: PlanSource,
+    sink: Arc<dyn SegmentSink>,
+    workers: usize,
+    stall_window: Duration,
+    aimd: Option<AimdBook>,
+    rates: SourceRateBook,
+    sources: Option<crate::sources::SourceBook>,
+) -> (CoordinatorHandle, ExtentCoordinator) {
+    // Capacity = 2 x workers; workers clamped >= 1 (single-worker tasks).
     let workers = workers.max(1);
     let capacity = 2 * workers;
     let (tx, rx) = mpsc::channel(capacity);
@@ -692,12 +769,12 @@ fn spawn_plan(
         aimd,
         steals_granted: 0,
         sources,
+        cuts: HashMap::new(),
         heartbeats_total: 0,
         deferred: BTreeMap::new(),
         metrics: taiji_io::metrics::registry_default(),
     };
-    let handle = CoordinatorHandle { tx, capacity };
-    (handle, tokio::spawn(actor.run()))
+    (CoordinatorHandle { tx, capacity }, actor)
 }
 
 /// A `#[cfg(test)]` observation seam for multi-source assembly: pre-seed
@@ -875,6 +952,12 @@ struct ExtentCoordinator {
     /// counts + the source set for weighted share arbitration; `None` for
     /// single-source assembly — the related message arms are no-ops).
     sources: Option<crate::sources::SourceBook>,
+    /// Cuts held back from the ledger ([`CoordinatorMsg::AbandonCut`]):
+    /// per source, when its current stretch of cuts began. A stretch ends
+    /// when the source is answered otherwise (a failure is booked in its
+    /// place) or goes unanswered (nothing is booked), and one failure is
+    /// booked for it when the cutting goes on past [`CUT_WINDOW`].
+    cuts: HashMap<u32, Instant>,
     /// Total heartbeats received (counted in the [`CoordinatorMsg::
     /// Heartbeat`] arm; the [`RuntimeStats::heartbeats_total`] source —
     /// the pacer-liveness / leak-regression observation face).
@@ -891,6 +974,30 @@ struct ExtentCoordinator {
     /// stall/aimd counters; production = the process default instance,
     /// tests assert via isolated registries — no bare global counters).
     metrics: Arc<taiji_io::metrics::MetricsRegistry>,
+}
+
+/// Books one extent failure against a source in the ledger, with the
+/// mirror events and the log lines that go with it.
+fn book_source_failure(
+    metrics: &taiji_io::metrics::MetricsRegistry,
+    gid: &str,
+    book: &mut crate::sources::SourceBook,
+    source: u32,
+) {
+    use taiji_io::metrics::MirrorEventKind;
+    match book.note_failure(source) {
+        Some(crate::sources::SourceEvent::Demoted) => {
+            metrics.http().note_mirror_event(MirrorEventKind::Demote);
+            tracing::info!(target: "taiji::http::coordinator", gid, source,
+                "source demoted after consecutive extent failures");
+        }
+        Some(crate::sources::SourceEvent::Removed) => {
+            metrics.http().note_mirror_event(MirrorEventKind::Remove);
+            tracing::warn!(target: "taiji::http::coordinator", gid, source,
+                "source removed after consecutive extent failures");
+        }
+        _ => {}
+    }
 }
 
 /// A deferred restore job (a value of [`ExtentCoordinator::deferred`]):
@@ -1058,12 +1165,21 @@ impl ExtentCoordinator {
                     self.refresh_spanned_extents(block);
                 }
                 CoordinatorMsg::Abandon { allocation } => {
-                    self.handle_abandon(allocation, None).await;
+                    self.handle_abandon(allocation, None, true).await;
+                }
+                CoordinatorMsg::AbandonUnreachable { allocation } => {
+                    self.handle_abandon(allocation, None, false).await;
+                }
+                CoordinatorMsg::AbandonCut { allocation } => {
+                    self.handle_cut(allocation);
                 }
                 CoordinatorMsg::AbandonDeferred { allocation, defer } => {
-                    self.handle_abandon(allocation, Some(defer)).await;
+                    self.handle_abandon(allocation, Some(defer), true).await;
                 }
                 CoordinatorMsg::ExtentSucceeded { source } => {
+                    // The source answered: whatever it had cut before is
+                    // not held against it.
+                    self.cut_stretch_ends(source);
                     // Success face: windowed failure count reset + demotion recovery;
                     // single-source assembly has no ledger, so no-op. The Restored
                     // transition is counted into mirror_events via the return value
@@ -1499,13 +1615,24 @@ impl ExtentCoordinator {
     /// [`CoordinatorMsg::AbandonDeferred`]): the abandon decision +
     /// source-failure bookkeeping. `defer = Some` = a RetryAfter
     /// service-window delayed pool return (see the message docs).
-    async fn handle_abandon(&mut self, allocation: Allocation, defer: Option<Duration>) {
+    /// `book_failure = false` = the request got no answer; the extent
+    /// returns and the source ledger is left alone.
+    async fn handle_abandon(
+        &mut self,
+        allocation: Allocation,
+        defer: Option<Duration>,
+        book_failure: bool,
+    ) {
         // Multi-source assembly: an abandon by the current owner = one extent
         // transport failure -> windowed failure count (demote/remove
         // thresholds in [`crate::sources`]); abandons by stale owners after a
         // steal and unregistered/empty-extent shapes do not count (not a
         // transport failure of this source).
         let failed_source = allocation.seg.source;
+        // An answered failure takes the place of the cuts this source was
+        // holding, and so does silence: neither leaves an older cut to be
+        // booked later.
+        self.cut_stretch_ends(failed_source);
         if self.abandon_with_defer(allocation, defer) {
             // Non-steal reassignment counter (metrics feed): the decision face
             // confirmed a real return (the current owner's abandon = the extent
@@ -1513,29 +1640,52 @@ impl ExtentCoordinator {
             // stolen counter and a stale owner's abandon (returns false) is not
             // counted — reassign counts only non-steal returns.
             self.metrics.http().note_extent_reassign();
-            if let Some(book) = &mut self.sources {
-                use taiji_io::metrics::MirrorEventKind;
-                match book.note_failure(failed_source) {
-                    Some(crate::sources::SourceEvent::Demoted) => {
-                        self.metrics
-                            .http()
-                            .note_mirror_event(MirrorEventKind::Demote);
-                        tracing::info!(target: "taiji::http::coordinator",
-                                gid = %self.gid, source = failed_source,
-                                "source demoted after consecutive extent failures");
-                    }
-                    Some(crate::sources::SourceEvent::Removed) => {
-                        self.metrics
-                            .http()
-                            .note_mirror_event(MirrorEventKind::Remove);
-                        tracing::warn!(target: "taiji::http::coordinator",
-                                gid = %self.gid, source = failed_source,
-                                "source removed after consecutive extent failures");
-                    }
-                    _ => {}
-                }
+            if let Some(book) = self.sources.as_mut().filter(|_| book_failure) {
+                book_source_failure(&self.metrics, &self.gid, book, failed_source);
             }
         }
+    }
+
+    /// Abandon an extent whose response began and then failed
+    /// ([`CoordinatorMsg::AbandonCut`]): the extent returns at once; the
+    /// failure is booked only when the source keeps being cut.
+    fn handle_cut(&mut self, allocation: Allocation) {
+        let failed_source = allocation.seg.source;
+        if !self.abandon_with_defer(allocation, None) {
+            return;
+        }
+        self.metrics.http().note_extent_reassign();
+        self.book_cut(failed_source, Instant::now());
+    }
+
+    /// The ledger side of a cut at `now`. The first cut of a stretch is
+    /// held, and so is every one inside [`CUT_WINDOW`] of it, however
+    /// many connections the source takes: that is what the start of an
+    /// outage looks like. A cut that comes once the window has run out
+    /// is booked - the source was cut for a whole window and nothing
+    /// else was heard of it - and the next window starts there.
+    fn book_cut(&mut self, source: u32, now: Instant) {
+        let held = self
+            .cuts
+            .get(&source)
+            .map(|first| now.saturating_duration_since(*first));
+        match held {
+            None => {}
+            Some(held) if held < CUT_WINDOW => return,
+            Some(_) => {
+                let Some(book) = self.sources.as_mut() else {
+                    return;
+                };
+                book_source_failure(&self.metrics, &self.gid, book, source);
+            }
+        }
+        self.cuts.insert(source, now);
+    }
+
+    /// Whatever cuts a source was holding are dropped: it answered, or
+    /// went unanswered. Neither leaves an older cut to be booked later.
+    fn cut_stretch_ends(&mut self, source: u32) {
+        self.cuts.remove(&source);
     }
 
     /// Deferred-restore expiry scan: jobs with `not_before <= now` land in
@@ -3699,6 +3849,197 @@ mod tests {
             (0..blocks).collect::<Vec<u64>>(),
             "after failover the whole grid is booked exactly once"
         );
+    }
+
+    /// An extent whose request got no answer goes back to the pool like
+    /// any abandoned one, but nothing is booked against its source: the
+    /// source stays active and keeps its share, however long the
+    /// network stays down.
+    #[tokio::test]
+    async fn an_unanswered_abandon_leaves_the_source_ledger_alone() {
+        let (grid, plan, _grid_ref) = multi_plan(8, 4);
+        let sink = Arc::new(RecordingSink::new(false));
+        let (handle, actor) = spawn_dynamic_multi(
+            "8000000000002404",
+            grid,
+            plan,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+            2,
+            Duration::from_secs(15),
+            aimd_test_cfg(),
+            2,
+        );
+        // Well past the five failures that remove a source.
+        for _ in 0..12 {
+            let a = handle
+                .acquire(1)
+                .await
+                .unwrap_or_else(|e| panic!("acquire: {e}"))
+                .unwrap_or_else(|| panic!("alloc"));
+            handle
+                .abandon_unreachable(a)
+                .await
+                .unwrap_or_else(|e| panic!("abandon: {e}"));
+        }
+        assert_eq!(
+            source_states(&handle).await[1],
+            (1, crate::sources::SourceState::Active, 0),
+        );
+        assert!(
+            handle
+                .acquire(1)
+                .await
+                .unwrap_or_else(|e| panic!("acquire: {e}"))
+                .is_some(),
+            "the work came back to the pool and the source is still asked"
+        );
+        drop(handle);
+        actor
+            .await
+            .unwrap_or_else(|e| panic!("actor join: {e}"))
+            .unwrap_or_else(|e| panic!("actor: {e}"));
+    }
+
+    /// A burst of cuts is held back: at the start of an outage every
+    /// request in flight fails that way at once, and booked they would
+    /// remove every source in a moment. The ledger books one failure
+    /// only for a source that goes on being cut past the window, one
+    /// window at a time; and a success, an answered failure or silence
+    /// from the same source ends the stretch, so nothing from before it
+    /// is booked afterwards.
+    #[test]
+    fn cuts_are_booked_one_window_at_a_time() {
+        use crate::sources::SourceState;
+        let (grid, plan, _grid_ref) = multi_plan(8, 4);
+        let sink = Arc::new(RecordingSink::new(false));
+        let (_handle, mut coord) = assemble(
+            "8000000000002405",
+            grid,
+            PlanSource::Dynamic(plan),
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+            2,
+            Duration::from_secs(15),
+            Some(AimdBook::new(aimd_test_cfg())),
+            SourceRateBook::new(),
+            Some(crate::sources::SourceBook::new(2)),
+        );
+        let snapshot = |coord: &ExtentCoordinator| {
+            coord
+                .sources
+                .as_ref()
+                .map(|book| (book.state(1), book.snapshot()[1].2))
+        };
+        let t0 = Instant::now();
+        // Five connections of the source cut at once: nothing is booked.
+        for _ in 0..5 {
+            coord.book_cut(1, t0);
+        }
+        assert_eq!(snapshot(&coord), Some((SourceState::Active, 0)));
+        // Still cutting inside the window: still nothing, and the window
+        // did not start again at the later cut.
+        let late = t0 + CUT_WINDOW - Duration::from_millis(1);
+        for _ in 0..5 {
+            coord.book_cut(1, late);
+        }
+        assert_eq!(snapshot(&coord), Some((SourceState::Active, 0)));
+        // The window ran out with the source still cutting: one failure.
+        let t1 = t0 + CUT_WINDOW;
+        coord.book_cut(1, t1);
+        assert_eq!(snapshot(&coord), Some((SourceState::Active, 1)));
+        // A whole new window before the next one - not one per cut.
+        for i in 1..10 {
+            coord.book_cut(1, t1 + i * CUT_WINDOW / 10);
+        }
+        assert_eq!(snapshot(&coord), Some((SourceState::Active, 1)));
+        let t2 = t1 + CUT_WINDOW;
+        coord.book_cut(1, t2);
+        assert_eq!(snapshot(&coord), Some((SourceState::Active, 2)));
+        coord.book_cut(1, t2 + CUT_WINDOW);
+        assert_eq!(snapshot(&coord), Some((SourceState::Demoted, 3)));
+        coord.book_cut(1, t2 + 2 * CUT_WINDOW);
+        assert_eq!(snapshot(&coord), Some((SourceState::Demoted, 4)));
+        coord.book_cut(1, t2 + 3 * CUT_WINDOW);
+        assert_eq!(snapshot(&coord), Some((SourceState::Removed, 5)));
+
+        // The other source: one cut, then a success. What it had cut is
+        // not held against it - the next cut is the first of a stretch.
+        coord.book_cut(0, t0);
+        coord.cut_stretch_ends(0);
+        coord.book_cut(0, t2);
+        assert_eq!(
+            coord.sources.as_ref().map(|book| book.snapshot()[0].2),
+            Some(0)
+        );
+        // One cut, then silence, then a cut a window later: the silence
+        // ended the stretch, and the later cut is held like a first one.
+        coord.book_cut(0, t2);
+        coord.cut_stretch_ends(0);
+        coord.book_cut(0, t2 + 10 * CUT_WINDOW);
+        assert_eq!(
+            coord.sources.as_ref().map(|book| book.snapshot()[0].2),
+            Some(0)
+        );
+    }
+
+    /// The two ways a stretch of cuts ends before its window runs out,
+    /// through the actor's own messages: the source answers with a
+    /// success, or goes unanswered. Neither leaves the earlier cut to be
+    /// booked by the next one. (Real time: a whole window has to pass,
+    /// and the window is the production one.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_success_or_silence_ends_a_stretch_of_cuts() {
+        use crate::sources::SourceState;
+        for (what, by_success) in [("a success", true), ("silence", false)] {
+            let (grid, plan, _grid_ref) = multi_plan(8, 4);
+            let sink = Arc::new(RecordingSink::new(false));
+            let (handle, actor) = spawn_dynamic_multi(
+                "8000000000002406",
+                grid,
+                plan,
+                Arc::clone(&sink) as Arc<dyn SegmentSink>,
+                2,
+                Duration::from_secs(15),
+                aimd_test_cfg(),
+                2,
+            );
+            let acquire = || async {
+                handle
+                    .acquire(1)
+                    .await
+                    .unwrap_or_else(|e| panic!("acquire: {e}"))
+                    .unwrap_or_else(|| panic!("alloc"))
+            };
+            handle
+                .abandon_cut(acquire().await)
+                .await
+                .unwrap_or_else(|e| panic!("cut: {e}"));
+            if by_success {
+                handle
+                    .extent_succeeded(1)
+                    .await
+                    .unwrap_or_else(|e| panic!("success: {e}"));
+            } else {
+                handle
+                    .abandon_unreachable(acquire().await)
+                    .await
+                    .unwrap_or_else(|e| panic!("unreachable: {e}"));
+            }
+            tokio::time::sleep(CUT_WINDOW + Duration::from_millis(100)).await;
+            handle
+                .abandon_cut(acquire().await)
+                .await
+                .unwrap_or_else(|e| panic!("cut: {e}"));
+            assert_eq!(
+                source_states(&handle).await[1],
+                (1, SourceState::Active, 0),
+                "{what} must end the stretch: the cut before it is not booked"
+            );
+            drop(handle);
+            actor
+                .await
+                .unwrap_or_else(|e| panic!("actor join: {e}"))
+                .unwrap_or_else(|e| panic!("actor: {e}"));
+        }
     }
 
     /// A stale owner's abandon after a steal does not count as a source

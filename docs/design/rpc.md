@@ -479,7 +479,11 @@ numeric code, maintained alongside the declared differences. Rows:
   Location / unexpected status).
 - `taiji.http.transport` (read idle timeout) -> 2 (TIME_OUT):
   `AbstractCommand.cc` (EX_TIME_OUT); the only direct fine-grained
-  row — the task-level stall closure (`--timeout` zero byte growth).
+  row — the task's own `--timeout` watch on a single-connection stream
+  (`core.md`, the single-connection paths). A read idle starts the
+  stream again; the code is reached when those restarts run out and
+  the last idle was the watch's. One the client's read reports is a
+  cut and ends as 6, like every other cut.
 - `taiji.http.transport` (DNS failure / connect refused / reset / TLS
   — all other transport failures) -> 6 (NETWORK_PROBLEM): the
   transport payload is reqwest error-chain text, always Bare —

@@ -46,6 +46,7 @@ struct Inner {
     state: Mutex<State>,
     metrics: Arc<MetricsRegistry>,
     generation: AtomicU64,
+    network_changes: watch::Sender<u64>,
 }
 
 /// One process-wide production instance is shared by HTTP, FTP, trackers and
@@ -89,6 +90,7 @@ impl SharedDns {
                 policy,
                 metrics,
                 generation: AtomicU64::new(0),
+                network_changes: watch::Sender::new(0),
             }),
         }
     }
@@ -130,8 +132,20 @@ impl SharedDns {
             flight.cancel.cancel();
         }
         self.inner.resolver.invalidate_all();
-        self.inner.generation.fetch_add(1, Ordering::Release);
+        let generation = self.inner.generation.fetch_add(1, Ordering::Release) + 1;
         self.inner.metrics.dns().note_network_change();
+        // The same change, published to the watchers.
+        self.inner
+            .network_changes
+            .send_modify(|seen| *seen = generation);
+    }
+
+    /// Changes whenever [`Self::network_changed`] runs. A task parked in
+    /// an offline backoff watches it, so a host that reports the network
+    /// change gets its tasks retrying at once instead of at the next
+    /// backoff expiry.
+    pub fn network_change_watch(&self) -> watch::Receiver<u64> {
+        self.inner.network_changes.subscribe()
     }
 
     pub fn generation(&self) -> u64 {

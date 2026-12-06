@@ -421,14 +421,54 @@ const DNS_TEXT_MARKERS: &[&str] = &[
 /// the empty-address terminal message + the resolver's own "nxdomain").
 const DNS_PERMANENT_MARKERS: &[&str] = &["not known", "no such host", "no address", "nxdomain"];
 const TLS_TEXT_MARKERS: &[&str] = &["tls", "ssl", "certificate"];
+/// What rustls reports when the peer said something during the
+/// handshake: an alert, a message it should not have sent. The server
+/// answered, and the answer is a failure of this client talking to it -
+/// not a network that went silent. (A handshake that ends with nothing
+/// said reads "tls handshake eof".)
+const TLS_PEER_TEXT_MARKERS: &[&str] = &[
+    "received fatal alert",
+    "received corrupt message",
+    "peer is incompatible",
+    "peer misbehaved",
+];
+/// The hyper wordings of a response that ended before it was complete:
+/// cut by a reset, closed cleanly short of its declared length (a proxy
+/// or a server going away), or a chunked body that stopped between its
+/// chunks.
 const RESET_TEXT_MARKERS: &[&str] = &[
     "connection reset",
+    "connection abort",
     "broken pipe",
     "connection closed before message completed",
+    "end of file before message length reached",
+    "unexpected eof during chunk size line",
 ];
 const TIMEOUT_TEXT_MARKERS: &[&str] = &["timed out", "timeout"];
 const REFUSED_TEXT_MARKERS: &[&str] = &["connection refused"];
 const CONNECT_TEXT_MARKERS: &[&str] = &["tcp connect error", "connect error"];
+/// The network went away under a request: no route to the host, the
+/// network or the host is down, or the local socket was dropped with it.
+/// The io kinds for these are not stable, so they are known by the OS
+/// wording (the io error of a connect attempt already reads "tcp connect
+/// error"; these are the ones a connection in flight comes back with).
+/// The proxy refused the tunnel itself. It answered - wrong
+/// credentials are a failure to report, not a silence to wait out. (A
+/// proxy that cannot reach the source answers "tunnel error:
+/// unsuccessful", which is also what a local proxy whose own link is
+/// down says for every source at once: that one stays unanswered.)
+const PROXY_REFUSAL_TEXT_MARKERS: &[&str] = &["tunnel error: proxy authorization required"];
+const PATH_TEXT_MARKERS: &[&str] = &[
+    "network is unreachable",
+    "unreachable network",
+    "no route to host",
+    "host is unreachable",
+    "unreachable host",
+    "network is down",
+    "host is down",
+    "network dropped connection",
+    "socket is not connected",
+];
 
 fn text_matches(lower: &str, markers: &[&str]) -> bool {
     markers.iter().any(|m| lower.contains(m))
@@ -475,7 +515,11 @@ fn persistence_by_text(text: &str) -> DnsPersistence {
 ///    timeout → refused → connect) — the whole chain is scanned per
 ///    class rather than judged node-locally: connect-class wrapper
 ///    wording (e.g. "client error (Connect)") must not shadow a dns
-///    attribution deeper in the chain;
+///    attribution deeper in the chain. What a TLS peer said during the
+///    handshake is tls ([`TLS_PEER_TEXT_MARKERS`]), and a proxy's
+///    refusal of the tunnel is [`TransportErrorClass::Other`]
+///    ([`PROXY_REFUSAL_TEXT_MARKERS`]): both before the kind facts
+///    below;
 /// 3. host kind facts ([`TransportHints`]) as the backstop; no match =
 ///    [`TransportErrorClass::Other`].
 ///
@@ -527,14 +571,19 @@ pub fn classify_error_chain(
     }
     for (markers, class) in [
         (TLS_TEXT_MARKERS, TransportErrorClass::Tls),
+        (TLS_PEER_TEXT_MARKERS, TransportErrorClass::Tls),
         (RESET_TEXT_MARKERS, TransportErrorClass::Reset),
         (TIMEOUT_TEXT_MARKERS, TransportErrorClass::Timeout),
         (REFUSED_TEXT_MARKERS, TransportErrorClass::Refused),
         (CONNECT_TEXT_MARKERS, TransportErrorClass::Connect),
+        (PATH_TEXT_MARKERS, TransportErrorClass::Connect),
     ] {
         if text_matches(&chain_lower, markers) {
             return class;
         }
+    }
+    if text_matches(&chain_lower, PROXY_REFUSAL_TEXT_MARKERS) {
+        return TransportErrorClass::Other;
     }
     // 3. Host kind facts as the backstop.
     if hints.connect {
@@ -1766,6 +1815,122 @@ mod tests {
             classify_error_chain(TransportHints::default(), &halfclosed),
             TransportErrorClass::Reset
         );
+        // Positive 8: a body closed cleanly short of its declared
+        // length — an UnexpectedEof io error, so the typed pass has no
+        // kind for it and the text decides.
+        let short = std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "end of file before message length reached",
+        );
+        assert_eq!(
+            classify_error_chain(TransportHints::default(), &short),
+            TransportErrorClass::Reset
+        );
+        // Positive 10: what the TLS peer said during the handshake is
+        // the peer's answer, though every one of them arrives inside a
+        // connect-phase wrapper (the host says Connect).
+        let said = [
+            "client error (Connect): received fatal alert: HandshakeFailure",
+            "client error (Connect): received corrupt message of type InvalidContentType",
+            "client error (Connect): peer is incompatible: Tls12NotOffered",
+            "client error (Connect): peer misbehaved: InvalidCertRequest",
+        ];
+        for text in said {
+            let chain = ChainLink {
+                display: "error sending request".to_string(),
+                source: Some(Box::new(std::io::Error::other(text))),
+            };
+            assert_eq!(
+                classify_error_chain(
+                    TransportHints {
+                        connect: true,
+                        timeout: false
+                    },
+                    &chain
+                ),
+                TransportErrorClass::Tls,
+                "{text}"
+            );
+        }
+        // Positive 11: the proxy refused the tunnel itself - an answer
+        // and a failure to report, in the same connect-phase wrapper.
+        let refused = ChainLink {
+            display: "error sending request".to_string(),
+            source: Some(Box::new(std::io::Error::other(
+                "client error (Connect): tunnel error: proxy authorization required",
+            ))),
+        };
+        assert_eq!(
+            classify_error_chain(
+                TransportHints {
+                    connect: true,
+                    timeout: false
+                },
+                &refused
+            ),
+            TransportErrorClass::Other
+        );
+        // The same wrapper with the proxy unable to reach the source
+        // says nothing about the source: no marker matches, and the
+        // kind fact decides (Connect).
+        let unsuccessful = ChainLink {
+            display: "error sending request".to_string(),
+            source: Some(Box::new(std::io::Error::other(
+                "client error (Connect): tunnel error: unsuccessful",
+            ))),
+        };
+        assert_eq!(
+            classify_error_chain(
+                TransportHints {
+                    connect: true,
+                    timeout: false
+                },
+                &unsuccessful
+            ),
+            TransportErrorClass::Connect
+        );
+        // Positive 12: a chunked body that stopped between its chunks.
+        let between_chunks = ChainLink {
+            display: "error decoding response body: unexpected eof during chunk size line"
+                .to_string(),
+            source: None,
+        };
+        assert_eq!(
+            classify_error_chain(TransportHints::default(), &between_chunks),
+            TransportErrorClass::Reset
+        );
+        // Positive 9: the network went away under a connection in
+        // flight. The io kinds for these have no stable kind, so the OS
+        // wording decides; each is a request that got no answer.
+        let gone = [
+            "Network is unreachable (os error 51)",
+            "No route to host (os error 65)",
+            "Host is down (os error 64)",
+            "Network is down (os error 50)",
+            "Network dropped connection on reset (os error 54)",
+            "Socket is not connected (os error 57)",
+            "Software caused connection abort (os error 53)",
+            "A socket operation was attempted to an unreachable host. (os error 10065)",
+            "A socket operation to an unreachable network (os error 10051)",
+        ];
+        for (text, class) in gone.map(|text| {
+            let class = if text.contains("abort") {
+                TransportErrorClass::Reset
+            } else {
+                TransportErrorClass::Connect
+            };
+            (text, class)
+        }) {
+            let cut = ChainLink {
+                display: "error decoding response body: connection error".to_string(),
+                source: Some(Box::new(std::io::Error::other(text))),
+            };
+            assert_eq!(
+                classify_error_chain(TransportHints::default(), &cut),
+                class,
+                "{text}"
+            );
+        }
     }
 
     /// Classification-seam negatives: pure io connection refusal is not

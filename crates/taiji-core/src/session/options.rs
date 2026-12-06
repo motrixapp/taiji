@@ -1302,6 +1302,13 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
          several heartbeat periods; no aria2 option — dynamic-scheduling extension)",
     ),
     (
+        "http-offline-wait",
+        "extension: how long a task whose requests get no answer keeps waiting for \
+         the network before it fails (default 600s, 0 = never; no aria2 option — aria2 \
+         spends --max-tries on an outage, and without this option taiji did the same \
+         and failed a task a second or two into one)",
+    ),
+    (
         "http-scheduler",
         "extension: scheduler mode dynamic|static (default dynamic — guided \
          self-scheduling + AIMD; static = fixed-split comparison/fallback.\
@@ -2794,6 +2801,7 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     "min-split-size",
     "max-connection-per-server",
     "http-stall-window",
+    "http-offline-wait",
     "http-scheduler",
     "http-block-size",
     "http-max-chunk",

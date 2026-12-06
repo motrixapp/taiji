@@ -39,6 +39,7 @@ use crate::coordinator::{self, CoordinatorHandle, RuntimeStats};
 use crate::error::HttpError;
 use crate::ftp::{FtpConfig, FtpTransport};
 use crate::heartbeat::ExtentHeartbeat;
+use crate::network::ByteTally;
 use crate::perhost::{HostCap, HostPermit};
 use crate::pool::WorkerPool;
 use crate::retry::RetryPolicy;
@@ -98,6 +99,21 @@ pub fn stagger_delay(ordinal: u64, warmth: PoolWarmth) -> Duration {
 /// Per-worker consecutive extent failure cap (the removal threshold of
 /// the "3 downgrades, 5 removals" discipline; removal = the worker
 /// exits).
+/// The log line of an unanswered request booked with `$net`: the
+/// first of a stretch says at info that the task is now waiting for the
+/// network, the rest is the wait running its course.
+macro_rules! log_unanswered {
+    ($net:expr, $($field:tt)*) => {
+        if $net.streak() == 1 {
+            tracing::info!(target: "taiji::http::worker", $($field)*,
+                "request got no answer; waiting for the network")
+        } else {
+            tracing::debug!(target: "taiji::http::worker", $($field)*,
+                "request got no answer; waiting for the network")
+        }
+    };
+}
+
 pub const WORKER_FAILURE_CAP: u32 = 5;
 
 /// Task-progress evidence of the failing fetch (the aria2 ADM
@@ -193,6 +209,9 @@ pub struct WorkerOpts {
     /// 200ms floor prevents hammering; the server value wins over the
     /// user backoff setting — different domains).
     pub retry: RetryPolicy,
+    /// The task's wait for requests that get no answer (shared by all
+    /// of the task's connections).
+    pub net: Arc<crate::network::NetworkWait>,
 }
 
 impl WorkerOpts {
@@ -539,6 +558,7 @@ pub fn launch_worker(
     // Failure-arm `Retry-After` clamp (RetryPolicy sourced from
     // `--retry-wait`; max_wait ceiling = 30s).
     let retry_policy = opts.retry.clone();
+    let net = Arc::clone(&opts.net);
     let single_source = sources.len() == 1;
     set.spawn(async move {
         let source_idx = src_idx as u32;
@@ -757,6 +777,10 @@ pub fn launch_worker(
                 Some(h) => h,
                 None => sink.as_ref(),
             };
+            // The bytes this fetch writes, for the no-answer decision
+            // below. The heartbeat ring has the same count, but only
+            // the dynamic groups assemble one.
+            let tally = ByteTally::new(sink_ref, Arc::clone(&net));
             // biased + fetch polled first: when completion and
             // cancellation become ready together, completion wins (the
             // final catch-up report / success report is not swallowed
@@ -769,7 +793,7 @@ pub fn launch_worker(
                 biased;
                 outcome = transport
                     .as_transport()
-                    .fetch(&alloc.extent, &worker_ctx, sink_ref) => Some(outcome),
+                    .fetch(&alloc.extent, &worker_ctx, &tally) => Some(outcome),
                 _ = async {
                     match &heartbeat {
                         Some(h) => h.cancelled().await,
@@ -806,6 +830,7 @@ pub fn launch_worker(
                 match outcome {
                     Some(Ok(())) => {
                         failures = 0;
+                        net.note_answer();
                         // Extent success report: clears the consecutive
                         // failure count and restores downgraded sources;
                         // single-source assembly has no ledger, so this
@@ -936,6 +961,67 @@ pub fn launch_worker(
                         } else {
                             FetchProgress::ZeroBytes
                         };
+                        // Three kinds of failure. (1) A response
+                        // that began and then failed is a cut
+                        // ([`HttpError::Cut`]): the source's doing or
+                        // the network's, and this is not the place to
+                        // decide - at the start of an outage every
+                        // request in flight fails this way at once. The
+                        // source did answer, so it is no silence; the
+                        // coordinator holds the cut (`abandon_cut`
+                        // below) and books it only if the source keeps
+                        // being cut. (2) A request that got no answer at
+                        // all is no verdict on the source or on the task
+                        // (while the network is down it is true of every
+                        // source at once): nothing is booked - neither
+                        // the failure budget nor the source ledger - and
+                        // the extent goes back for whoever asks next.
+                        // The worker waits and asks again until the
+                        // network answers or the task's patience runs
+                        // out (`--http-offline-wait`); only then is the
+                        // task ended, with the reason. (3) Every other
+                        // failure - one the source reported - is the
+                        // source's, booked as before.
+                        let cut = matches!(e, HttpError::Cut(_));
+                        if cut {
+                            // Held by the coordinator, and booked only if
+                            // the source goes on being cut - unless no
+                            // byte of the file has landed for a whole
+                            // patience: a source that is only ever cut
+                            // delivers nothing either way.
+                            if let Err(gave_up) = net.note_cut(&e) {
+                                warn!(target: "taiji::http::worker", gid = %gid,
+                                    source = source_idx, "{gave_up}; failing task");
+                                set_fatal(&fatal, Fatal::Protocol(e, gave_up.to_string()));
+                                break;
+                            }
+                        } else if let Some(silence) = net.unanswered(&e, false) {
+                            if let Some(hb) = heartbeat.as_ref() {
+                                hb.flush().await;
+                            }
+                            let _ = coord.abandon_unreachable(alloc).await;
+                            let wait = match silence {
+                                Ok(wait) => {
+                                    log_unanswered!(net, gid = %gid, source = source_idx,
+                                        extent = alloc.seg.extent,
+                                        code = e.code(), error = %e);
+                                    wait
+                                }
+                                Err(gave_up) => {
+                                    warn!(target: "taiji::http::worker", gid = %gid,
+                                        source = source_idx, "{gave_up}; failing task");
+                                    set_fatal(&fatal, Fatal::Protocol(e, gave_up.to_string()));
+                                    break;
+                                }
+                            };
+                            // The same permit rule as the backoff below:
+                            // a long wait does not pin the host.
+                            if wait >= BACKOFF_PERMIT_RELEASE_THRESHOLD {
+                                permit = None;
+                            }
+                            net.wait(wait, Some(&token)).await;
+                            continue;
+                        }
                         failures = failure_budget_step(failures, progress);
                         // Server throttle signature -> AIMD
                         // multiplicative decrease: only server-side
@@ -985,8 +1071,17 @@ pub fn launch_worker(
                                 .report_congestion(source_idx, crate::aimd::CongestionKind::Reset)
                                 .await;
                         }
-                        warn!(target: "taiji::http::worker", code = e.code(),
-                            error = %e, failures, "extent fetch failed; extent requeued");
+                        if cut {
+                            // Held, or booked once a window has passed: the
+                            // coordinator says when a source is demoted or
+                            // removed. One cut is not worth a warning.
+                            debug!(target: "taiji::http::worker", code = e.code(),
+                                error = %e, failures,
+                                "extent cut; handed back to the coordinator");
+                        } else {
+                            warn!(target: "taiji::http::worker", code = e.code(),
+                                error = %e, failures, "extent fetch failed; extent requeued");
+                        }
                         // Backoff tiers, three arms in priority order:
                         // a server `Retry-After` wins — clamped (ceiling
                         // = retry.max_wait 30s to prevent hangs, floor
@@ -1052,6 +1147,9 @@ pub fn launch_worker(
                                 let defer =
                                     crate::retry::clamp_retry_after(*after_secs, &retry_policy);
                                 let _ = coord.abandon_deferred(alloc, defer).await;
+                            }
+                            _ if cut => {
+                                let _ = coord.abandon_cut(alloc).await;
                             }
                             _ => {
                                 let _ = coord.abandon(alloc).await;

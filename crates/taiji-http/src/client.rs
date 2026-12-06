@@ -697,6 +697,27 @@ impl HttpClient {
         &self.cfg.retry
     }
 
+    /// Whether requests to `uri` go through a proxy (`--all-proxy`, or
+    /// `--https-proxy` for an https URI).
+    pub fn goes_through_proxy(&self, uri: &str) -> bool {
+        self.cfg.proxy.is_some() || (self.cfg.proxy_https.is_some() && uri.starts_with("https:"))
+    }
+
+    /// [`status_error`] for a response fetched from `uri`.
+    pub fn status_error(&self, uri: &str, status: u16) -> HttpError {
+        status_error(self.goes_through_proxy(uri), status)
+    }
+
+    /// A response that is the proxy's own failure to reach the source,
+    /// as the error it is ([`status_error`]); `None` for any other
+    /// status.
+    pub fn proxy_gateway_error(&self, uri: &str, status: u16) -> Option<HttpError> {
+        match self.status_error(uri, status) {
+            e @ HttpError::Unreachable(_) => Some(e),
+            _ => None,
+        }
+    }
+
     /// Range/probe GET: adds `Range: bytes=<start>-<end>` (inclusive);
     /// otherwise identical to [`HttpClient::get`].
     pub async fn get_range(
@@ -1804,8 +1825,18 @@ fn redact_str(s: &str) -> impl std::fmt::Display + '_ {
 /// [`HttpError::DnsPermanent`] (retry semantics cross-checked against
 /// aria2 `NAME_RESOLVE_ERROR` direct failure, `AbstractCommand.cc`) —
 /// the code surface is unchanged (string code same as
-/// `taiji.http.transport`). `Other` is not counted.
+/// `taiji.http.transport`). The classes that mean "no answer" (connect,
+/// refused, reset, timeout, transient DNS) are carried typed as
+/// [`HttpError::Unreachable`]. `Other` is not counted.
 fn transport_err_counted(metrics: &taiji_io::metrics::HttpMetrics, e: reqwest::Error) -> HttpError {
+    let (class, text) = classified(e);
+    note_error(metrics, class);
+    http_error_of_class(class, text)
+}
+
+/// A request error as the seam sees it: its class and its chain text
+/// (the URL stripped).
+fn classified(e: reqwest::Error) -> (taiji_io::dns::TransportErrorClass, String) {
     let stripped = e.without_url();
     let class = taiji_io::dns::classify_error_chain(
         taiji_io::dns::TransportHints {
@@ -1814,23 +1845,34 @@ fn transport_err_counted(metrics: &taiji_io::metrics::HttpMetrics, e: reqwest::E
         },
         &stripped,
     );
+    (class, error_chain(&stripped))
+}
+
+fn note_error(metrics: &taiji_io::metrics::HttpMetrics, class: taiji_io::dns::TransportErrorClass) {
     if let Some(metric) = taiji_io::metrics::http_error_class_of(class) {
         metrics.note_error(metric);
     }
-    http_error_of_class(class, error_chain(&stripped))
 }
 
-/// Class -> engine error variant (the classification seam's landing):
-/// **permanent** DNS failures are carried typed (retry semantics —
-/// consumed by [`crate::retry::transport_retryable`]); all other
-/// classes keep the existing `Transport` shape (payload = error chain
-/// text, redact discipline unchanged).
+/// Class -> engine error variant (the classification seam's landing).
+/// A **permanent** DNS failure is carried typed (the reference fails a
+/// name that does not exist without retrying). The classes that mean
+/// "no answer" — the connection was not established, was refused, was
+/// reset or cut, timed out, or the name would not resolve for the
+/// moment — are carried as [`HttpError::Unreachable`]: nothing spoke
+/// for the source, so the failure is no verdict on it. The rest (TLS,
+/// unclassified) keep the `Transport` shape. Payload = error chain
+/// text, redact discipline unchanged.
 fn http_error_of_class(class: taiji_io::dns::TransportErrorClass, text: String) -> HttpError {
+    use taiji_io::dns::{DnsPersistence, TransportErrorClass};
     match class {
-        taiji_io::dns::TransportErrorClass::Dns(taiji_io::dns::DnsPersistence::Permanent) => {
-            HttpError::DnsPermanent(text)
-        }
-        _ => HttpError::Transport(text),
+        TransportErrorClass::Dns(DnsPersistence::Permanent) => HttpError::DnsPermanent(text),
+        TransportErrorClass::Dns(DnsPersistence::Transient)
+        | TransportErrorClass::Timeout
+        | TransportErrorClass::Connect
+        | TransportErrorClass::Refused
+        | TransportErrorClass::Reset => HttpError::Unreachable(text),
+        TransportErrorClass::Tls | TransportErrorClass::Other => HttpError::Transport(text),
     }
 }
 
@@ -1839,6 +1881,28 @@ fn http_error_of_class(class: taiji_io::dns::TransportErrorClass, text: String) 
 /// via [`HttpClient`] go through [`transport_err_counted`]).
 fn transport_err(e: reqwest::Error) -> HttpError {
     transport_err_counted(registry_default().http(), e)
+}
+
+/// The error for a status the request cannot use. Through a proxy,
+/// 502 and 504 may be the proxy's own - it could not reach the source -
+/// which is what a local proxy whose link is down answers for every
+/// source at once. That is no answer, not the source's failure, and it
+/// is waited for like one. (An https source's tunnel failing the same
+/// way comes back as a transport error, "tunnel error: unsuccessful",
+/// which is no answer too. A 503 stays the source's: servers send it
+/// themselves.)
+pub fn status_error(proxied: bool, status: u16) -> HttpError {
+    if proxied
+        && matches!(
+            status,
+            crate::transport::HTTP_BAD_GATEWAY | crate::transport::HTTP_GATEWAY_TIMEOUT
+        )
+    {
+        return HttpError::Unreachable(format!(
+            "status {status} through the proxy: it could not reach the source"
+        ));
+    }
+    HttpError::UnexpectedResponse { status }
 }
 
 /// Public wiring point for the streaming body read path (the same seam
@@ -1850,6 +1914,16 @@ fn transport_err(e: reqwest::Error) -> HttpError {
 /// the chain, so a flat `to_string` is not discriminable).
 pub fn transport_error(e: reqwest::Error) -> HttpError {
     transport_err(e)
+}
+
+/// The wiring point for a failure after the response's head arrived -
+/// the body-read loops of the two transports ([`HttpError::Cut`]). The
+/// class is counted and the chain text carried as for a request that
+/// failed outright; only the verdict differs: the source did answer.
+pub fn cut_error(e: reqwest::Error) -> HttpError {
+    let (class, text) = classified(e);
+    note_error(registry_default().http(), class);
+    HttpError::Cut(text)
 }
 
 /// Expand an error chain into single-line text (for logs / error messages).
@@ -2081,7 +2155,7 @@ mod tests {
         };
         // Sending to an unreachable address fails, but the build path (header filter) must work.
         let res = client.get("http://127.0.0.1:1/unreachable", &ctx).await;
-        assert!(matches!(res, Err(HttpError::Transport(_))));
+        assert!(matches!(res, Err(HttpError::Unreachable(_))));
     }
 
     /// https->http downgrade rejected by default (no wire-level TLS
@@ -2730,12 +2804,13 @@ mod tests {
         );
     }
 
-    /// Classification seam landing: permanent DNS failure -> the typed
-    /// [`HttpError::DnsPermanent`] (consumed by retry semantics); all
-    /// other classes keep the existing [`HttpError::Transport`] shape
+    /// Classification seam landing: a permanent DNS failure -> the typed
+    /// [`HttpError::DnsPermanent`]; the classes that mean the request
+    /// got no answer -> [`HttpError::Unreachable`]; a TLS failure and
+    /// everything unclassified keep the [`HttpError::Transport`] shape
     /// (payload = error chain text).
     #[test]
-    fn seam_permanent_dns_typed_other_classes_transport() {
+    fn seam_permanent_dns_typed_no_answer_unreachable_rest_transport() {
         use taiji_io::dns::{DnsPersistence, TransportErrorClass};
         // Permanent DNS: the typed variant (same code surface as transport; see error.rs tests).
         assert!(matches!(
@@ -2745,16 +2820,25 @@ mod tests {
             ),
             HttpError::DnsPermanent(_)
         ));
-        // Transient DNS and all other classes: Transport shape unchanged.
+        // No answer: not established, refused, reset, timed out, or the
+        // name would not resolve for the moment.
         for class in [
             TransportErrorClass::Dns(DnsPersistence::Transient),
             TransportErrorClass::Timeout,
-            TransportErrorClass::Tls,
             TransportErrorClass::Connect,
             TransportErrorClass::Refused,
             TransportErrorClass::Reset,
-            TransportErrorClass::Other,
         ] {
+            assert!(
+                matches!(
+                    http_error_of_class(class, "chain text".into()),
+                    HttpError::Unreachable(_)
+                ),
+                "class {class:?} is no answer and must be Unreachable"
+            );
+        }
+        // Answered or unclassified: the Transport shape.
+        for class in [TransportErrorClass::Tls, TransportErrorClass::Other] {
             assert!(
                 matches!(
                     http_error_of_class(class, "chain text".into()),
@@ -2766,8 +2850,8 @@ mod tests {
     }
 
     /// Classification seam wire proof (isolated registry injection): a
-    /// request to a closed port -> classified refused + the `Transport`
-    /// shape unchanged + failed requests stay out of the first_byte
+    /// request to a closed port -> classified refused + the
+    /// `Unreachable` shape + failed requests stay out of the first_byte
     /// phase histogram (the sampling rule). Real DNS forbidden: the
     /// refusal comes from a closed loopback port, zero name resolution
     /// throughout.
@@ -2791,12 +2875,12 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("closed-port request must fail"),
         };
-        // Shape: refused is not a DNS verdict -> the Transport shape
-        // (the payload carries the errno chain text; the Reset
-        // discrimination payload domain unchanged).
+        // Shape: a closed port is no answer -> Unreachable (the payload
+        // carries the errno chain text; the Reset discrimination payload
+        // domain unchanged).
         assert!(
-            matches!(err, HttpError::Transport(ref msg) if msg.to_ascii_lowercase().contains("refused")),
-            "expected refused Transport error, got {err:?}"
+            matches!(err, HttpError::Unreachable(ref msg) if msg.to_ascii_lowercase().contains("refused")),
+            "expected refused Unreachable error, got {err:?}"
         );
         let s = registry.snapshot().http;
         assert_eq!(
@@ -2841,8 +2925,8 @@ mod tests {
             Ok(_) => panic!("closed-port request must fail"),
         };
         assert!(
-            matches!(err, HttpError::Transport(ref msg) if msg.to_ascii_lowercase().contains("refused")),
-            "expected refused Transport error, got {err:?}"
+            matches!(err, HttpError::Unreachable(ref msg) if msg.to_ascii_lowercase().contains("refused")),
+            "expected refused Unreachable error, got {err:?}"
         );
         let s = registry.snapshot();
         assert_eq!(
@@ -3012,5 +3096,32 @@ mod tests {
             1,
             "zero new accepts (reuse ground truth)"
         );
+    }
+
+    /// The unit of the decision the probes and the transports make of a
+    /// status: through a proxy only 502 and 504 are the proxy's, and
+    /// without one nothing is.
+    #[test]
+    fn status_error_decides_by_the_proxy() {
+        use crate::error::HttpError;
+        for status in [502u16, 504] {
+            let through = status_error(true, status);
+            assert!(
+                matches!(through, HttpError::Unreachable(_)),
+                "{status} through a proxy: {through:?}"
+            );
+            let direct = status_error(false, status);
+            assert!(
+                matches!(direct, HttpError::UnexpectedResponse { status: s } if s == status),
+                "{status} from the source: {direct:?}"
+            );
+        }
+        for status in [200u16, 403, 429, 500, 503] {
+            let err = status_error(true, status);
+            assert!(
+                matches!(err, HttpError::UnexpectedResponse { status: s } if s == status),
+                "{status} through a proxy is still the source's: {err:?}"
+            );
+        }
     }
 }

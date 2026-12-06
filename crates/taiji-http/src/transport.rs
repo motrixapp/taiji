@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::future::BoxFuture;
 use tracing::warn;
@@ -43,6 +43,10 @@ pub const HTTP_TOO_MANY_REQUESTS: u16 = 429;
 /// HTTP 503 Service Unavailable (reads `Retry-After` — throttling or
 /// temporary unavailability, like 429).
 pub const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
+/// 502 Bad Gateway: a proxy or gateway could not reach the upstream.
+pub const HTTP_BAD_GATEWAY: u16 = 502;
+/// 504 Gateway Timeout: the same, after waiting for it.
+pub const HTTP_GATEWAY_TIMEOUT: u16 = 504;
 
 /// HTTP 412 Precondition Failed (If-Match conditional resume against
 /// changed content).
@@ -365,9 +369,9 @@ impl HttpRangeTransport {
                 note_http_error(&e);
                 return Err(e);
             }
-            let e = HttpError::UnexpectedResponse {
-                status: status.as_u16(),
-            };
+            let e = self
+                .client
+                .status_error(followed.final_url.as_str(), status.as_u16());
             note_http_error(&e);
             return Err(e);
         }
@@ -399,7 +403,7 @@ impl HttpRangeTransport {
                 // Full error-chain expansion (not a flat to_string):
                 // the payload includes kernel errno sources — the
                 // payload domain of the Reset signature test.
-                .map_err(crate::client::transport_error)?
+                .map_err(crate::client::cut_error)?
             else {
                 // EOF: exact full = clean close (connection pooled);
                 // early = under-send, decided by the post-loop
@@ -430,7 +434,8 @@ impl HttpRangeTransport {
             off += n;
         }
         if off != seg.end() {
-            return Err(HttpError::Transport(format!(
+            // The response began, so this is no silence: a cut.
+            return Err(HttpError::Cut(format!(
                 "body short read: got {off}, want {}",
                 seg.end()
             )));
@@ -472,6 +477,11 @@ pub struct HttpBodyTransport {
     /// full request+stream duration of the degraded single stream;
     /// injected by the driver assembly).
     metrics: Arc<MetricsRegistry>,
+    /// The response head of the stream arrived. Read by the driver when
+    /// its own watch ended the stream early: a stream whose response
+    /// began and then went idle is a cut, one that went idle before any
+    /// head is silence.
+    head: Arc<AtomicBool>,
 }
 
 impl HttpBodyTransport {
@@ -482,7 +492,13 @@ impl HttpBodyTransport {
             client,
             uri,
             metrics,
+            head: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Whether the response head of the stream arrived.
+    pub fn head_arrived(&self) -> bool {
+        self.head.load(Ordering::Acquire)
     }
 }
 
@@ -500,11 +516,12 @@ impl SegmentTransport for HttpBodyTransport {
             let t0 = std::time::Instant::now();
             let outcome = async {
                 let followed = self.client.get(&self.uri, ctx).await?;
+                self.head.store(true, Ordering::Release);
                 let status = followed.response.status();
                 if !status.is_success() {
-                    let e = HttpError::UnexpectedResponse {
-                        status: status.as_u16(),
-                    };
+                    let e = self
+                        .client
+                        .status_error(followed.final_url.as_str(), status.as_u16());
                     note_http_error(&e);
                     return Err(e);
                 }
@@ -533,6 +550,19 @@ impl SegmentTransport for HttpBodyTransport {
                 // streaming amplification is cut off here (an
                 // endless stream never trips the read-idle timeout;
                 // uncapped it would write to ENOSPC).
+                //
+                // The other side of the bounded form: a response that
+                // ends before the declared length was sent. With no
+                // length on the response itself the end of the body is
+                // the end of the connection, so a connection closed
+                // early — a proxy or a server going away — reads as a
+                // finished body. It is not the file: the stream is
+                // reported as cut ([`HttpError::Cut`]) and what arrived
+                // is thrown away. Unless the response carried a length
+                // of its own and delivered exactly that: then the server
+                // is saying the file has that many bytes, which is a fact
+                // about the file - it changed, or a mirror disagrees -
+                // and fails at once.
                 // Error shape aligned with the existing over-send error
                 // (`body overruns extent`, [`HttpError::Transport`]
                 // payload — the same-family rejection the Range
@@ -540,9 +570,12 @@ impl SegmentTransport for HttpBodyTransport {
                 // echo anchor, so any overrun contradicts the probe
                 // declaration and is not tolerated).
                 let cap = stream_cap(seg);
-                while let Some(chunk) =
-                    resp.chunk().await.map_err(crate::client::transport_error)?
-                {
+                let own_length = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                while let Some(chunk) = resp.chunk().await.map_err(crate::client::cut_error)? {
                     let n = chunk.len() as u64;
                     let landing = off.saturating_add(n);
                     if body_stream_step(landing, seg.end(), cap) == BodyStreamStep::Beyond {
@@ -558,6 +591,19 @@ impl SegmentTransport for HttpBodyTransport {
                     }
                     sink.write_at(seg_id, off, chunk).await?;
                     off = landing;
+                }
+                if cap == u64::MAX && off < seg.end() {
+                    return Err(match own_length {
+                        Some(len) if len == off => HttpError::Transport(format!(
+                            "response is {off} bytes by its own Content-Length, where the \
+                             probe declared {}",
+                            seg.len
+                        )),
+                        _ => HttpError::Cut(format!(
+                            "response ended after {off} bytes, short of the {} it stands for",
+                            seg.len
+                        )),
+                    });
                 }
                 Ok(())
             }

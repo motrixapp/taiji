@@ -340,19 +340,20 @@ integration surface.
 
 ### Option surface (frozen names = aria2 same-name options)
 
-Wired (driven through the addUri option map): `--dir`, `--out`,
-`--checksum` (completion-time final verdict; failure = task error,
-numeric code 32), `--http-incomplete-suffix` (strict validation +
-persisted at creation), `--remote-time` (mtime set from the remote
-Last-Modified), `--timeout`, `--connect-timeout`, `--max-tries`,
-`--retry-wait`, `--user-agent`, `--header`, `--http-user`,
-`--http-passwd` (Basic pre-auth + 401 Digest challenge response),
-`--all-proxy` (http/https), `--check-certificate`, `--ca-certificate`,
-`--load-cookies` (Netscape cookie file), `--http-max-per-host`, and the
-FTP family `--ftp-user`, `--ftp-passwd`, `--ftp-ssl`, `--ftp-pasv`,
-`--ftp-reuse-connection` (effective for FTP/FTPS sources;
-`--ftp-pasv=false` rejects the task — active mode is not implemented, a
-declared difference).
+Wired (driven through the addUri option map): `--dir`, `--out`, `--checksum`
+(completion-time final verdict; failure = task error, numeric code 32),
+`--http-incomplete-suffix` (strict validation + persisted at creation),
+`--remote-time` (mtime set from the remote Last-Modified), `--timeout`,
+`--connect-timeout`, `--max-tries`, `--retry-wait`, `--user-agent`,
+`--header`, `--http-user`, `--http-passwd` (Basic pre-auth + 401 Digest
+challenge response), `--all-proxy` (http/https), `--check-certificate`,
+`--ca-certificate`, `--load-cookies` (Netscape cookie file),
+`--http-max-per-host`, `--http-offline-wait` (seconds a task keeps asking a
+network that does not answer; default 600, 0 = never gives up — `http.md`,
+"Requests that get no answer"), and the FTP family `--ftp-user`,
+`--ftp-passwd`, `--ftp-ssl`, `--ftp-pasv`, `--ftp-reuse-connection` (effective
+for FTP/FTPS sources; `--ftp-pasv=false` rejects the task — active mode is not
+implemented, a declared difference).
 
 Accepted but not effective (explicitly disclosed with warnings, never
 disguised as working): `--continue`, `--split`, `--min-split-size`,

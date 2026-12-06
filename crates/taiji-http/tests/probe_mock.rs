@@ -555,11 +555,12 @@ async fn head_is_never_issued_by_probe() {
     );
 }
 
-/// Transport failure: connection refused → `taiji.http.transport` (one
+/// Transport failure: connection refused → no answer
+/// (`taiji.http.transport`, the [`HttpError::Unreachable`] shape; one
 /// input shape of the merge table's remove-all path; the wire check
 /// confirms a probe error is never disguised as a verdict).
 #[tokio::test]
-async fn connection_refused_is_transport_error() {
+async fn connection_refused_is_unreachable_error() {
     // Port 1 (unreachable).
     let res = probe_uri(
         &client(),
@@ -567,7 +568,7 @@ async fn connection_refused_is_transport_error() {
         &RequestCtx::default(),
     )
     .await;
-    assert!(matches!(res, Err(HttpError::Transport(_))), "{res:?}");
+    assert!(matches!(res, Err(HttpError::Unreachable(_))), "{res:?}");
 }
 
 /// Probe retries: transient drops (connection accepted, then closed
@@ -659,7 +660,7 @@ async fn probe_retry_exhaustion_reports_transport_error() {
     };
     let cl = HttpClient::new(cfg).unwrap_or_else(|e| panic!("client: {e}"));
     let res = probe_uri(&cl, &format!("http://{addr}/f.bin"), &RequestCtx::default()).await;
-    assert!(matches!(res, Err(HttpError::Transport(_))), "{res:?}");
+    assert!(matches!(res, Err(HttpError::Unreachable(_))), "{res:?}");
     assert!(
         accepts.load(Ordering::SeqCst) >= 2,
         "must use up max_tries before exhaustion: {}",

@@ -641,3 +641,43 @@ async fn four_pool_mixed_load_global_stat_caliber() {
     drop(writer);
     let _ = tokio::time::timeout(Duration::from_secs(3), wjoin).await;
 }
+
+/// Exercise the producer and the aggregate through their real session entry
+/// points. The speed window can still contain the last payload while seeding.
+#[tokio::test]
+async fn global_stat_samples_bt_payload_and_drops_retired_engine() {
+    let dir = ok(tempfile::tempdir(), "tempdir");
+    let content = seed_content();
+    let tracker = loopback_tracker(mini_seeder(content.clone()).await).await;
+    let torrent = downloadable_v1_torrent(
+        &content,
+        &format!("http://{tracker}/announce"),
+        "sample.bin",
+    );
+    let (session, actor) = SessionActor::spawn();
+    let gid = gid_of(&call(&session, torrent_cmd(torrent, dir.path())).await);
+    ok(
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while global_stat(&session).await.download_speed == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await,
+        "BT payload must reach global statistics",
+    );
+    ok(
+        call(
+            &session,
+            SessionCommand::ForceRemove {
+                gid: gid.to_string(),
+            },
+        )
+        .await,
+        "force remove",
+    );
+    wait_until(async || tell_status_status(&session, gid).await == StatusKind::Removed).await;
+    let stat = global_stat(&session).await;
+    assert_eq!((stat.download_speed, stat.upload_speed), (0, 0));
+    session.shutdown().await;
+    ok(actor.await, "shutdown");
+}

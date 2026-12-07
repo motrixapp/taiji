@@ -849,12 +849,7 @@ impl QueueMan {
     /// extended value, aligned with the row state); proc_wait =
     /// `waiting` (the gate hang is an in-task phase — no extension).
     pub(crate) fn waiting_snapshot(&self) -> Vec<WaitingMember> {
-        let mut out = Vec::with_capacity(
-            self.reserved.len()
-                + self.check_pending.len()
-                + self.seed_wait.len()
-                + self.proc_wait.len(),
-        );
+        let mut out = Vec::with_capacity(self.waiting_len());
         for e in &self.reserved {
             out.push(WaitingMember {
                 gid: e.gid,
@@ -884,6 +879,10 @@ impl QueueMan {
             });
         }
         out
+    }
+
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.reserved.len() + self.check_pending.len() + self.seed_wait.len() + self.proc_wait.len()
     }
 
     /// Active GID snapshot (tellActive; BTreeMap order = GID order, not

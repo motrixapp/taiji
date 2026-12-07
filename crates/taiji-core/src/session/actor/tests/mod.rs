@@ -118,6 +118,7 @@ include!("seed.rs");
 include!("check.rs");
 include!("synthesis.rs");
 include!("observe.rs");
+include!("global_stat_bench.rs");
 include!("budget_keys.rs");
 
 include!("preview_priority.rs");

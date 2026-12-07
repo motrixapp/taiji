@@ -365,7 +365,7 @@ mod swarm_sim;
 
 // ---- Public facade (every existing `taiji_core::engine::*` path
 // resolves) ----
-pub use command::{EngineCommand, EngineHandle};
+pub use command::{EngineCommand, EngineHandle, TransferRates};
 // The engine command error type (returned by the EngineHandle methods;
 // the session side converts via From).
 pub use error::EngineError;

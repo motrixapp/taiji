@@ -86,7 +86,8 @@ use std::time::Duration;
 use taiji_bt::peer::PeerHandle as _;
 use taiji_bt::utp::PeerConnectionType;
 
-use tokio::sync::mpsc;
+use crate::command::{RateSample, TransferRates};
+use tokio::sync::{mpsc, watch};
 
 use tokio_util::sync::CancellationToken;
 
@@ -411,6 +412,7 @@ pub(super) async fn run(
     tracker: TrackerWireConfig,
     token: CancellationToken,
     cmd_rx: Option<mpsc::Receiver<EngineCommand>>,
+    rate_tx: Option<watch::Sender<RateSample>>,
     conn_type: PeerConnectionType,
 ) -> EngineEnd {
     let parts = match assemble_engine(cfg, tracker, &token, cmd_rx, conn_type).await {
@@ -813,6 +815,16 @@ pub(super) async fn run(
                 );
             }
             _ = seed_ticker.tick() => {
+                // Sample the elapsed window before inserting this tick's fresh
+                // byte deltas. Extrapolating a just-inserted first slot across
+                // a sub-millisecond interval would spike the first sample.
+                if let Some(tx) = &rate_tx {
+                    let now = state.clock.now();
+                    tx.send_replace(Some((std::time::Instant::now(), TransferRates {
+                        download: state.speed_down.calculate(now),
+                        upload: state.speed_up.calculate(now),
+                    })));
+                }
                 if let ControlFlow::Break(end) = handle_seed_tick(
                     &mut state,
                     session_metrics.as_deref(),
@@ -869,6 +881,7 @@ pub(super) async fn run(
     // takes over the RPC pause/remove shutdown semantics; the actor
     // ends when the command channel drops at engine exit). Detached and
     // SeedStopped are both "seeding ended" paths.
+    drop(rate_tx);
     if matches!(
         end,
         EngineEnd::Cancelled
@@ -934,10 +947,12 @@ impl DownloadEngine {
         conn_type: PeerConnectionType,
     ) -> (EngineHandle, tokio::task::JoinHandle<EngineEnd>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(16);
+        let (rate_tx, rates) = watch::channel(None);
         let token = parent.child_token();
-        let join =
-            tokio::spawn(async move { run(cfg, tracker, token, Some(cmd_rx), conn_type).await });
-        (EngineHandle { cmd_tx }, join)
+        let join = tokio::spawn(async move {
+            run(cfg, tracker, token, Some(cmd_rx), Some(rate_tx), conn_type).await
+        });
+        (EngineHandle { cmd_tx, rates }, join)
     }
 }
 
@@ -966,9 +981,17 @@ impl DownloadEngine {
         parent: &CancellationToken,
     ) -> tokio::task::JoinHandle<EngineEnd> {
         let token = parent.child_token();
-        tokio::spawn(
-            async move { run(cfg, tracker, token, None, PeerConnectionType::default()).await },
-        )
+        tokio::spawn(async move {
+            run(
+                cfg,
+                tracker,
+                token,
+                None,
+                None,
+                PeerConnectionType::default(),
+            )
+            .await
+        })
     }
 }
 

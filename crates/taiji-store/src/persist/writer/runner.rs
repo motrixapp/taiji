@@ -395,8 +395,13 @@ fn writer_loop(
             PersistJob::LoadMediaTaskGcRefs { reply } => {
                 let _ = reply.send(load_media_task_gc_refs(&conn));
             }
+            PersistJob::SetReservedMediaPause { gid, paused, reply } => {
+                let _ = reply.send(super::write_media::set_reserved_media_pause(
+                    &mut conn, &gid, paused,
+                ));
+            }
             PersistJob::UnpauseMediaTask { gid, reply } => {
-                let outcome = unpause_media_task(&mut conn, &gid);
+                let outcome = unpause_media_task(&conn, &gid);
                 if matches!(&outcome, Ok(PersistOutcome::Written)) {
                     debug!(target: "taiji::store::persist", gid = %gid,
                         "media task row unpaused (queued)");

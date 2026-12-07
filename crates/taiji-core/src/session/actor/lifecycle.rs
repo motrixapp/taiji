@@ -958,7 +958,7 @@ impl SessionActor {
                         .map(|t| t.total_len)
                         .unwrap_or_default();
                     let (status, completed, _) = ended_classification(&outcome, total);
-                    let flags = self.queue.active_flags(gid);
+                    let intent = self.queue.active_intent(gid);
                     // Terminal cookie close-out: a
                     // task finishing done/error inside the shutdown
                     // window clears its cookies here too — the retired
@@ -966,7 +966,8 @@ impl SessionActor {
                     // GC is only the crash backstop.
                     self.shutdown_cookie_closeout(gid, status).await;
                     let requeued = self.retire_and_fire(gid, status, total, completed, None, None);
-                    self.persist_after_end(gid, status, None, flags, None).await;
+                    self.persist_after_end(gid, status, None, intent, requeued, None)
+                        .await;
                     // Finalizations with a pause/restart suspended
                     // inside the shutdown window also re-enter at the
                     // queue head — the key rewrite shares the same
@@ -1017,9 +1018,10 @@ impl SessionActor {
                 .unwrap_or_default();
             let outcome = TaskOutcome::Engine(EngineEnd::Cancelled);
             let (status, completed, _) = ended_classification(&outcome, total);
-            let flags = self.queue.active_flags(gid);
+            let intent = self.queue.active_intent(gid);
             let requeued = self.retire_and_fire(gid, status, total, completed, None, None);
-            self.persist_after_end(gid, status, None, flags, None).await;
+            self.persist_after_end(gid, status, None, intent, requeued, None)
+                .await;
             // The shutdown fallback arm ties in on the same face; see
             // the Ended branch above.
             self.begin_deferred_recheck(gid, requeued_paused(requeued))
@@ -1080,8 +1082,8 @@ impl SessionActor {
     /// 'seeding', no result). Returns true = consumed (the caller skips
     /// the retire processing).
     async fn shutdown_seed_dispatch(&mut self, gid: Gid) -> bool {
-        if self.queue.contains_seeding(gid) {
-            if self.checking_deferred.remove(&gid) {
+        if let Some(intent) = self.queue.seeding_intent(gid) {
+            if self.checking_deferred.remove(&gid) && intent != StopIntent::Remove {
                 // forceRecheck stop in flight at shutdown: persist the
                 // checking intent; the next session's bootstrap
                 // check-pending re-admission executes it (no spawn here —
@@ -1092,6 +1094,12 @@ impl SessionActor {
                 self.persist_transition(gid, TaskPhase::Checking).await;
                 return true;
             }
+            if intent != StopIntent::Running {
+                // Both the Ended drain and its deadline fallback retire active
+                // intents below. Preserve a remove or a revoked pause across exit.
+                self.queue.transfer_seed_intent_to_active(gid);
+                return false;
+            }
             self.queue.remove_seeding(gid);
             self.running.remove(&gid);
             // No persist_after_end: the mirror row keeps 'seeding'
@@ -1100,10 +1108,10 @@ impl SessionActor {
             return true;
         }
         if self.seed_wait_deferred.remove(&gid)
-            && !self
-                .queue
-                .active_flags(gid)
-                .is_some_and(|(pause, remove, _)| pause || remove)
+            && matches!(
+                self.queue.active_intent(gid),
+                None | Some(StopIntent::Running)
+            )
         {
             // Budget-park stop landing inside the window: park without
             // results; a user pause/remove flag already ran its face

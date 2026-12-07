@@ -89,35 +89,21 @@ impl SessionActor {
     /// loop of `pump_all` that admitted the task.
     async fn fail_activation(&mut self, gid: Gid, total_len: u64, note: Option<String>) {
         let entry = self.build_result_entry(gid, StatusKind::Error, total_len, 0, note.clone());
-        // (outcome, flags = (pause, remove, restart)) of the face that
-        // holds the gid. A seed-side activation registered the gid right
-        // before the pipeline ran, so its record is fresh (no pending
-        // intent); the general dispatch is kept for both faces.
-        let (outcome, flags) = match self.queue.seeding_flags(gid) {
-            Some((pause, remove)) => {
-                let outcome = self.queue.retire_seeding(gid, entry);
-                if matches!(outcome, RetireOutcome::Requeued { paused: true }) {
-                    self.seed_parked.insert(gid);
-                }
-                (outcome, Some((pause, remove, false)))
+        let (outcome, intent) = if let Some(intent) = self.queue.seeding_intent(gid) {
+            let outcome = self.queue.retire_seeding(gid, entry);
+            if matches!(outcome, RetireOutcome::Requeued { paused: true }) {
+                self.seed_parked.insert(gid);
             }
-            None => {
-                let flags = self.queue.active_flags(gid);
-                (self.queue.retire_active(gid, entry), flags)
-            }
-        };
-        // A pause an unpauseAll already revoked lands unpaused — the row
-        // must not say 'paused' (the restart face writes the queued row).
-        let flags = if matches!(outcome, RetireOutcome::RequeuedUnpauseSuperseded) {
-            flags.map(|(_pause, remove, _restart)| (false, remove, true))
+            (outcome, Some(intent))
         } else {
-            flags
+            let intent = self.queue.active_intent(gid);
+            (self.queue.retire_active(gid, entry), intent)
         };
         if matches!(outcome, RetireOutcome::Result) {
             self.jobs.remove(&gid);
             self.seed_parked.remove(&gid);
         }
-        self.persist_after_end(gid, StatusKind::Error, note, flags, None)
+        self.persist_after_end(gid, StatusKind::Error, note, intent, outcome, None)
             .await;
         if !matches!(outcome, RetireOutcome::Result) {
             self.persist_queue_renumber().await;
@@ -1346,7 +1332,7 @@ impl SessionActor {
             self.media_direct_link(gid).await;
             return;
         }
-        let flags = self.queue.active_flags(gid);
+        let intent = self.queue.active_intent(gid);
         // Take the HTTP row mirror before retire (running/jobs are gone
         // after) + renamePending registration (the in-process registry for
         // closeout polling — a DriveStop::Done + pending task no longer has
@@ -1380,14 +1366,6 @@ impl SessionActor {
         } else {
             completed
         };
-        // Finalize-window pause race shield: for outcome=Done the user's
-        // pause has no object left — the pause flag no longer flips the
-        // teardown dispatch (requeue-paused would restart a completed task).
-        let flags = if is_http && status == StatusKind::Complete {
-            flags.map(|(_pause, remove, restart)| (false, remove, restart))
-        } else {
-            flags
-        };
         // Seed-budget park consume: a completion that
         // arrived against a full seed budget was gracefully stopped and
         // marked `seed_wait_deferred` — its Ended must **not** enter
@@ -1400,8 +1378,7 @@ impl SessionActor {
         // onto the seed side at its SeedingStarted, the declared
         // assembly-window boundary §4.1.4).
         if self.seed_wait_deferred.remove(&gid)
-            && !matches!(flags, Some((_, true, _)))
-            && !matches!(flags, Some((true, _, _)))
+            && matches!(intent, None | Some(StopIntent::Running))
         {
             self.queue.drop_active(gid);
             self.queue.push_seed_wait(gid);
@@ -1415,23 +1392,15 @@ impl SessionActor {
         }
         let outcome =
             self.retire_and_fire(gid, status, total_len, completed, note.clone(), engine_code);
-        // The unpauseAll-superseded landing rewrites the row face: the
-        // revoked pause must not write 'paused' back — borrow the
-        // restart face (queued row), keeping remove authoritative.
-        let flags = if matches!(outcome, RetireOutcome::RequeuedUnpauseSuperseded) {
-            flags.map(|(_p, rm, _r)| (false, rm, true))
-        } else {
-            flags
-        };
         if !is_http {
-            self.persist_after_end(gid, status, note, flags, upgraded)
+            self.persist_after_end(gid, status, note, intent, outcome, upgraded)
                 .await;
-        } else if matches!(flags, Some((_, true, _))) {
+        } else if intent == Some(StopIntent::Remove) {
             // HTTP remove: delete the row (DeleteHttpTask; the paired
             // delete clears the cookie rows; not rebuilt on restart).
             self.http_remove_row(gid).await;
         }
-        if is_media && matches!(flags, Some((_, true, _))) {
+        if is_media && intent == Some(StopIntent::Remove) {
             // Media remove: delete the row (DeleteMediaTask; the FK
             // cascade clears track/segment/key/format rows + the paired
             // cookie clear) + the staging tree (the media remove face).
@@ -1674,15 +1643,15 @@ impl SessionActor {
     ///   `ended_classification` mapping as the active domain (Complete
     ///   for the seed-stop family — §4.1.5).
     pub(super) async fn handle_seeding_ended(&mut self, gid: Gid, outcome: TaskOutcome) {
-        let flags = self.queue.seeding_flags(gid);
+        let intent = self.queue.seeding_intent(gid);
         // forceRecheck-on-seeding stop landing: consume into checking
         // unless a remove override voids the mark (the same voiding
         // rule as the active-domain deferred recheck).
-        if self.checking_deferred.contains(&gid) && !flags.is_some_and(|(_, rm)| rm) {
+        if self.checking_deferred.contains(&gid) && intent != Some(StopIntent::Remove) {
             self.consume_seeding_recheck(gid).await;
             return;
         }
-        if flags.is_some_and(|(_, rm)| rm) {
+        if intent == Some(StopIntent::Remove) {
             self.checking_deferred.remove(&gid);
         }
         let total_len = ended_total_len(
@@ -1697,7 +1666,7 @@ impl SessionActor {
         let hook = self.running.get(&gid).and_then(|t| t.hook.clone());
         let mut entry = self.build_result_entry(gid, status, total_len, completed, note.clone());
         // Halt semantics (the same override as retire_and_fire).
-        if flags.is_some_and(|(_, rm)| rm) {
+        if intent == Some(StopIntent::Remove) {
             entry.status = StatusKind::Removed;
         }
         let retired_status = entry.status;
@@ -1706,9 +1675,7 @@ impl SessionActor {
         match requeued {
             // Requeued to the front paused: payload retained; the
             // provenance mark routes the unpause back to the seed side.
-            // (Requeued{paused:false} is unreachable — the seeding
-            // record has no restart face; the arm keeps the shape of
-            // the active domain's dispatch.)
+            // A restart or revoked pause returns to the ordinary download queue.
             RetireOutcome::Requeued { paused: true } => {
                 if let Some(h) = &hook {
                     h.fire(HookEvent::Pause);
@@ -1737,12 +1704,7 @@ impl SessionActor {
         // → paused row; natural terminal → done/error result row). A
         // superseded pause lands the queued state instead (the restart
         // row face — never resurrect 'paused').
-        let flags = if matches!(requeued, RetireOutcome::RequeuedUnpauseSuperseded) {
-            flags.map(|(_p, r)| (false, r, true))
-        } else {
-            flags.map(|(p, r)| (p, r, false))
-        };
-        self.persist_after_end(gid, retired_status, note, flags, None)
+        self.persist_after_end(gid, retired_status, note, intent, requeued, None)
             .await;
         if !matches!(requeued, RetireOutcome::Result) {
             self.persist_queue_renumber().await;
@@ -1819,7 +1781,8 @@ impl SessionActor {
                 gid,
                 StatusKind::Error,
                 None,
-                Some((false, false, false)),
+                Some(StopIntent::Running),
+                RetireOutcome::Result,
                 None,
             )
             .await;
@@ -3716,10 +3679,11 @@ impl SessionActor {
     /// paused.
     pub(super) async fn pause(&mut self, gid: Gid) -> Result<CommandReply, SessionError> {
         let location = self.queue.find(gid);
-        if matches!(location, Some(Location::Reserved | Location::SeedWaiting))
-            || self.queue.can_request_user_pause(gid)
+        if location == Some(Location::Reserved) {
+            self.set_reserved_paused(gid, true).await?;
+        } else if location == Some(Location::SeedWaiting) || self.queue.can_request_user_pause(gid)
         {
-            self.persist_user_pause(gid).await?;
+            self.commit_torrent_phase(gid, TaskPhase::Paused).await?;
         }
         if let Some(resume) = self.queue.startup_held.get_mut(&gid) {
             *resume = false;
@@ -3759,17 +3723,7 @@ impl SessionActor {
                     )))
                 }
             }
-            Some(Location::Reserved) => {
-                if let Some(e) = self.queue.reserved_entry_mut(gid) {
-                    e.paused = true;
-                }
-                // HTTP tasks: pause intent persisted with the http_task row
-                // (previously a reserved pause was a no-op on the http row,
-                // so the task auto-started after restart).
-                self.http_reserved_transition(gid, TaskPhase::Paused).await;
-                self.media_reserved_transition(gid, TaskPhase::Paused).await;
-                Ok(CommandReply::Gid(gid))
-            }
+            Some(Location::Reserved) => Ok(CommandReply::Gid(gid)),
             // Check pool (in flight or parked — find locates both):
             // record the pause intent on whichever face holds the gid
             // (the task stays paused after the recheck requeues); row
@@ -3850,15 +3804,15 @@ impl SessionActor {
                 "torrent file selection is awaiting confirmation",
             ));
         }
-        if self.queue.startup_held.remove(&gid).is_some()
-            && !matches!(
-                self.queue.find(gid),
-                Some(Location::ReservedPaused | Location::CheckingPaused)
-            )
+        let location = self.queue.find(gid);
+        if !matches!(
+            location,
+            Some(Location::ReservedPaused | Location::CheckingPaused)
+        ) && self.queue.startup_held.remove(&gid).is_some()
         {
             return Ok(CommandReply::Gid(gid));
         }
-        if self.queue.find(gid).is_none() {
+        if location.is_none() {
             if let Some(persist) = &self.persist {
                 if let Some(snapshot) = persist
                     .load_http_task(&gid.to_string())
@@ -3875,7 +3829,7 @@ impl SessionActor {
             }
             return Err(SessionError::failed(format!("GID {gid} is not found")));
         }
-        match self.queue.find(gid) {
+        match location {
             // Complete-content provenance (§4.1.3 — the
             // park/unpark round trip): a paused task whose measured
             // content is complete reactivates on the **seed side** —
@@ -3890,39 +3844,33 @@ impl SessionActor {
                 // pump. Record the resume intent on the queue entry and
                 // answer; the commit re-enters (download-side fillup
                 // converges onto the seed side at SeedingStarted).
+                self.queue.startup_held.remove(&gid);
                 if let Some(entry) = self.queue.reserved_entry_mut(gid) {
                     entry.paused = false;
                 }
                 Ok(CommandReply::Gid(gid))
             }
             Some(Location::ReservedPaused) if self.seed_parked.contains(&gid) => {
+                self.commit_torrent_phase(gid, TaskPhase::Seeding).await?;
+                self.queue.startup_held.remove(&gid);
                 self.queue.remove_reserved(gid);
                 self.seed_parked.remove(&gid);
                 let budget = self.global.seed_budget();
                 if budget == 0 || self.queue.seeding_len() < budget {
-                    self.persist_transition(gid, TaskPhase::Seeding).await;
                     self.activate_seed(gid).await;
                 } else {
                     self.queue.push_seed_wait(gid);
-                    self.persist_transition(gid, TaskPhase::Seeding).await;
                     info!(target: "taiji::core::session", gid = %gid,
                         "seed budget full: unparked task re-queued into seed_wait");
                 }
                 Ok(CommandReply::Gid(gid))
             }
             Some(Location::ReservedPaused) => {
-                if let Some(e) = self.queue.reserved_entry_mut(gid) {
-                    e.paused = false;
-                }
+                self.set_reserved_paused(gid, false).await?;
+                self.queue.startup_held.remove(&gid);
                 if matches!(self.jobs.get(&gid), Some(Job::Magnet(_))) {
                     self.magnet_services.queue_resolution(gid);
                 }
-                // HTTP task row back to queued (the http_task table is the
-                // source of truth).
-                self.http_reserved_transition(gid, TaskPhase::Queued).await;
-                self.media_reserved_transition(gid, TaskPhase::Queued).await;
-                let state = self.reserved_state(gid);
-                self.persist_transition(gid, state).await;
                 Ok(CommandReply::Gid(gid))
             }
             // Check pool in flight/parked + pause intent: clear the
@@ -3930,6 +3878,7 @@ impl SessionActor {
             // order is untouched; the task is activatable right after
             // requeueing); row state stays 'checking'.
             Some(Location::CheckingPaused) => {
+                self.queue.startup_held.remove(&gid);
                 self.queue.set_check_paused(gid, false);
                 Ok(CommandReply::Gid(gid))
             }
@@ -4041,30 +3990,6 @@ impl SessionActor {
         info!(target: "taiji::core::session", gid = %gid,
             "error task unpaused; re-probe requeued (state machine Error→Probing)");
         Ok(CommandReply::Gid(gid))
-    }
-
-    /// Row-state transition for waiting HTTP tasks (the reserved
-    /// pause/unpause face): the row payload comes from the mirror
-    /// (activated) or the registration row (not yet activated); the state
-    /// arrives as the unified vocabulary's enum and serializes through
-    /// its canonical table, the whole row is rewritten; `restore` is
-    /// updated in sync (the next activation before the mirror takes over
-    /// does not carry a stale row state). No-op for non-HTTP tasks.
-    pub(super) async fn http_reserved_transition(&mut self, gid: Gid, phase: TaskPhase) {
-        let Some(Job::Http(hj)) = self.jobs.get_mut(&gid) else {
-            return;
-        };
-        let mut row = match hj.mirror.as_ref() {
-            Some(m) => crate::lock(m).clone(),
-            None => match hj.restore.as_ref() {
-                Some(r) => r.clone(),
-                None => return,
-            },
-        };
-        row.state = phase.as_v1_str().to_string();
-        row.updated_at = now_epoch();
-        hj.restore = Some(row.clone());
-        self.persist_http_row(&row).await;
     }
 
     // ---- Media task lifecycle helpers ----
@@ -4200,37 +4125,6 @@ impl SessionActor {
                     "terminal cookie clear failed (startup GC backstops the residue)");
             }
         }
-    }
-
-    /// Row-state transition for waiting media tasks (the reserved
-    /// pause/unpause face; the phase arrives as the unified vocabulary's
-    /// enum and serializes through its canonical table): `paused` writes
-    /// through the upsert (non-terminal→terminal); `queued` — the exit
-    /// from `paused` — routes through the explicit unpause job (the
-    /// upsert's terminal-degrade guard refuses the plain non-terminal
-    /// overwrite; the job also clears the §3.2 phase memory). No-op
-    /// for non-media tasks.
-    pub(super) async fn media_reserved_transition(&mut self, gid: Gid, phase: TaskPhase) {
-        let Some(Job::Media(mj)) = self.jobs.get_mut(&gid) else {
-            return;
-        };
-        let Some(mut row) = mj.cfg.restore.clone() else {
-            return;
-        };
-        let Some(p) = self.persist.as_ref() else {
-            return;
-        };
-        if phase == TaskPhase::Queued {
-            let _ = p.unpause_media_task(&gid.to_string()).await;
-            if let Ok(Some(fresh)) = p.load_media_task(&gid.to_string()).await {
-                row = fresh;
-            }
-        } else {
-            let _ = p.upsert_media_task(row.clone()).await;
-        }
-        row.state = phase.as_v1_str().to_string();
-        row.updated_at = now_epoch();
-        mj.cfg.restore = Some(row);
     }
 
     /// Media Error→unpause re-resolve arm (§3.2: Error --unpause-->

@@ -25,21 +25,11 @@ authors = ["Motrix contributors"]
 # all ship as artifacts), so publishing is forbidden outright.
 publish = false
 
-# Logical layering and dependency direction (crate layering finalized;
-# reverse dependency = PR must be rejected):
-#   cli -> rpc -> core{session} -> engine -> domain
-#     -> { bt -> io/store, http, metalink }
-#   engine must not depend on core — enforced by the Cargo compiler
-#     (dependency cycle = compile error); the cross-crate part of the old
-#     engine boundary_sweep is taken over by this, with the in-engine source
-#     scan assertion kept as a registered paper trail + second line of
-#     defense; core re-exports via `pub use taiji_engine as engine`, so the
-#     `taiji_core::engine::*` public paths have zero drift.
-#   domain = the shared vocabulary layer (domain models / method-surface
-#     contracts / event vocabulary; a tower position — consumed jointly by
-#     core{session}, engine and future protocol crates; depends on no
-#     workspace crate).
-#   io and store do not depend on each other; bt must not depend on core/rpc.
+# Workspace dependencies are listed in docs/spec.md §2.3. Session owns the
+# engine; the engine and its protocol/storage dependencies cannot import
+# session or RPC. Domain shares types and policies built on bt, store and io.
+# Store uses io's platform path handling. Core preserves historical engine
+# paths with a re-export. CI checks these boundaries against Cargo metadata.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

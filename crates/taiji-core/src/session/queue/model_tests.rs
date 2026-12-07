@@ -419,3 +419,9 @@ fn two_jobs_compete_for_both_slots() {
         UnpauseAll,
     ]);
 }
+
+#[test]
+fn renewed_pause_survives_the_old_engines_teardown() {
+    use Event::*;
+    run(&[Pause(0), UnpauseAll, Pause(0), Ended(0)]);
+}

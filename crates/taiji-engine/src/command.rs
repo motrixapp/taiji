@@ -7,9 +7,10 @@
 //! query/tracker modules.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tokio::sync::{mpsc, watch};
 
 use taiji_store::persist::TrackerRow;
 
@@ -282,15 +283,37 @@ impl std::fmt::Debug for EngineCommand {
     }
 }
 
+/// Payload rates in bytes per second, sampled from the engine's two speed windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferRates {
+    pub download: u64,
+    pub upload: u64,
+}
+
+pub(super) type RateSample = Option<(Instant, TransferRates)>;
+
 /// Control handle for
 /// [`crate::run::DownloadEngine::spawn_controlled::spawn_controlled`]
 /// (cheap to clone).
 #[derive(Clone, Debug)]
 pub struct EngineHandle {
     pub(super) cmd_tx: mpsc::Sender<EngineCommand>,
+    pub(super) rates: watch::Receiver<RateSample>,
 }
 
 impl EngineHandle {
+    /// Latest one-second sample. Closed engines and samples older than two
+    /// ticks contribute zero while session teardown or an engine tick is pending.
+    pub fn transfer_rates(&self) -> TransferRates {
+        if self.rates.has_changed().is_err() {
+            return TransferRates::default();
+        }
+        (*self.rates.borrow())
+            .filter(|(at, _)| at.elapsed() <= Duration::from_secs(2))
+            .map(|(_, rates)| rates)
+            .unwrap_or_default()
+    }
+
     /// Rebuild the tracker table and wait for the engine side to accept
     /// it (after the actor acks all entries).
     ///
@@ -672,5 +695,33 @@ impl EngineHandle {
             Ok(()) => Ok(()),
             Err(reason) => Err(EngineError::failed(reason)),
         }
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn reads_current_rates_without_queueing_and_expires_closed_or_stale_samples() {
+        let (cmd_tx, mut commands) = mpsc::channel(1);
+        let (tx, rates) = watch::channel(None);
+        let engine = EngineHandle { cmd_tx, rates };
+        let sample = TransferRates {
+            download: 1234,
+            upload: 567,
+        };
+        assert_eq!(engine.transfer_rates(), TransferRates::default());
+        tx.send_replace(Some((Instant::now(), sample)));
+        assert_eq!(engine.transfer_rates(), sample);
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        tx.send_replace(Some((Instant::now() - Duration::from_secs(3), sample)));
+        assert_eq!(engine.transfer_rates(), TransferRates::default());
+        tx.send_replace(Some((Instant::now(), sample)));
+        drop(tx);
+        assert_eq!(engine.transfer_rates(), TransferRates::default());
     }
 }

@@ -360,7 +360,7 @@ impl SessionActor {
                 let _ = reply.send(self.get_uris(&gid));
             }
             C::GetGlobalStat => {
-                let _ = reply.send(self.get_global_stat().await);
+                let _ = reply.send(Ok(self.get_global_stat()));
             }
             C::Pause { gid } | C::ForcePause { gid } => {
                 let r = match self.resolve_gid(&gid) {
@@ -473,22 +473,17 @@ impl SessionActor {
                     if self.awaiting_torrent_selection(entry.gid) {
                         continue;
                     }
-                    if let Err(error) = self.persist_user_pause(entry.gid).await {
+                    if !entry.paused
+                        && let Err(error) = self.set_reserved_paused(entry.gid, true).await
+                    {
                         first_error.get_or_insert(error);
-                        continue;
                     }
-                    if let Some(e) = self.queue.reserved_entry_mut(entry.gid) {
-                        e.paused = true;
-                    }
-                    self.http_reserved_transition(entry.gid, TaskPhase::Paused)
-                        .await;
-                    self.media_reserved_transition(entry.gid, TaskPhase::Paused)
-                        .await;
                 }
                 let _ = reply.send(first_error.map_or(Ok(CommandReply::Accepted), Err));
             }
             C::UnpauseAll => {
-                self.queue.startup_held.clear();
+                let held = std::mem::take(&mut self.queue.startup_held);
+                let mut first_error = None;
                 // Revoke every in-flight pause intent first: the epoch
                 // bump marks all still-undelivered pause requests
                 // (active/seeding teardowns in flight, recorded against
@@ -529,20 +524,16 @@ impl SessionActor {
                     if self.awaiting_torrent_selection(entry.gid) {
                         continue;
                     }
-                    if let Some(e) = self.queue.reserved_entry_mut(entry.gid) {
-                        e.paused = false;
+                    if entry.paused
+                        && let Err(error) = self.set_reserved_paused(entry.gid, false).await
+                    {
+                        if let Some(resume) = held.get(&entry.gid) {
+                            self.queue.startup_held.insert(entry.gid, *resume);
+                        }
+                        first_error.get_or_insert(error);
                     }
-                    // Back to the waiting-state row (queued/metadata
-                    // per task shape; HTTP/media task rows return to
-                    // queued).
-                    self.media_reserved_transition(entry.gid, TaskPhase::Queued)
-                        .await;
-                    self.http_reserved_transition(entry.gid, TaskPhase::Queued)
-                        .await;
-                    let state = self.reserved_state(entry.gid);
-                    self.persist_transition(entry.gid, state).await;
                 }
-                let _ = reply.send(Ok(CommandReply::Accepted));
+                let _ = reply.send(first_error.map_or(Ok(CommandReply::Accepted), Err));
                 self.pump_all().await;
             }
             C::Remove { gid } => {
@@ -2298,74 +2289,36 @@ impl SessionActor {
         }
     }
 
-    /// getGlobalStat (RpcMethodImpl.cc + the four-pool extension
-    /// keys): speeds = the sum of active engines' 10s sliding-window
-    /// readings plus the HTTP live drive-tick rate (HTTP tasks were
-    /// previously missing from downloadSpeed); counters come from queue
-    /// bookkeeping. BT engine speeds read through the per-engine status
-    /// snapshot cache (zero round trips within [`STATUS_CACHE_TTL`] —
-    /// the single-threaded actor no longer performs O(active tasks)
-    /// engine round trips; invalidation rides the TaskNotice event
-    /// arm); HTTP rates stay an atomic synchronous read.
-    ///
-    /// Counter caliber (the formalized caliber):
-    /// numActive = download-slot occupancy only (seeding / checking /
-    /// synthesis hold no download slot — the queue-side meter already
-    /// narrowed with the four-pool transfers; the caliber test pins
-    /// it); numWaiting = the four waiting segments merged (the
-    /// tellWaiting caliber — one source, the queue's waiting snapshot);
-    /// numSeeding/numChecking/numSynthesizing = the three pools
-    /// **in flight only** (their waiting FIFOs are not included — a
-    /// waiting-pool breakdown rides the client-side tellWaiting status
-    /// histogram, no third-layer keys).
-    pub(super) async fn get_global_stat(&mut self) -> Result<CommandReply, SessionError> {
-        let mut download_speed = 0u64;
-        let mut upload_speed = 0u64;
-        // Snapshot (gid, http_live) pairs first, then aggregate (avoids
-        // a traversal borrow across await); per-gid reads go through
-        // the cache (an engine failure skips that task).
-        type MediaLiveArc = Arc<std::sync::Mutex<crate::session::media::MediaLiveState>>;
-        let entries: Vec<(Gid, Option<Arc<http_task::HttpLive>>, Option<MediaLiveArc>)> = self
-            .running
-            .iter()
-            .map(|(gid, t)| {
-                (
-                    *gid,
-                    t.backend.http_live().cloned(),
-                    t.backend.media_live().cloned(),
-                )
-            })
-            .collect();
-        for (gid, http_live, media_live) in entries {
-            if let Some(live) = http_live {
-                download_speed += live.rate.load(std::sync::atomic::Ordering::Relaxed);
-            }
-            // Media tasks: the whole-task rate rollup — the speed face
-            // is live-task-wide (a synthesis in progress rolls in
-            // here), while the numActive *meter* is caliber-bound to
-            // the download slots (a processing-phase media task
-            // sits in the synthesis pool, not in numActive; its speed
-            // still belongs to the session's speed aggregate).
-            if let Some(live) = media_live {
-                let st = crate::lock(&live);
-                download_speed += st.rate;
-            }
-            if let Some(snap) = self.engine_status_cached(gid).await {
-                download_speed += snap.download_speed;
-                upload_speed += snap.upload_speed;
+    /// Sum live payload rates across pools. Queue counters are owned by the
+    /// session; each BT engine publishes its rate at its existing one-second tick.
+    pub(super) fn get_global_stat(&self) -> CommandReply {
+        let mut download_speed = 0;
+        let mut upload_speed = 0;
+        for task in self.running.values() {
+            match &task.backend {
+                TaskBackend::Engine { engine, .. } => {
+                    let rates = engine.transfer_rates();
+                    download_speed += rates.download;
+                    upload_speed += rates.upload;
+                }
+                TaskBackend::Http { live, .. } => {
+                    download_speed += live.rate.load(std::sync::atomic::Ordering::Relaxed)
+                }
+                TaskBackend::Media { live, .. } => download_speed += crate::lock(live).rate,
+                TaskBackend::Metadata { .. } => {}
             }
         }
-        Ok(CommandReply::GlobalStat(GlobalStatView {
+        CommandReply::GlobalStat(GlobalStatView {
             download_speed,
             upload_speed,
             num_active: self.queue.active_len() as u64,
-            num_waiting: self.queue.waiting_snapshot().len() as u64,
+            num_waiting: self.queue.waiting_len() as u64,
             num_stopped: self.queue.results().count() as u64,
             num_stopped_total: self.queue.num_stopped_total(),
             num_seeding: self.queue.seeding_len() as u64,
             num_checking: self.queue.checking_len() as u64,
             num_synthesizing: self.queue.processing_len() as u64,
-        }))
+        })
     }
 
     // ---- Waiting-queue reorder ----

@@ -431,10 +431,10 @@ no backlog; aria2 pushes unbounded).
   port slot (existing entries only change the port, timers untouched);
   no extra announce cadence is introduced — the next natural announce
   cycle carries the new port.
-- Status snapshot cache: polling read faces hit a 2s TTL cache so
-  getGlobalStat never serializes O(active tasks) engine round trips
-  through the actor; any TaskNotice for the gid invalidates the entry,
-  so post-event queries always read post-event truth.
+- Detailed BT status reads share a two-second cache, invalidated by task
+  notices. Each controlled engine publishes its sampled upload/download rates
+  on the one-second tick. Global statistics read these samples directly.
+  A stopped engine or a sample more than two seconds old contributes zero.
 
 ## tests/duplicate_block.rs — cross-peer duplicate block root cause
 
@@ -1601,11 +1601,17 @@ reply and never an interruption of the other hot-changeable keys.
   pauseRequested per group over active + reserved; the force branch
   adds setForceHaltRequested(true, NONE) (skip tracker notification);
   per-group pause failures do not short-circuit; checking tasks get
-  the pause intent recorded and reserved rows persist paused. For a
-  torrent entering the paused queue, the writer must commit the pause
-  before the RPC succeeds. A failed commit leaves the task eligible for
-  retry. A bulk pause continues with the remaining tasks and reports the
-  first persistence failure.
+  the pause intent recorded. For a persisted waiting task, pause and
+  resume commit the row before updating the queue or acknowledging the
+  command. A failed write preserves the previous intent for retry. Bulk
+  commands continue with the other tasks and report the first failure.
+  New media jobs acquire their first row during resolution. A restored
+  media job updates only its lifecycle columns, retaining its download facts.
+- The BT download and seed pools carry one stop intent per activation.
+  Removal wins over restart. A pause carries the session's pause epoch,
+  so an unpause-all followed by a new pause honors the newer request at
+  teardown. Normal teardown and shutdown use the same requeue outcome
+  when persisting a stopped task.
 - MoveStorage is the implemented storage-migration extension:
   resolve the GID, adjudicate the location (waiting/active/seeding
   accept; checking/synthesis/results reject), journal the intent in
@@ -1631,8 +1637,8 @@ reply and never an interruption of the other hot-changeable keys.
   rates; getUris uses spent/remaining semantics ("used" once
   activated, "waiting" before the first run) and errors on stopped
   tasks like findGroup; getGlobalStat sums per-engine 10s sliding
-  windows plus the HTTP live rate, reading engines through the status
-  snapshot cache (invalidated by TaskNotice).
+  windows, HTTP live rates and media task rates. Reading global statistics
+  neither requests an engine status snapshot nor copies its piece bitfield.
 - changePosition validates the waiting-queue domain
   (`changeReservedGroupPosition` -1 text), reorders via
   QueueMan::move_reserved (IndexedList.h), renumbers + persists only

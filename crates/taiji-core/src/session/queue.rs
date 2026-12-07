@@ -72,78 +72,30 @@ pub(crate) enum RetireOutcome {
     RequeuedUnpauseSuperseded,
 }
 
-/// Active-task record (the request-flag projection of an aria2 active
-/// RequestGroup).
-#[derive(Debug, Clone, Default)]
-struct ActiveRecord {
-    /// Pause request sent (finalization -> requeue to front paused,
-    /// RequestGroupMan.cc).
-    pause_requested: bool,
-    /// The [`QueueMan::pause_intent_epoch`] at the moment the pause
-    /// request landed. A finalization that observes
-    /// `pause_epoch < pause_intent_epoch` carries a pause intent that a
-    /// later unpauseAll already revoked — the late landing must not
-    /// resurrect it (see [`RetireOutcome::RequeuedUnpauseSuperseded`]).
-    pause_epoch: u64,
-    /// Remove request sent (finalization -> DownloadResult; halt
-    /// clears pause — RequestGroup.cc setHaltRequested internally does
-    /// setPauseRequested(false)).
-    remove_requested: bool,
-    /// changeOption restart request (finalization -> requeue to front
-    /// and clear pause).
-    restart_requested: bool,
+/// The instruction to apply when this activation ends. Only a user pause
+/// can be revoked by a later unpause-all. A restart always requeues.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StopIntent {
+    #[default]
+    Running,
+    Pause {
+        epoch: u64,
+    },
+    Restart,
+    Remove,
 }
 
-impl ActiveRecord {
-    /// The paused value after requeueing to the front (pause -> true;
-    /// restart -> false; remove does not requeue).
-    fn requeue_paused(&self) -> Option<bool> {
-        if self.restart_requested {
-            Some(false)
-        } else if self.pause_requested && !self.remove_requested {
-            Some(true)
-        } else {
-            None
-        }
+impl StopIntent {
+    fn accepts_user_pause(self, current_epoch: u64) -> bool {
+        self == Self::Running || matches!(self, Self::Pause { epoch } if epoch < current_epoch)
     }
 }
 
-/// Seeding-residence record (the seed pool's
-/// running registry entry). The design table's `BTreeMap<Gid, ()>`
-/// sketch grows the two request flags — the same finalization-intent
-/// face [`ActiveRecord`] has for the active domain — plus the
-/// slot-release marker the forceRecheck Seeding arm needs (the graceful
-/// stop is in flight; the registry entry stays so find()/pause/remove
-/// keep working, but the slot no longer counts against the seed
-/// budget). Still a pure-data addition: no IO, no spawn, table-driven
-/// tests construct it directly.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct SeedingRecord {
-    /// Pause request sent (finalization -> requeue to front paused; the
-    /// engine stop is the token cancel, the same pause face as the
-    /// active domain's). `pause_epoch` mirrors [`ActiveRecord`]'s — the
-    /// unpauseAll supersede check is shared.
-    /// active domain).
-    pub pause_requested: bool,
-    pub pause_epoch: u64,
-    /// Remove request sent (finalization -> Removed result; halt clears
-    /// pause — the same override order as [`ActiveRecord`]).
-    pub remove_requested: bool,
-    /// Seed slot released while the entry stays registered (the
-    /// forceRecheck stop window). `seeding_len` does not count it.
-    pub slot_released: bool,
-}
-
-impl SeedingRecord {
-    /// The paused value after leaving the registry (pause -> true;
-    /// remove does not requeue — no restart face on the seed side).
-    fn requeue_paused(&self) -> Option<bool> {
-        if self.pause_requested && !self.remove_requested {
-            Some(true)
-        } else {
-            None
-        }
-    }
+struct SeedingRecord {
+    intent: StopIntent,
+    /// A recheck can release the slot before the engine's teardown arrives.
+    slot_released: bool,
 }
 
 /// Check-pool parked entry (the check pool's
@@ -177,7 +129,7 @@ pub(crate) struct ProcessingRecord {
     /// the consume requeues to the front paused).
     pub pause_requested: bool,
     /// Remove request sent (halt semantics: clears pause — the same
-    /// override order as [`ActiveRecord`]/[`SeedingRecord`]; the consume
+    /// override order as [`StopIntent`]/[`SeedingRecord`]; the consume
     /// records Removed + deletes the row).
     pub remove_requested: bool,
 }
@@ -335,7 +287,7 @@ fn move_fifo<T: FifoMember>(
 #[derive(Debug, Default)]
 pub(crate) struct QueueMan {
     reserved: VecDeque<ReservedEntry>,
-    active: BTreeMap<Gid, ActiveRecord>,
+    active: BTreeMap<Gid, StopIntent>,
     metadata_only: std::collections::HashSet<Gid>,
     pub(crate) finalizing: std::collections::HashSet<Gid>,
     /// On-disk recheck-in-flight bookkeeping: gid -> paused intent.
@@ -396,8 +348,7 @@ pub(crate) struct QueueMan {
     max_results: usize,
     num_stopped_total: u64,
     /// Monotonic generation of "revoke all in-flight pause intents".
-    /// [`ActiveRecord::pause_epoch`]/[`SeedingRecord::pause_epoch`]
-    /// snapshot this at request time; finalization compares.
+    /// A pause stores this epoch at request time for comparison during teardown.
     pause_intent_epoch: u64,
     pub(crate) startup_held: BTreeMap<Gid, bool>,
     /// `taiji.moveStorage` in-flight set: members stay in the
@@ -552,7 +503,7 @@ impl QueueMan {
 
     /// fillup (the fillRequestGroupFromReserver translation): returns
     /// the GIDs to activate this round (FIFO order) and builds their
-    /// ActiveRecords. Paused entries are skipped and re-inserted at the
+    /// running entries. Paused entries are skipped and re-inserted at the
     /// front, order preserved.
     pub(crate) fn fillup(&mut self, max_concurrent: usize) -> Vec<Gid> {
         let mut to_spawn = Vec::new();
@@ -576,7 +527,7 @@ impl QueueMan {
                 pending.push(entry);
                 continue;
             }
-            self.active.insert(entry.gid, ActiveRecord::default());
+            self.active.insert(entry.gid, StopIntent::default());
             to_spawn.push(entry.gid);
             budget -= 1;
         }
@@ -597,7 +548,7 @@ impl QueueMan {
                 && !self.moving.contains(&entry.gid)
                 && self.finalizing.contains(&entry.gid)
             {
-                self.active.insert(entry.gid, ActiveRecord::default());
+                self.active.insert(entry.gid, StopIntent::default());
                 admitted.push(entry.gid);
                 false
             } else {
@@ -617,7 +568,7 @@ impl QueueMan {
     pub(crate) fn set_moving(&mut self, ids: impl IntoIterator<Item = Gid>) {
         self.moving = ids.into_iter().collect();
     }
-    fn take_active(&mut self, gid: Gid) -> Option<ActiveRecord> {
+    fn take_active(&mut self, gid: Gid) -> Option<StopIntent> {
         self.finalizing.remove(&gid);
         self.active.remove(&gid)
     }
@@ -644,7 +595,7 @@ impl QueueMan {
                 && !self.startup_held.contains_key(&entry.gid)
                 && !self.moving.contains(&entry.gid)
             {
-                self.active.insert(entry.gid, ActiveRecord::default());
+                self.active.insert(entry.gid, StopIntent::default());
                 spawn.push(entry.gid);
                 budget -= 1;
                 false
@@ -666,21 +617,11 @@ impl QueueMan {
     /// completion — the aria2 ProcessStoppedRequestGroup DownloadResult
     /// REMOVED face).
     pub(crate) fn is_removing(&self, gid: Gid) -> bool {
-        self.active.get(&gid).is_some_and(|r| r.remove_requested)
+        self.active_intent(gid) == Some(StopIntent::Remove)
     }
 
-    /// Request-flag snapshot before retire (the dispatch basis for
-    /// finalization persistence: remove -> delete the row, pause ->
-    /// paused row, restart -> queued row, no flags natural terminal /
-    /// shutdown -> done/error/queued row).
-    pub(crate) fn active_flags(&self, gid: Gid) -> Option<(bool, bool, bool)> {
-        self.active.get(&gid).map(|rec| {
-            (
-                rec.pause_requested,
-                rec.remove_requested,
-                rec.restart_requested,
-            )
-        })
+    pub(crate) fn active_intent(&self, gid: Gid) -> Option<StopIntent> {
+        self.active.get(&gid).copied()
     }
 
     pub(crate) fn contains_active(&self, gid: Gid) -> bool {
@@ -689,109 +630,88 @@ impl QueueMan {
 
     /// A removal supersedes every pending reactivation for this download.
     pub(crate) fn request_remove(&mut self, gid: Gid) -> bool {
-        match self.active.get_mut(&gid) {
-            Some(rec) => {
-                rec.remove_requested = true;
-                rec.pause_requested = false;
-                rec.restart_requested = false;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Pause request (active face; failure = already in the pause /
-    /// remove flow — the decision source for "GID#%s cannot be paused
-    /// now", RpcMethodImpl.cc). A refused request mutates nothing: the
-    /// internal stops that borrow the pause flow (forceRecheck,
-    /// moveStorage, renameFile, option restarts) rely on it — a pause an
-    /// unpauseAll revoked stays revoked. The user-pause entries go
-    /// through [`Self::request_user_pause`].
-    pub(crate) fn request_pause(&mut self, gid: Gid) -> bool {
-        self.begin_pause(gid).is_some()
-    }
-
-    /// Stop the active engine and requeue it unpaused when teardown lands.
-    pub(crate) fn request_restart(&mut self, gid: Gid) -> bool {
-        let Some(rec) = self.begin_pause(gid) else {
+        let Some(intent) = self.active.get_mut(&gid) else {
             return false;
         };
-        rec.restart_requested = true;
+        *intent = StopIntent::Remove;
         true
     }
 
-    fn begin_pause(&mut self, gid: Gid) -> Option<&mut ActiveRecord> {
-        let rec = self.active.get_mut(&gid)?;
-        if rec.pause_requested || rec.remove_requested {
-            return None;
-        }
-        rec.pause_requested = true;
-        rec.pause_epoch = self.pause_intent_epoch;
-        Some(rec)
+    pub(crate) fn request_pause(&mut self, gid: Gid) -> bool {
+        self.stop_running(
+            gid,
+            StopIntent::Pause {
+                epoch: self.pause_intent_epoch,
+            },
+        )
     }
 
-    /// A later user pause can renew an intent revoked by unpauseAll.
-    pub(crate) fn can_request_user_pause(&self, gid: Gid) -> bool {
-        if let Some(r) = self.active.get(&gid) {
-            return !r.remove_requested
-                && (!r.pause_requested
-                    || (!r.restart_requested && r.pause_epoch < self.pause_intent_epoch));
-        }
-        self.seeding.get(&gid).is_some_and(|r| {
-            !r.remove_requested && (!r.pause_requested || r.pause_epoch < self.pause_intent_epoch)
-        })
+    pub(crate) fn request_restart(&mut self, gid: Gid) -> bool {
+        self.stop_running(gid, StopIntent::Restart)
     }
 
-    pub(crate) fn request_user_pause(&mut self, gid: Gid) -> bool {
-        if !self.can_request_user_pause(gid) {
-            return false;
-        }
-        if let Some(r) = self.active.get_mut(&gid) {
-            r.pause_requested = true;
-            r.pause_epoch = self.pause_intent_epoch;
-            return true;
-        }
-        if let Some(r) = self.seeding.get_mut(&gid) {
-            r.pause_requested = true;
-            r.pause_epoch = self.pause_intent_epoch;
+    fn stop_running(&mut self, gid: Gid, next: StopIntent) -> bool {
+        if let Some(intent @ StopIntent::Running) = self.active.get_mut(&gid) {
+            *intent = next;
             return true;
         }
         false
     }
 
+    pub(crate) fn can_request_user_pause(&self, gid: Gid) -> bool {
+        self.active_intent(gid)
+            .or_else(|| self.seeding_intent(gid))
+            .is_some_and(|intent| intent.accepts_user_pause(self.pause_intent_epoch))
+    }
+
+    pub(crate) fn request_user_pause(&mut self, gid: Gid) -> bool {
+        let Some(intent) = self
+            .active
+            .get_mut(&gid)
+            .or_else(|| self.seeding.get_mut(&gid).map(|r| &mut r.intent))
+        else {
+            return false;
+        };
+        if !intent.accepts_user_pause(self.pause_intent_epoch) {
+            return false;
+        }
+        *intent = StopIntent::Pause {
+            epoch: self.pause_intent_epoch,
+        };
+        true
+    }
+
     // ---- finalization ----
 
-    /// Detach from the active face and dispatch per the record:
-    /// pause/restart -> requeue to front (Some(paused)); otherwise ->
-    /// DownloadResult (numStoppedTotal++, table trimmed). Returns the
-    /// same as `ActiveRecord::requeue_paused`; the Result path returns
-    /// None.
     pub(crate) fn retire_active(&mut self, gid: Gid, result: DownloadResultEntry) -> RetireOutcome {
-        let Some(rec) = self.take_active(gid) else {
+        let Some(intent) = self.take_active(gid) else {
             return RetireOutcome::Result;
         };
-        // unpauseAll supersede check: the pause request predates the
-        // latest unpauseAll, so the intent it carries was already
-        // revoked — land unpaused (never resurrect the cleared flag).
-        if rec.pause_requested
-            && !rec.remove_requested
-            && !rec.restart_requested
-            && rec.pause_epoch < self.pause_intent_epoch
-        {
-            self.reserved
-                .push_front(ReservedEntry { gid, paused: false });
-            return RetireOutcome::RequeuedUnpauseSuperseded;
-        }
-        match rec.requeue_paused() {
-            Some(paused) => {
-                self.reserved.push_front(ReservedEntry { gid, paused });
-                RetireOutcome::Requeued { paused }
+        self.retire_intent(gid, intent, result)
+    }
+
+    fn retire_intent(
+        &mut self,
+        gid: Gid,
+        intent: StopIntent,
+        result: DownloadResultEntry,
+    ) -> RetireOutcome {
+        let outcome = match intent {
+            StopIntent::Pause { epoch } if epoch < self.pause_intent_epoch => {
+                RetireOutcome::RequeuedUnpauseSuperseded
             }
-            None => {
+            StopIntent::Pause { .. } => RetireOutcome::Requeued { paused: true },
+            StopIntent::Restart => RetireOutcome::Requeued { paused: false },
+            StopIntent::Running | StopIntent::Remove => {
                 self.record_result(result);
-                RetireOutcome::Result
+                return RetireOutcome::Result;
             }
-        }
+        };
+        self.reserved.push_front(ReservedEntry {
+            gid,
+            paused: matches!(outcome, RetireOutcome::Requeued { paused: true }),
+        });
+        outcome
     }
 
     /// Detach from the active face with neither requeue nor result
@@ -849,12 +769,7 @@ impl QueueMan {
     /// extended value, aligned with the row state); proc_wait =
     /// `waiting` (the gate hang is an in-task phase — no extension).
     pub(crate) fn waiting_snapshot(&self) -> Vec<WaitingMember> {
-        let mut out = Vec::with_capacity(
-            self.reserved.len()
-                + self.check_pending.len()
-                + self.seed_wait.len()
-                + self.proc_wait.len(),
-        );
+        let mut out = Vec::with_capacity(self.waiting_len());
         for e in &self.reserved {
             out.push(WaitingMember {
                 gid: e.gid,
@@ -884,6 +799,10 @@ impl QueueMan {
             });
         }
         out
+    }
+
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.reserved.len() + self.check_pending.len() + self.seed_wait.len() + self.proc_wait.len()
     }
 
     /// Active GID snapshot (tellActive; BTreeMap order = GID order, not
@@ -1025,7 +944,7 @@ impl QueueMan {
     /// download slot is released the moment the record moves; the
     /// engine handle/token/state cache stay in `running` untouched
     /// (pure queue accounting). The request flags carry from the
-    /// [`ActiveRecord`] into the [`SeedingRecord`] (the
+    /// [`StopIntent`] into the [`SeedingRecord`] (the
     /// `begin_synthesis_park` alignment): a pause/remove
     /// racing the transfer keeps its halt semantics at the Ended
     /// consume — pre-fix the default record silently dropped the
@@ -1041,9 +960,7 @@ impl QueueMan {
         self.seeding.insert(
             gid,
             SeedingRecord {
-                pause_requested: rec.pause_requested,
-                pause_epoch: rec.pause_epoch,
-                remove_requested: rec.remove_requested,
+                intent: rec,
                 slot_released: false,
             },
         );
@@ -1053,22 +970,15 @@ impl QueueMan {
     /// Reuse the normal active teardown for an engine whose selection reopened.
     /// The temporary active record is retired before another budget decision.
     pub(crate) fn prepare_download_restart(&mut self, gid: Gid) {
+        self.transfer_seed_intent_to_active(gid);
+        self.request_restart(gid);
+    }
+
+    /// Route a stopping seed through the download teardown without admitting
+    /// another task or changing the user's instruction.
+    pub(crate) fn transfer_seed_intent_to_active(&mut self, gid: Gid) {
         if let Some(seed) = self.seeding.remove(&gid) {
-            self.active.insert(
-                gid,
-                ActiveRecord {
-                    pause_requested: seed.pause_requested,
-                    pause_epoch: seed.pause_epoch,
-                    remove_requested: seed.remove_requested,
-                    restart_requested: false,
-                },
-            );
-        }
-        if let Some(record) = self.active.get_mut(&gid)
-            && !record.pause_requested
-            && !record.remove_requested
-        {
-            record.restart_requested = true;
+            self.active.insert(gid, seed.intent);
         }
     }
 
@@ -1104,40 +1014,28 @@ impl QueueMan {
         self.seeding.values().filter(|r| !r.slot_released).count()
     }
 
-    /// Request-flag snapshot before the seeding retire (the seed-domain
-    /// twin of `active_flags`): (pause, remove).
-    pub(crate) fn seeding_flags(&self, gid: Gid) -> Option<(bool, bool)> {
-        self.seeding
-            .get(&gid)
-            .map(|r| (r.pause_requested, r.remove_requested))
+    pub(crate) fn seeding_intent(&self, gid: Gid) -> Option<StopIntent> {
+        self.seeding.get(&gid).map(|record| record.intent)
     }
 
-    /// Pause request (the seeding-residence face of `request_pause`:
-    /// failure = already in the pause/remove flow). A refused request
-    /// mutates nothing, the same as [`Self::request_pause`]; the
-    /// user-pause entry goes through [`Self::request_user_pause`].
     pub(crate) fn request_seed_pause(&mut self, gid: Gid) -> bool {
-        match self.seeding.get_mut(&gid) {
-            Some(rec) if !rec.pause_requested && !rec.remove_requested => {
-                rec.pause_requested = true;
-                rec.pause_epoch = self.pause_intent_epoch;
-                true
-            }
-            _ => false,
+        if let Some(record) = self.seeding.get_mut(&gid)
+            && record.intent == StopIntent::Running
+        {
+            record.intent = StopIntent::Pause {
+                epoch: self.pause_intent_epoch,
+            };
+            return true;
         }
+        false
     }
 
-    /// Remove request (halt semantics: clears pause — the same override
-    /// order as [`ActiveRecord`]).
     pub(crate) fn request_seed_remove(&mut self, gid: Gid) -> bool {
-        match self.seeding.get_mut(&gid) {
-            Some(rec) => {
-                rec.remove_requested = true;
-                rec.pause_requested = false;
-                true
-            }
-            None => false,
-        }
+        let Some(record) = self.seeding.get_mut(&gid) else {
+            return false;
+        };
+        record.intent = StopIntent::Remove;
+        true
     }
 
     /// Release the seed slot while the registry entry stays (the
@@ -1220,8 +1118,8 @@ impl QueueMan {
         if !self.proc_wait.iter().any(|p| p.gid == gid) {
             self.proc_wait.push_back(SynthesisPark {
                 gid,
-                pause_requested: rec.pause_requested,
-                remove_requested: rec.remove_requested,
+                pause_requested: matches!(rec, StopIntent::Pause { .. } | StopIntent::Restart),
+                remove_requested: rec == StopIntent::Remove,
             });
         }
         true
@@ -1294,9 +1192,7 @@ impl QueueMan {
         self.processing.contains_key(&gid) || self.proc_wait.iter().any(|p| p.gid == gid)
     }
 
-    /// Request-flag snapshot across both synthesis faces (the
-    /// synthesis-domain twin of `active_flags`/`seeding_flags`:
-    /// (pause, remove)) — the Ended consume's dispatch basis.
+    /// Pause and remove requests across both synthesis queues.
     pub(crate) fn synthesis_flags(&self, gid: Gid) -> Option<(bool, bool)> {
         if let Some(rec) = self.processing.get(&gid) {
             return Some((rec.pause_requested, rec.remove_requested));
@@ -1400,26 +1296,7 @@ impl QueueMan {
         let Some(rec) = self.seeding.remove(&gid) else {
             return RetireOutcome::Result;
         };
-        // The same supersede check as retire_active (the seed-domain
-        // twin; begin_seeding carried the epoch across the transfer).
-        // No restart face on the seeding record (the dispatch below
-        // documents that arm as unreachable).
-        if rec.pause_requested && !rec.remove_requested && rec.pause_epoch < self.pause_intent_epoch
-        {
-            self.reserved
-                .push_front(ReservedEntry { gid, paused: false });
-            return RetireOutcome::RequeuedUnpauseSuperseded;
-        }
-        match rec.requeue_paused() {
-            Some(paused) => {
-                self.reserved.push_front(ReservedEntry { gid, paused });
-                RetireOutcome::Requeued { paused }
-            }
-            None => {
-                self.record_result(result);
-                RetireOutcome::Result
-            }
-        }
+        self.retire_intent(gid, rec.intent, result)
     }
 
     /// GID expansion set (the expandUnique candidate set: active ∪
@@ -1903,7 +1780,7 @@ mod tests {
         // active remove (pause was set before -> cleared by halt).
         assert!(q.request_pause(g(1)));
         assert!(q.request_remove(g(1)));
-        assert_eq!(q.active_flags(g(1)), Some((false, true, false)));
+        assert_eq!(q.active_intent(g(1)), Some(StopIntent::Remove));
         assert_eq!(
             q.retire_active(g(1), {
                 let mut e = done(g(1));
@@ -2322,8 +2199,8 @@ mod tests {
         assert!(q.request_remove(g(1)));
         assert!(q.begin_seeding(g(1)));
         assert_eq!(
-            q.seeding_flags(g(1)),
-            Some((false, true)),
+            q.seeding_intent(g(1)),
+            Some(StopIntent::Remove),
             "the remove flag rides the transfer"
         );
         // Ended dispatch per the carried flags: remove → no requeue
@@ -2339,8 +2216,10 @@ mod tests {
         assert!(q.request_pause(g(2)));
         assert!(q.begin_seeding(g(2)));
         assert_eq!(
-            q.seeding_flags(g(2)),
-            Some((true, false)),
+            q.seeding_intent(g(2)),
+            Some(StopIntent::Pause {
+                epoch: q.pause_intent_epoch
+            }),
             "the pause flag rides the transfer"
         );
         assert_eq!(

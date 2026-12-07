@@ -74,7 +74,7 @@ use super::options::{
 use super::persist::{
     PersistedTaskConfig, SessionExportEntry, derive_name, file_rows, serialize_export,
 };
-use super::queue::{Location, QueueMan, ReservedEntry, WaitingSegment};
+use super::queue::{Location, QueueMan, ReservedEntry, StopIntent, WaitingSegment};
 use super::view::{
     BanEntryView, BanSource, BittorrentView, DownloadResultEntry, FileEntryView, GidResolveError,
     GlobalStatView, HttpSourceState, PeerCryptoKind, PeerEntryView, PeerTransportKind,
@@ -96,25 +96,8 @@ const NAT_SHUTDOWN_BUDGET: Duration = Duration::from_millis(250);
 /// tasks are bounded by the queue; 64 is ample and bounded.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
 
-/// BT engine status snapshot cache TTL. The trade-off: polling read faces
-/// (getGlobalStat aggregation / tellStatus·tellActive live views / periodic
-/// summaries) hit the cache within the TTL and lag by at most one sampling
-/// period — in exchange the control face is never dragged down by the data
-/// face (each query_status must queue through the engine's bounded command
-/// channel plus a oneshot round trip; getGlobalStat awaiting engine by
-/// engine inside the single-threaded actor would block the command face for
-/// O(active task count) engine round trips). The lag is compensated by
-/// invalidation: any TaskNotice for that gid (teardown / recheck / upgrade
-/// / BtComplete completion-flips-to-seeding, the run event arm) drops the
-/// entry on arrival — a post-event query always reads post-event truth; a
-/// BT download completing is not task teardown (the task stays resident
-/// seeding, `Ended` does not arrive), so the completion event must enqueue
-/// its own invalidation ([`TaskNotice::SeedingStarted`]), otherwise the first
-/// post-completion query hits the pre-completion sample (a 0-byte snapshot
-/// — the completion event already sent while the byte face lagged, a
-/// self-contradictory reading). Entries die with `running` removal at task
-/// end/removal. Detail queries like getPeers/getServers do not use this
-/// cache (they read current state directly).
+/// Freshness of detailed BT status reads. Task notices invalidate the cache
+/// immediately, including the transition into seeding.
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// In-flight hot-push snapshot entry: (gid, engine handle, currently
@@ -3017,17 +3000,7 @@ impl SessionActor {
         }
     }
 
-    /// BT engine status snapshot read seam (cache-first, behavior
-    /// unchanged; shared by get_global_stat aggregation and
-    /// live_status_view — zero engine round trips on the query face, the
-    /// control face never dragged by the data face; the TTL and
-    /// invalidation trade-offs live under [`STATUS_CACHE_TTL`]). A cache
-    /// present with age ≤ TTL → return the cached snapshot directly;
-    /// otherwise take the existing oneshot `query_status` and refresh the
-    /// cache and sample time. Engine absent (magnet metadata phase / HTTP
-    /// task) = None; engine dead (SessionClosed) = None without writing
-    /// the cache — the caller falls back to the basic view / skips
-    /// aggregation, the same shape as the existing failure face.
+    /// Detailed status reads share a snapshot until its TTL or the next task notice.
     async fn engine_status_cached(&mut self, gid: Gid) -> Option<EngineStatusSnapshot> {
         if let Some(c) = self
             .running
@@ -3117,6 +3090,7 @@ mod persist;
 /// progress-preserving; the moveStorage journal + quiesce discipline
 /// applied to a single file's path).
 mod rename_file;
+mod reserved_pause;
 mod seed_transition;
 /// Periodic task summary log (the `--summary-interval` feed; pub(crate)
 /// so the `taiji http` / bare-run doc face can reference the summary

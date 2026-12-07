@@ -221,6 +221,7 @@ impl SessionActor {
                     self.jobs.insert(
                         gid,
                         Job::Torrent(Box::new(TorrentJob {
+                            reopened_progress: None,
                             selection_info: None,
                             metainfo: Arc::clone(&meta),
                             tiers,
@@ -924,7 +925,8 @@ impl SessionActor {
                 break;
             }
             match tokio::time::timeout_at(deadline, self.event_rx.recv()).await {
-                Ok(Some(TaskNotice::Ended { gid, outcome })) => {
+                Ok(Some(TaskNotice::Ended { gid, mut outcome })) => {
+                    self.prepare_reopened_selection(gid, &mut outcome);
                     // Seed-pool bookkeeping first: a
                     // seeding resident / budget-parked stop landing inside
                     // the shutdown window keeps its 'seeding' row (the
@@ -1097,7 +1099,12 @@ impl SessionActor {
             // flush below carries it out.
             return true;
         }
-        if self.seed_wait_deferred.remove(&gid) {
+        if self.seed_wait_deferred.remove(&gid)
+            && !self
+                .queue
+                .active_flags(gid)
+                .is_some_and(|(pause, remove, _)| pause || remove)
+        {
             // Budget-park stop landing inside the window: park without
             // results; a user pause/remove flag already ran its face
             // through the normal drain paths.

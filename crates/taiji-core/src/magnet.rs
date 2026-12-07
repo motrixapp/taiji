@@ -2199,7 +2199,7 @@ async fn finalize(
     transit(
         &mut state,
         match end {
-            EngineEnd::Cancelled => TorrentState::Stopping,
+            EngineEnd::Cancelled | EngineEnd::SelectionReopened(_) => TorrentState::Stopping,
             EngineEnd::Failed(_) => TorrentState::Error,
             EngineEnd::Completed | EngineEnd::SeedStopped | EngineEnd::Detached => {
                 TorrentState::Done

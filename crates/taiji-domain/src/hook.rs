@@ -270,13 +270,8 @@ pub struct HookRunner {
     /// [`crate::recovery::RecoveryNotice`], stamped by the session-side
     /// closure into the extension event bus).
     recovery_notify: Option<Arc<dyn Fn(crate::recovery::RecoveryNotice) + Send + Sync>>,
-    /// Seeding relay slot (optional; mounted via `with_seeding_notify`).
-    /// The engine's return seam for a download that starts already
-    /// complete and enters seeding without a completion edge (a restart,
-    /// or an activation whose selection is already on disk): a pure
-    /// notification — it triggers no user hook command and publishes no
-    /// event (not hook semantics, like the recovery relay); the
-    /// session-side closure routes the pool transfer.
+    /// Internal pool transfer on fresh completion or restored seeding.
+    /// The user-facing BT completion event is emitted only on a fresh edge.
     seeding_notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -347,10 +342,8 @@ impl HookRunner {
         self
     }
 
-    /// Seeding relay: the engine entered seeding on a download that was
-    /// already complete when it started — no completion edge, so
-    /// [`HookRunner::fire`] stays out of it. With no relay mounted =
-    /// no-op (CLI direct runs / test assemblies).
+    /// Report seeding residency, including when activation restored a
+    /// complete selection. Only a new completion also fires the BT hook.
     pub fn notify_seeding_started(&self) {
         if let Some(notify) = &self.seeding_notify {
             notify();

@@ -722,26 +722,33 @@ impl QueueMan {
         }
     }
 
-    /// The pause / pauseAll entry's form of [`Self::request_pause`].
-    /// Differs in one case only: a pending pause intent that an
-    /// unpauseAll already revoked (`pause_epoch` behind the current
-    /// [`QueueMan::pause_intent_epoch`]) is not a running pause — its
-    /// landing would requeue unpaused. The user's new pause clears it
-    /// and the plain request decides again, so `pause → unpauseAll →
-    /// pause` inside one teardown window lands paused (the user's last
-    /// command) instead of unpaused. Before, the repeat was refused as
-    /// "already pausing" and the revoked intent stayed on the record:
-    /// pauseAll swallows refusals, and the task landed unpaused.
-    pub(crate) fn request_user_pause(&mut self, gid: Gid) -> bool {
-        if let Some(rec) = self.active.get_mut(&gid)
-            && rec.pause_requested
-            && !rec.remove_requested
-            && !rec.restart_requested
-            && rec.pause_epoch < self.pause_intent_epoch
-        {
-            rec.pause_requested = false;
+    /// A later user pause can renew an intent revoked by unpauseAll.
+    pub(crate) fn can_request_user_pause(&self, gid: Gid) -> bool {
+        if let Some(r) = self.active.get(&gid) {
+            return !r.remove_requested
+                && (!r.pause_requested
+                    || (!r.restart_requested && r.pause_epoch < self.pause_intent_epoch));
         }
-        self.request_pause(gid)
+        self.seeding.get(&gid).is_some_and(|r| {
+            !r.remove_requested && (!r.pause_requested || r.pause_epoch < self.pause_intent_epoch)
+        })
+    }
+
+    pub(crate) fn request_user_pause(&mut self, gid: Gid) -> bool {
+        if !self.can_request_user_pause(gid) {
+            return false;
+        }
+        if let Some(r) = self.active.get_mut(&gid) {
+            r.pause_requested = true;
+            r.pause_epoch = self.pause_intent_epoch;
+            return true;
+        }
+        if let Some(r) = self.seeding.get_mut(&gid) {
+            r.pause_requested = true;
+            r.pause_epoch = self.pause_intent_epoch;
+            return true;
+        }
+        false
     }
 
     // ---- finalization ----
@@ -1035,6 +1042,28 @@ impl QueueMan {
         true
     }
 
+    /// Reuse the normal active teardown for an engine whose selection reopened.
+    /// The temporary active record is retired before another budget decision.
+    pub(crate) fn prepare_download_restart(&mut self, gid: Gid) {
+        if let Some(seed) = self.seeding.remove(&gid) {
+            self.active.insert(
+                gid,
+                ActiveRecord {
+                    pause_requested: seed.pause_requested,
+                    pause_epoch: seed.pause_epoch,
+                    remove_requested: seed.remove_requested,
+                    restart_requested: false,
+                },
+            );
+        }
+        if let Some(record) = self.active.get_mut(&gid)
+            && !record.pause_requested
+            && !record.remove_requested
+        {
+            record.restart_requested = true;
+        }
+    }
+
     /// Direct seeding registration (seed_wait promotion / restart
     /// routing): enters the registry without passing through active —
     /// the seed-side activation path (engine assembly with the complete
@@ -1078,7 +1107,7 @@ impl QueueMan {
     /// Pause request (the seeding-residence face of `request_pause`:
     /// failure = already in the pause/remove flow). A refused request
     /// mutates nothing, the same as [`Self::request_pause`]; the
-    /// user-pause entry goes through [`Self::request_user_seed_pause`].
+    /// user-pause entry goes through [`Self::request_user_pause`].
     pub(crate) fn request_seed_pause(&mut self, gid: Gid) -> bool {
         match self.seeding.get_mut(&gid) {
             Some(rec) if !rec.pause_requested && !rec.remove_requested => {
@@ -1088,21 +1117,6 @@ impl QueueMan {
             }
             _ => false,
         }
-    }
-
-    /// The pause entry's form of [`Self::request_seed_pause`] — the
-    /// seeding face of [`Self::request_user_pause`] (same single
-    /// difference: a pause intent an unpauseAll already revoked is not a
-    /// running pause).
-    pub(crate) fn request_user_seed_pause(&mut self, gid: Gid) -> bool {
-        if let Some(rec) = self.seeding.get_mut(&gid)
-            && rec.pause_requested
-            && !rec.remove_requested
-            && rec.pause_epoch < self.pause_intent_epoch
-        {
-            rec.pause_requested = false;
-        }
-        self.request_seed_pause(gid)
     }
 
     /// Remove request (halt semantics: clears pause — the same override
@@ -1566,8 +1580,30 @@ mod tests {
         }
     }
 
-    /// Table-driven: fillup up to max-concurrent, FIFO order, excess
-    /// stays queued.
+    #[test]
+    fn reopened_seed_respects_pause_remove_and_revocation() {
+        let mut q = QueueMan::new();
+        for id in 1..=4 {
+            q.insert_seeding(g(id));
+        }
+        assert!(q.request_user_pause(g(3)));
+        q.bump_pause_epoch();
+        assert!(q.request_user_pause(g(2)));
+        assert!(q.request_seed_remove(g(4)));
+        for (id, expected) in [
+            (1, RetireOutcome::Requeued { paused: false }),
+            (2, RetireOutcome::Requeued { paused: true }),
+            (3, RetireOutcome::RequeuedUnpauseSuperseded),
+            (4, RetireOutcome::Result),
+        ] {
+            q.prepare_download_restart(g(id));
+            assert_eq!(q.retire_active(g(id), done(g(id))), expected);
+        }
+        assert_eq!(q.active_len(), 0);
+        assert_eq!(q.seeding_len(), 0);
+    }
+
+    /// Table-driven: fillup up to max-concurrent, FIFO order, excess stays queued.
     #[test]
     fn fillup_activates_up_to_max_concurrent_in_fifo_order() {
         let mut q = QueueMan::new();
@@ -1683,9 +1719,9 @@ mod tests {
         );
 
         // Seeding face: the same renewal.
-        assert!(q.request_user_seed_pause(g(3)), "the first pause request");
+        assert!(q.request_user_pause(g(3)), "the first pause request");
         q.bump_pause_epoch();
-        assert!(q.request_user_seed_pause(g(3)));
+        assert!(q.request_user_pause(g(3)));
         assert_eq!(
             q.retire_seeding(g(3), done(g(3))),
             RetireOutcome::Requeued { paused: true },
@@ -1731,7 +1767,7 @@ mod tests {
             "the refused request must not renew the revoked pause"
         );
 
-        assert!(q.request_user_seed_pause(g(2)), "the user's pause");
+        assert!(q.request_user_pause(g(2)), "the user's pause");
         q.bump_pause_epoch();
         assert!(!q.request_seed_pause(g(2)));
         assert_eq!(

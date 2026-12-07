@@ -109,7 +109,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 64;
 /// entry on arrival — a post-event query always reads post-event truth; a
 /// BT download completing is not task teardown (the task stays resident
 /// seeding, `Ended` does not arrive), so the completion event must enqueue
-/// its own invalidation ([`TaskNotice::StatusDirty`]), otherwise the first
+/// its own invalidation ([`TaskNotice::SeedingStarted`]), otherwise the first
 /// post-completion query hits the pre-completion sample (a 0-byte snapshot
 /// — the completion event already sent while the byte face lagged, a
 /// self-contradictory reading). Entries die with `running` removal at task
@@ -1685,6 +1685,9 @@ fn validate_checksum_value(v: &str) -> Result<(), SessionError> {
 }
 
 struct TorrentJob {
+    /// Written pieces handed over by a reopened seed in a session without
+    /// SQLite. The destination guards against a subsequent dir-only change.
+    reopened_progress: Option<(PathBuf, crate::engine::PresetProgress)>,
     /// Original info already admitted by a live magnet selection phase.
     /// Restored jobs use the validated raw-row read path instead.
     selection_info: Option<Arc<Metainfo>>,
@@ -1876,34 +1879,10 @@ enum TaskNotice {
         gid: Gid,
         outcome: Box<Result<crate::session::recheck::RecheckOutcome, String>>,
     },
-    /// Engine-face status transition signal (at BtComplete's
-    /// completion-flips-to-seeding moment; enqueued synchronously by the
-    /// engine thread's hook relay closure — the tasks.rs notify face). A
-    /// BT download completing is not task teardown: the task stays
-    /// resident seeding, `Ended` does not arrive, so the status snapshot
-    /// cache must be dropped by this signal (the run event arm) —
-    /// otherwise the first post-completion poll hits the pre-completion
-    /// sample (a 0-byte snapshot, violating [`STATUS_CACHE_TTL`]'s
-    /// "post-event queries read post-event truth" invariant). The payload
-    /// is only the gid: no teardown semantics, `running` is not removed.
-    StatusDirty {
-        gid: Gid,
-    },
-    /// Completion flipped to seeding (the seed-pool
-    /// transfer trigger): enqueued at the same hook-relay point as
-    /// [`TaskNotice::StatusDirty`] (the engine thread's synchronous
-    /// BtComplete notify closure; zero new channel — the frozen engine
-    /// protocol face's net addition is this one notice over the existing
-    /// relay). The actor arm moves the gid active → seeding (queue
-    /// accounting only; `running` keeps the engine/token/cache) and
-    /// releases the download slot immediately. Idempotent by
-    /// construction (`QueueMan::begin_seeding` only transfers a current
-    /// active resident): a duplicate arrival — or the
-    /// seed-after-complete=false race where `Ended` lands first and the
-    /// task already finalized — is a silent no-op, both orders reaching
-    /// the same Complete + results terminal (§4.1.6).
+    /// One transfer per BT activation. Receipt also expires the status cache.
     SeedingStarted {
         gid: Gid,
+        activation: CancellationToken,
     },
     /// Media task reached the Downloading → Processing synthesis
     /// boundary (the synthesis-pool transfer trigger):
@@ -1954,8 +1933,7 @@ impl TaskNotice {
             | TaskNotice::Ended { gid, .. }
             | TaskNotice::MagnetUpgraded { gid, .. }
             | TaskNotice::RecheckDone { gid, .. }
-            | TaskNotice::StatusDirty { gid }
-            | TaskNotice::SeedingStarted { gid }
+            | TaskNotice::SeedingStarted { gid, .. }
             | TaskNotice::SynthesisGate { gid }
             | TaskNotice::MoveDone { gid, .. }
             | TaskNotice::RenameDone { gid, .. } => *gid,
@@ -2166,6 +2144,9 @@ pub struct SessionActor {
 
 /// SessionActor control handle: held by the RPC layer / CLI.
 pub struct SessionHandle {
+    /// Internal channel for deterministic backpressure and stale-receipt tests.
+    #[cfg(test)]
+    notices: mpsc::Sender<TaskNotice>,
     cmd_tx: mpsc::Sender<(SessionEnvelope, Instant)>,
     events: broadcast::Sender<SessionEvent>,
     /// Recovery extension event bus (taiji.*; the same topology as the
@@ -2311,6 +2292,8 @@ impl SessionActor {
         // on the caller.
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (events, event_rx) = mpsc::channel::<TaskNotice>(EVENT_CHANNEL_CAPACITY);
+        #[cfg(test)]
+        let notices = events.clone();
         // Six-event bus: broadcast sends synchronously without blocking
         // (full = slow subscribers lag).
         let (bus, _) = tokio::sync::broadcast::channel(EVENT_BUS_CAPACITY);
@@ -2417,6 +2400,8 @@ impl SessionActor {
         });
         (
             SessionHandle {
+                #[cfg(test)]
+                notices,
                 cmd_tx,
                 events: bus,
                 recovery_bus,
@@ -2727,6 +2712,11 @@ impl SessionActor {
             // stale readings (test timing determinism also
             // rides on this). Entries die with `running`
             // removal at task end/removal.
+                                   if let TaskNotice::SeedingStarted { gid, activation } = &notice
+                                       && (activation.is_cancelled() ||
+                                           !self.running.get(gid).is_some_and(|t| t.token == *activation)) {
+                                       continue;
+                                   }
                                    if let Some(t) = self.running.get_mut(&notice.gid()) {
                                        t.backend.expire_status_cache();
                                    }
@@ -2743,16 +2733,7 @@ impl SessionActor {
                                        TaskNotice::RecheckDone { gid, outcome } => {
                                            self.finish_recheck(gid, *outcome).await;
                                        }
-                                       TaskNotice::StatusDirty { .. } => {
-            // Invalidation was already done by the
-            // generic arm above (StatusDirty's sole
-            // purpose is to trigger it) — no further
-            // action.
-                                       }
-                                       TaskNotice::SeedingStarted { gid } => {
-            // Seed-pool transfer:
-            // active → seeding, download slot released
-            // and backfilled in the same tick.
+                                       TaskNotice::SeedingStarted { gid, .. } => {
                                            self.on_seeding_started(gid).await;
                                        }
                                        TaskNotice::MoveDone { gid, result } => {
@@ -3136,6 +3117,7 @@ mod persist;
 /// progress-preserving; the moveStorage journal + quiesce discipline
 /// applied to a single file's path).
 mod rename_file;
+mod seed_transition;
 /// Periodic task summary log (the `--summary-interval` feed; pub(crate)
 /// so the `taiji http` / bare-run doc face can reference the summary
 /// format from the same source — a format golden test lives in the

@@ -234,6 +234,18 @@ impl FilePolicy {
         })
     }
 
+    /// A parked seed has no live engine to measure a new selection. If it
+    /// grows, admit it through the download queue so the engine can measure it.
+    pub(super) fn adds_files_to(&self, old: &Self) -> bool {
+        let Some(previous) = old.selected_files.as_deref() else {
+            return false;
+        };
+        match self.selected_files.as_deref() {
+            None => previous.len() < self.real_count as usize,
+            Some(next) => next.iter().any(|i| previous.binary_search(i).is_err()),
+        }
+    }
+
     /// 导出持久化/镜像所需的 `selected_files`。
     pub(super) fn selected_files(&self) -> Option<Vec<u32>> {
         self.selected_files.clone()

@@ -145,11 +145,7 @@ pub(super) fn check_resume_complete(
 /// Two roads reach it, and both guard on `!state.completed` so that the
 /// transition runs on the edge only: the last written piece
 /// ([`handle_store_progress`]) and a selection change that leaves
-/// nothing to download ([`handle_engine_command`]) — skipping the last
-/// unfinished file completes the task exactly like writing it. Without
-/// the guard here the resume branch at the loop top would enter seeding
-/// silently: the session learns of a completion only through the
-/// trigger, so the task would sit in the download pool for good.
+/// nothing to download ([`handle_engine_command`]).
 fn complete_download(
     state: &mut EngineLoop,
     seed: &SeedPolicy,
@@ -217,6 +213,9 @@ fn complete_download(
         },
         DownloadPhase::Finished,
     );
+    if let Some(hook) = hook {
+        hook.notify_seeding_started();
+    }
     if state.detached {
         info!(target: "taiji::core::engine",
             "task marked seed-only (bt-detach-seed-only)");
@@ -224,13 +223,10 @@ fn complete_download(
     ControlFlow::Continue(())
 }
 
-/// What a file selection change means for completion. A selection that
-/// still has something to download reopens the task (`completed` is only
-/// ever true while everything selected is written — the selection change
-/// is the one thing that can take a completed face back). A selection
-/// that is already complete is a completion edge
-/// ([`complete_download`]) — on the edge only: narrowing an already
-/// completed task again changes nothing.
+/// A completed selection gaining a missing piece must yield its seed slot
+/// before downloading again. The session retires this activation and admits
+/// the new selection through the normal download queue. Repeated complete
+/// selections do not produce another completion event.
 #[expect(
     clippy::too_many_arguments,
     reason = "carries the completion-transition inputs of the command arm"
@@ -245,11 +241,17 @@ fn selection_applied(
     dest: &Path,
     piece_len: u32,
 ) -> ControlFlow<EngineEnd, ()> {
-    if !all_done {
-        state.completed = false;
-        ControlFlow::Continue(())
-    } else if !state.completed {
-        complete_download(
+    match (state.completed, all_done) {
+        (true, false) => {
+            let resume = state.persist_shared.is_none().then(|| {
+                (
+                    dest.to_path_buf(),
+                    crate::progress::written_progress(&state.faces),
+                )
+            });
+            ControlFlow::Break(EngineEnd::SelectionReopened(resume))
+        }
+        (false, true) => complete_download(
             state,
             seed,
             hook,
@@ -257,9 +259,8 @@ fn selection_applied(
             layout,
             dest,
             piece_len,
-        )
-    } else {
-        ControlFlow::Continue(())
+        ),
+        _ => ControlFlow::Continue(()),
     }
 }
 

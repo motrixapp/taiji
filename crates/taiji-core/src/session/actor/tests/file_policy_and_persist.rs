@@ -1422,6 +1422,7 @@ async fn skipping_the_last_unfinished_file_completes_the_task() {
         SessionOptions {
             global: GlobalOptions {
                 dir: dir.clone(),
+                max_concurrent_downloads: 1,
                 enable_dht: false,
                 enable_dht6: false,
                 ..Default::default()
@@ -1464,16 +1465,28 @@ async fn skipping_the_last_unfinished_file_completes_the_task() {
     })
     .await;
 
+    // Reserve the entire real notice queue. A synchronous engine callback
+    // must return its command reply before the actor can drain any notices.
+    let held = ok(
+        handle.notices.reserve_many(EVENT_CHANNEL_CAPACITY).await,
+        "fill notices",
+    );
     // Skip c: the selected set (a, b) is already complete.
     ok(
-        call(
-            &handle,
-            SessionCommand::SetFilePriority {
-                gid: gid_hex.clone(),
-                pairs: vec![(3, -1)],
-            },
-        )
-        .await,
+        ok(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                call(
+                    &handle,
+                    SessionCommand::SetFilePriority {
+                        gid: gid_hex.clone(),
+                        pairs: vec![(3, -1)],
+                    },
+                ),
+            )
+            .await,
+            "engine reply while the session queue is full",
+        ),
         "setFilePriority([(3, -1)])",
     );
 
@@ -1486,6 +1499,8 @@ async fn skipping_the_last_unfinished_file_completes_the_task() {
         1,
         "the completion edge notifies the session exactly once: {kinds:?}"
     );
+    assert_eq!(num_active(&handle).await, 1);
+    drop(held);
     // The session followed: seeding residence (tellActive-visible, the
     // download slot released) and the seeding row.
     wait_until(async || {
@@ -1544,6 +1559,83 @@ async fn skipping_the_last_unfinished_file_completes_the_task() {
         !kinds.contains(&EventKind::BtComplete),
         "a resume must not fire the completion trigger: {kinds:?}"
     );
+
+    // Reopen the selection while the only download slot belongs to another
+    // task. The seed must drain and wait, then resume its written pieces.
+    let other = build_v2_torrent_named(&vec![0x33; 128 * 1024], &dead_tracker(), "other.bin");
+    let other_gid = gid_of(&call(&handle, torrent_cmd(other, &dir)).await);
+    wait_until(async || num_active(&handle).await == 1).await;
+    ok(
+        call(
+            &handle,
+            SessionCommand::SetFilePriority {
+                gid: gid_hex.clone(),
+                pairs: vec![(3, 0)],
+            },
+        )
+        .await,
+        "reselect missing c",
+    );
+    wait_until(async || {
+        let stats = global_stat(&handle).await;
+        stats.num_active == 1
+            && stats.num_seeding == 0
+            && tell_status_status(&handle, gid).await == StatusKind::Waiting
+            && read_row_state(&db, &gid_hex) == "queued"
+    })
+    .await;
+    ok(
+        call(
+            &handle,
+            SessionCommand::Pause {
+                gid: other_gid.to_string(),
+            },
+        )
+        .await,
+        "free download slot",
+    );
+    wait_until(async || {
+        tell_status_status(&handle, gid).await == StatusKind::Active
+            && read_row_state(&db, &gid_hex) == "downloading"
+    })
+    .await;
+    // A delayed notification from a different activation of this same GID
+    // must not transfer the replacement engine. Reserving every permit after
+    // the send ensures the actor dequeues it before we read the counters.
+    assert!(
+        handle
+            .notices
+            .send(TaskNotice::SeedingStarted {
+                gid,
+                activation: CancellationToken::new()
+            })
+            .await
+            .is_ok()
+    );
+    drop(ok(
+        handle.notices.reserve_many(EVENT_CHANNEL_CAPACITY).await,
+        "notice dequeued",
+    ));
+    assert_eq!(global_stat(&handle).await.num_seeding, 0);
+    let files = files_of(
+        &call(
+            &handle,
+            SessionCommand::GetFiles {
+                gid: gid_hex.clone(),
+            },
+        )
+        .await,
+    );
+    assert!(files.iter().all(|f| f.selected));
+    assert_eq!(
+        files.iter().map(|f| f.completed_length).collect::<Vec<_>>(),
+        [piece as u64, piece as u64, 0]
+    );
+    assert!(!drain_events(&mut rx).iter().any(|e| e.gid == gid
+        && matches!(
+            e.kind,
+            EventKind::BtComplete | EventKind::Complete | EventKind::Stop
+        )));
 
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
@@ -1695,4 +1787,89 @@ async fn legacy_skip_row_resumes_into_seeding_without_the_completion_trigger() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
     }
+}
+
+/// With no SQLite progress row, the reopened engine needs the old engine's
+/// written bitmap. The one-shot peer cannot supply the first two pieces again.
+#[tokio::test]
+async fn reopened_selection_preserves_written_pieces_without_sqlite() {
+    let dir = temp_dir("reopen-no-db");
+    let piece = SEED_PIECE_LEN as usize;
+    let content: Vec<u8> = [1u8, 18]
+        .into_iter()
+        .flat_map(|seed| (0..piece).map(move |i| (i as u8).wrapping_add(seed)))
+        .collect();
+    let tracker = loopback_tracker(mini_seeder(content.clone()).await).await;
+    let name = "reopen-no-db";
+    let torrent = build_custom_v1_torrent(
+        &format!("http://{tracker}/announce"),
+        name,
+        piece,
+        &[
+            ("a.bin", piece, false),
+            ("b.bin", piece, false),
+            ("c.bin", piece, false),
+        ],
+    );
+    let (handle, join) = SessionActor::spawn_with(SessionOptions {
+        global: GlobalOptions {
+            dir: dir.clone(),
+            enable_dht: false,
+            enable_dht6: false,
+            ..Default::default()
+        },
+    });
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddTorrent {
+                torrent,
+                options: BTreeMap::from([("select-file".into(), "1-2".into())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    wait_until(async || global_stat(&handle).await.num_seeding == 1).await;
+    ok(
+        call(
+            &handle,
+            SessionCommand::SetFilePriority {
+                gid: gid.to_string(),
+                pairs: vec![(3, 0)],
+            },
+        )
+        .await,
+        "expand",
+    );
+    wait_until(async || {
+        let stats = global_stat(&handle).await;
+        stats.num_active == 1 && stats.num_seeding == 0
+    })
+    .await;
+    let files = files_of(
+        &call(
+            &handle,
+            SessionCommand::GetFiles {
+                gid: gid.to_string(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        files.iter().map(|f| f.completed_length).collect::<Vec<_>>(),
+        [piece as u64, piece as u64, 0]
+    );
+    for (i, filename) in ["a.bin", "b.bin"].into_iter().enumerate() {
+        assert_eq!(
+            ok(
+                std::fs::read(dir.join(name).join(filename)),
+                "read downloaded file"
+            ),
+            &content[i * piece..(i + 1) * piece]
+        );
+    }
+    handle.shutdown().await;
+    let _ = join.await;
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -9,6 +9,7 @@
 //! implementation (taiji-store).
 
 use super::*;
+use crate::session::queue::RetireOutcome;
 
 impl SessionActor {
     /// Final persistence after a task ends (called after retire; flags
@@ -30,7 +31,8 @@ impl SessionActor {
         gid: Gid,
         status: StatusKind,
         note: Option<String>,
-        flags: Option<(bool, bool, bool)>,
+        intent: Option<StopIntent>,
+        landing: RetireOutcome,
         upgraded: Option<(Arc<Metainfo>, Vec<u8>)>,
     ) {
         let gid_hex = gid.to_string();
@@ -57,19 +59,18 @@ impl SessionActor {
             }
             self.persist_row(row, files).await;
         }
-        let Some((pause, remove, restart)) = flags else {
+        let Some(intent) = intent else {
             return;
         };
-        if remove {
+        if intent == StopIntent::Remove {
             self.persist_remove_row(gid).await;
             return;
         }
-        let state = if pause {
-            TaskPhase::Paused
-        } else if restart {
-            TaskPhase::Queued
-        } else {
-            match status {
+        let state = match landing {
+            RetireOutcome::Requeued { paused: true } => TaskPhase::Paused,
+            RetireOutcome::Requeued { paused: false }
+            | RetireOutcome::RequeuedUnpauseSuperseded => TaskPhase::Queued,
+            RetireOutcome::Result => match status {
                 StatusKind::Complete => TaskPhase::Done,
                 StatusKind::Error => TaskPhase::Error,
                 // Shutdown interruption (flagless Cancelled->Removed
@@ -88,7 +89,7 @@ impl SessionActor {
                 // projection only (in-flight rechecks project active);
                 // defensively persisted as the checking row state.
                 StatusKind::Checking => TaskPhase::Checking,
-            }
+            },
         };
         let Some((row, files)) = self.rows.get_mut(&gid_hex) else {
             return;
@@ -461,24 +462,31 @@ impl SessionActor {
         self.rows.insert(row.gid.clone(), (row, files));
     }
 
-    /// Acknowledging a user pause commits restart intent. Stage it separately
+    /// An acknowledged queue command commits restart intent. Stage it separately
     /// from the best-effort progress mirror until the writer accepts it.
-    pub(super) async fn persist_user_pause(&mut self, gid: Gid) -> Result<(), SessionError> {
+    pub(super) async fn commit_torrent_phase(
+        &mut self,
+        gid: Gid,
+        phase: TaskPhase,
+    ) -> Result<(), SessionError> {
         let key = gid.to_string();
         let Some((row, files)) = self.rows.get(&key) else {
             return Ok(());
         };
-        let mut paused = row.clone();
-        paused.state = TaskPhase::Paused.as_v1_str().into();
+        let mut candidate = row.clone();
+        candidate.state = phase.as_v1_str().into();
         if let Some(p) = &self.persist {
-            p.upsert_torrent(paused.clone(), files.clone())
+            p.upsert_torrent(candidate.clone(), files.clone())
                 .await
                 .map_err(|e| {
-                    SessionError::failed(format!("cannot persist pause for GID#{gid}: {e}"))
+                    SessionError::failed(format!(
+                        "cannot persist {} for GID#{gid}: {e}",
+                        phase.as_v1_str()
+                    ))
                 })?;
         }
         if let Some((row, _)) = self.rows.get_mut(&key) {
-            *row = paused;
+            *row = candidate;
         }
         Ok(())
     }

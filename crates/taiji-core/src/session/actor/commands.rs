@@ -473,22 +473,17 @@ impl SessionActor {
                     if self.awaiting_torrent_selection(entry.gid) {
                         continue;
                     }
-                    if let Err(error) = self.persist_user_pause(entry.gid).await {
+                    if !entry.paused
+                        && let Err(error) = self.set_reserved_paused(entry.gid, true).await
+                    {
                         first_error.get_or_insert(error);
-                        continue;
                     }
-                    if let Some(e) = self.queue.reserved_entry_mut(entry.gid) {
-                        e.paused = true;
-                    }
-                    self.http_reserved_transition(entry.gid, TaskPhase::Paused)
-                        .await;
-                    self.media_reserved_transition(entry.gid, TaskPhase::Paused)
-                        .await;
                 }
                 let _ = reply.send(first_error.map_or(Ok(CommandReply::Accepted), Err));
             }
             C::UnpauseAll => {
-                self.queue.startup_held.clear();
+                let held = std::mem::take(&mut self.queue.startup_held);
+                let mut first_error = None;
                 // Revoke every in-flight pause intent first: the epoch
                 // bump marks all still-undelivered pause requests
                 // (active/seeding teardowns in flight, recorded against
@@ -529,20 +524,16 @@ impl SessionActor {
                     if self.awaiting_torrent_selection(entry.gid) {
                         continue;
                     }
-                    if let Some(e) = self.queue.reserved_entry_mut(entry.gid) {
-                        e.paused = false;
+                    if entry.paused
+                        && let Err(error) = self.set_reserved_paused(entry.gid, false).await
+                    {
+                        if let Some(resume) = held.get(&entry.gid) {
+                            self.queue.startup_held.insert(entry.gid, *resume);
+                        }
+                        first_error.get_or_insert(error);
                     }
-                    // Back to the waiting-state row (queued/metadata
-                    // per task shape; HTTP/media task rows return to
-                    // queued).
-                    self.media_reserved_transition(entry.gid, TaskPhase::Queued)
-                        .await;
-                    self.http_reserved_transition(entry.gid, TaskPhase::Queued)
-                        .await;
-                    let state = self.reserved_state(entry.gid);
-                    self.persist_transition(entry.gid, state).await;
                 }
-                let _ = reply.send(Ok(CommandReply::Accepted));
+                let _ = reply.send(first_error.map_or(Ok(CommandReply::Accepted), Err));
                 self.pump_all().await;
             }
             C::Remove { gid } => {

@@ -652,6 +652,34 @@ pub(super) fn load_media_task_gc_refs(
     Ok(out)
 }
 
+/// Change only lifecycle columns. Read the committed candidate in the same
+/// transaction so a read failure also rolls back the intent. Never revive a terminal.
+pub(super) fn set_reserved_media_pause(
+    conn: &mut Connection,
+    gid: &str,
+    paused: bool,
+) -> Result<Option<MediaTaskRow>, StoreError> {
+    let tx = conn.transaction()?;
+    if paused {
+        tx.execute(
+            "UPDATE media_task SET state = ?2, updated_at = ?3
+             WHERE gid = ?1 AND state NOT IN (?2, ?4, ?5)",
+            params![
+                gid,
+                TaskPhase::Paused.as_v1_str(),
+                now_epoch_secs(),
+                TaskPhase::Done.as_v1_str(),
+                TaskPhase::Error.as_v1_str()
+            ],
+        )?;
+    } else {
+        unpause_media_task(&tx, gid)?;
+    }
+    let row = load_media_task(&tx, gid)?;
+    tx.commit()?;
+    Ok(row)
+}
+
 /// The paused→queued unpause transition (the reserved unpause face's
 /// single exit from `paused`): state back to `queued`, the phase
 /// memory cleared, progress retained. Hit = `Written`; missing row /
@@ -660,7 +688,7 @@ pub(super) fn load_media_task_gc_refs(
 /// live-phase overwrites of `paused`. The SET/WHERE words bind as
 /// parameters (the vocabulary's emission face).
 pub(super) fn unpause_media_task(
-    conn: &mut Connection,
+    conn: &Connection,
     gid: &str,
 ) -> Result<PersistOutcome, StoreError> {
     let queued_state = TaskPhase::Queued.as_v1_str();
@@ -1284,7 +1312,7 @@ mod tests {
             p2.phase_detail_json = Some("processing".into());
             assert!(upsert_media_task(&mut c2, &p2).is_ok());
             assert_eq!(
-                unpause_media_task(&mut c2, gid2).ok(),
+                unpause_media_task(&c2, gid2).ok(),
                 Some(PersistOutcome::Written)
             );
             let row = load_media_task(&c2, gid2)
@@ -1295,7 +1323,7 @@ mod tests {
             assert_eq!(row.phase_detail_json, None);
             // Idempotent on a non-paused row.
             assert_eq!(
-                unpause_media_task(&mut c2, gid2).ok(),
+                unpause_media_task(&c2, gid2).ok(),
                 Some(PersistOutcome::SkippedUnchanged)
             );
         }

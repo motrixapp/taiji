@@ -74,7 +74,7 @@ use super::options::{
 use super::persist::{
     PersistedTaskConfig, SessionExportEntry, derive_name, file_rows, serialize_export,
 };
-use super::queue::{Location, QueueMan, ReservedEntry, WaitingSegment};
+use super::queue::{Location, QueueMan, ReservedEntry, StopIntent, WaitingSegment};
 use super::view::{
     BanEntryView, BanSource, BittorrentView, DownloadResultEntry, FileEntryView, GidResolveError,
     GlobalStatView, HttpSourceState, PeerCryptoKind, PeerEntryView, PeerTransportKind,
@@ -3090,6 +3090,7 @@ mod persist;
 /// progress-preserving; the moveStorage journal + quiesce discipline
 /// applied to a single file's path).
 mod rename_file;
+mod reserved_pause;
 mod seed_transition;
 /// Periodic task summary log (the `--summary-interval` feed; pub(crate)
 /// so the `taiji http` / bare-run doc face can reference the summary

@@ -106,6 +106,7 @@ include!("select.rs");
 include!("torrent_selection.rs");
 include!("events.rs");
 include!("persist.rs");
+include!("reserved_pause.rs");
 include!("bans.rs");
 include!("http.rs");
 include!("http_network.rs");

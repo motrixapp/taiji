@@ -411,6 +411,12 @@ pub enum PersistJob {
     LoadMediaTaskGcRefs {
         reply: oneshot::Sender<Result<Vec<(String, String)>, StoreError>>,
     },
+    /// Atomically change a waiting task's pause intent and return its committed row.
+    SetReservedMediaPause {
+        gid: String,
+        paused: bool,
+        reply: oneshot::Sender<Result<Option<MediaTaskRow>, StoreError>>,
+    },
     /// The paused→queued unpause transition (the reserved unpause
     /// face's single exit from `paused`; routed explicitly because the
     /// upsert's guarded-state guard refuses live-phase

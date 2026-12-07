@@ -17,11 +17,9 @@
 //!   recovery-layer row assembly (a neutral payload surface produced by the
 //!   engine and consumed by the session).
 //!
-//! Dependency discipline: must not depend on core/rpc/cli. Within the
-//! workspace only the three companion crates bt/store/io may be used (for
-//! type surfaces of the domain models, never execution semantics); third
-//! parties are limited to literal/process-level vocabulary (bytes, sha1,
-//! sha2, thiserror, tokio, tracing, rand).
+//! Direct workspace dependencies are bt, store and io. Alongside the pure
+//! policies, the hook runner executes subprocesses, NAT supervises a task,
+//! and blocklist import uses the store. Session and engine use this crate.
 
 pub mod gid;
 pub mod hash_fetch;

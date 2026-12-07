@@ -117,19 +117,27 @@ Rules the topology enforces:
 
 ### 2.3 Crate layering
 
-Twelve crates, dependencies point strictly downward:
-`taiji → taiji-rpc → taiji-core → {taiji-engine, taiji-http,
-taiji-store} → taiji-bt → taiji-domain → taiji-io` (`taiji-metalink` sits
-beside `taiji-http`, consumed by core/rpc/cli; `taiji-segment` is the
-frozen segmentation vocabulary consumed by core/engine/http/media;
-`taiji-media` — HLS/DASH orchestration plus the ffmpeg sidecar host —
-sits beside `taiji-http`, consumed by core/cli). Cross-crate re-exports
-keep historical paths stable (`taiji_core::engine::*`).
+Cargo declares these direct workspace dependencies, including optional dependencies. Core re-exports the engine at `taiji_core::engine`.
+
+| Crate | Direct dependencies |
+|---|---|
+| `taiji` | `taiji-bt`, `taiji-core`, `taiji-io`, `taiji-media`, `taiji-rpc` |
+| `taiji-rpc` | `taiji-core`, `taiji-metalink` |
+| `taiji-core` | `taiji-bt`, `taiji-domain`, `taiji-engine`, `taiji-http`, `taiji-io`, `taiji-media`, `taiji-segment`, `taiji-store` |
+| `taiji-engine` | `taiji-bt`, `taiji-domain`, `taiji-http`, `taiji-io`, `taiji-segment`, `taiji-store` |
+| `taiji-domain` | `taiji-bt`, `taiji-io`, `taiji-store` |
+| `taiji-bt` | `taiji-io`, `taiji-store` |
+| `taiji-store` | `taiji-io` |
+| `taiji-media` | `taiji-http`, `taiji-io`, `taiji-segment` |
+| `taiji-http` | `taiji-io`, `taiji-segment` |
+| `taiji-segment` | `taiji-io` |
+| `taiji-io` | None |
+| `taiji-metalink` | None |
 
 | Crate | Responsibility |
 |---|---|
 | `taiji-io` | uTP, MSE, UDP demux, DNS cache, NAT traversal, rate limits, knob registry |
-| `taiji-domain` | Shared domain types: GIDs, metainfo projection, hooks, seed policy |
+| `taiji-domain` | Shared GIDs, metainfo and seed policy, hook execution and NAT supervision |
 | `taiji-bt` | Wire protocols: bencode, peer wire, DHT, trackers, PEX/LSD, magnet, BEP 52 trees |
 | `taiji-store` | Disk layouts, write cache (verify-before-disk), SQLite persistence, recovery |
 | `taiji-engine` | Single-writer engine: dispatch, peer arms, policies, memory walls |

@@ -109,18 +109,27 @@
 
 ### 2.3 Crate 分层
 
-十二个 crate，依赖严格向下指：`taiji → taiji-rpc → taiji-core →
-{taiji-engine, taiji-http, taiji-store} → taiji-bt → taiji-domain →
-taiji-io`（`taiji-metalink` 位于 `taiji-http` 旁侧，由 core/rpc/cli 消费；
-`taiji-segment` 是冻结的切分词表，由 core/engine/http/media 消费；
-`taiji-media` —— HLS/DASH 编排加 ffmpeg sidecar 宿主 —— 同样位于
-`taiji-http` 旁侧，由 core/cli 消费）。跨 crate 再导出保持历史路径稳定
-（`taiji_core::engine::*`）。
+下表列出 Cargo 声明的工作区直接依赖，含可选依赖。Core 通过 `taiji_core::engine` 再导出引擎。
+
+| Crate | 直接依赖 |
+|---|---|
+| `taiji` | `taiji-bt`, `taiji-core`, `taiji-io`, `taiji-media`, `taiji-rpc` |
+| `taiji-rpc` | `taiji-core`, `taiji-metalink` |
+| `taiji-core` | `taiji-bt`, `taiji-domain`, `taiji-engine`, `taiji-http`, `taiji-io`, `taiji-media`, `taiji-segment`, `taiji-store` |
+| `taiji-engine` | `taiji-bt`, `taiji-domain`, `taiji-http`, `taiji-io`, `taiji-segment`, `taiji-store` |
+| `taiji-domain` | `taiji-bt`, `taiji-io`, `taiji-store` |
+| `taiji-bt` | `taiji-io`, `taiji-store` |
+| `taiji-store` | `taiji-io` |
+| `taiji-media` | `taiji-http`, `taiji-io`, `taiji-segment` |
+| `taiji-http` | `taiji-io`, `taiji-segment` |
+| `taiji-segment` | `taiji-io` |
+| `taiji-io` | 无 |
+| `taiji-metalink` | 无 |
 
 | Crate | 职责 |
 |---|---|
 | `taiji-io` | uTP、MSE、UDP demux、DNS 缓存、NAT 穿透、限速、旋钮登记表 |
-| `taiji-domain` | 共享领域类型：GID、metainfo 投影、hooks、做种策略 |
+| `taiji-domain` | 共享 GID、metainfo 和做种策略，执行钩子并管理 NAT 任务 |
 | `taiji-bt` | wire 协议：bencode、peer wire、DHT、tracker、PEX/LSD、magnet、BEP 52 树 |
 | `taiji-store` | 磁盘布局、写缓存（先验证后落盘）、SQLite 持久化、恢复 |
 | `taiji-engine` | 单写者引擎：分发、peer 臂、策略、内存墙 |

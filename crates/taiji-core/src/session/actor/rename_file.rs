@@ -13,7 +13,7 @@
 //! - **Fenced** — libtorrent fences the rename behind the disk-io
 //!   queue (no writer may hold the file); taiji fences at teardown
 //!   granularity instead: an active/seeding task quiesces through the
-//!   moveStorage restart path (request_pause + restart_requested +
+//!   moveStorage restart path (request_restart +
 //!   token cancel — the Ended teardown requeues at the front and the
 //!   rename fires before reactivation, a coarser but equivalent
 //!   no-writer guarantee).
@@ -296,7 +296,7 @@ impl SessionActor {
             let initiated = if seed_resume {
                 self.queue.request_seed_pause(gid)
             } else {
-                self.queue.request_pause(gid)
+                self.queue.request_restart(gid)
             };
             if !initiated {
                 self.clear_rename_journal(gid).await;
@@ -304,11 +304,6 @@ impl SessionActor {
                 return Err(SessionError::failed(format!(
                     "Cannot rename file for GID#{gid}: teardown already in flight"
                 )));
-            }
-            if !seed_resume {
-                if let Some(rec) = self.queue.active_record_mut(gid) {
-                    rec.restart_requested = true;
-                }
             }
             if let Some(t) = self.running.get(&gid) {
                 t.token.cancel();

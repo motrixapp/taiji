@@ -75,23 +75,23 @@ pub(crate) enum RetireOutcome {
 /// Active-task record (the request-flag projection of an aria2 active
 /// RequestGroup).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ActiveRecord {
+struct ActiveRecord {
     /// Pause request sent (finalization -> requeue to front paused,
     /// RequestGroupMan.cc).
-    pub pause_requested: bool,
+    pause_requested: bool,
     /// The [`QueueMan::pause_intent_epoch`] at the moment the pause
     /// request landed. A finalization that observes
     /// `pause_epoch < pause_intent_epoch` carries a pause intent that a
     /// later unpauseAll already revoked — the late landing must not
     /// resurrect it (see [`RetireOutcome::RequeuedUnpauseSuperseded`]).
-    pub pause_epoch: u64,
+    pause_epoch: u64,
     /// Remove request sent (finalization -> DownloadResult; halt
     /// clears pause — RequestGroup.cc setHaltRequested internally does
     /// setPauseRequested(false)).
-    pub remove_requested: bool,
+    remove_requested: bool,
     /// changeOption restart request (finalization -> requeue to front
     /// and clear pause).
-    pub restart_requested: bool,
+    restart_requested: bool,
 }
 
 impl ActiveRecord {
@@ -661,10 +661,6 @@ impl QueueMan {
         self.active.len()
     }
 
-    pub(crate) fn active_record_mut(&mut self, gid: Gid) -> Option<&mut ActiveRecord> {
-        self.active.get_mut(&gid)
-    }
-
     /// Remove request pending (the halt-semantics source for
     /// finalization-state decisions: a user remove overrides natural
     /// completion — the aria2 ProcessStoppedRequestGroup DownloadResult
@@ -691,13 +687,13 @@ impl QueueMan {
         self.active.contains_key(&gid)
     }
 
-    /// Remove request: clears pause (halt semantics, the
-    /// RequestGroup.cc translation).
+    /// A removal supersedes every pending reactivation for this download.
     pub(crate) fn request_remove(&mut self, gid: Gid) -> bool {
         match self.active.get_mut(&gid) {
             Some(rec) => {
                 rec.remove_requested = true;
                 rec.pause_requested = false;
+                rec.restart_requested = false;
                 true
             }
             None => false,
@@ -712,14 +708,26 @@ impl QueueMan {
     /// unpauseAll revoked stays revoked. The user-pause entries go
     /// through [`Self::request_user_pause`].
     pub(crate) fn request_pause(&mut self, gid: Gid) -> bool {
-        match self.active.get_mut(&gid) {
-            Some(rec) if !rec.pause_requested && !rec.remove_requested => {
-                rec.pause_requested = true;
-                rec.pause_epoch = self.pause_intent_epoch;
-                true
-            }
-            _ => false,
+        self.begin_pause(gid).is_some()
+    }
+
+    /// Stop the active engine and requeue it unpaused when teardown lands.
+    pub(crate) fn request_restart(&mut self, gid: Gid) -> bool {
+        let Some(rec) = self.begin_pause(gid) else {
+            return false;
+        };
+        rec.restart_requested = true;
+        true
+    }
+
+    fn begin_pause(&mut self, gid: Gid) -> Option<&mut ActiveRecord> {
+        let rec = self.active.get_mut(&gid)?;
+        if rec.pause_requested || rec.remove_requested {
+            return None;
         }
+        rec.pause_requested = true;
+        rec.pause_epoch = self.pause_intent_epoch;
+        Some(rec)
     }
 
     /// A later user pause can renew an intent revoked by unpauseAll.
@@ -1545,6 +1553,9 @@ pub(crate) enum Location {
 }
 
 #[cfg(test)]
+mod model_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::view::StatusKind;
     use super::*;
@@ -1557,7 +1568,7 @@ mod tests {
         ReservedEntry { gid, paused }
     }
 
-    fn done(gid: Gid) -> DownloadResultEntry {
+    pub(super) fn done(gid: Gid) -> DownloadResultEntry {
         DownloadResultEntry {
             gid,
             status: StatusKind::Complete,
@@ -1672,11 +1683,8 @@ mod tests {
 
         // Restart still wins over the supersede (the existing
         // precedence: an explicit reactivation request is not a pause).
-        assert!(q.request_pause(g(3)));
+        assert!(q.request_restart(g(3)));
         q.bump_pause_epoch();
-        if let Some(rec) = q.active_record_mut(g(3)) {
-            rec.restart_requested = true;
-        }
         assert_eq!(
             q.retire_active(g(3), done(g(3))),
             RetireOutcome::Requeued { paused: false }
@@ -1847,9 +1855,7 @@ mod tests {
         q.insert_reserved(entry(g(1), false), None);
         assert_eq!(q.fillup(1), vec![g(1)]);
         q.insert_reserved(entry(g(2), false), None);
-        if let Some(rec) = q.active_record_mut(g(1)) {
-            rec.restart_requested = true;
-        }
+        assert!(q.request_restart(g(1)));
         assert_eq!(
             q.retire_active(g(1), done(g(1))),
             RetireOutcome::Requeued { paused: false },
@@ -1897,8 +1903,7 @@ mod tests {
         // active remove (pause was set before -> cleared by halt).
         assert!(q.request_pause(g(1)));
         assert!(q.request_remove(g(1)));
-        let rec = q.active_record_mut(g(1)).unwrap_or_else(|| panic!("rec"));
-        assert!(!rec.pause_requested && rec.remove_requested);
+        assert_eq!(q.active_flags(g(1)), Some((false, true, false)));
         assert_eq!(
             q.retire_active(g(1), {
                 let mut e = done(g(1));

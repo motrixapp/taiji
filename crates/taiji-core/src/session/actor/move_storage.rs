@@ -12,7 +12,7 @@
 //!
 //! State adjudication: waiting (Reserved/ReservedPaused) moves
 //! immediately; Active quiesces through the changeOption restart path
-//! (request_pause + restart_requested + token cancel — the Ended
+//! (request_restart + token cancel — the Ended
 //! teardown requeues at the front and the move fires before
 //! reactivation); Seeding quiesces through the seed-pause face (the
 //! requeue lands paused + seed_parked; the commit re-enters the seed
@@ -277,7 +277,7 @@ impl SessionActor {
             let initiated = if seed_resume {
                 self.queue.request_seed_pause(gid)
             } else {
-                self.queue.request_pause(gid)
+                self.queue.request_restart(gid)
             };
             if !initiated {
                 self.clear_move_journal(gid).await;
@@ -285,11 +285,6 @@ impl SessionActor {
                 return Err(SessionError::failed(format!(
                     "Cannot move storage for GID#{gid}: teardown already in flight"
                 )));
-            }
-            if !seed_resume {
-                if let Some(rec) = self.queue.active_record_mut(gid) {
-                    rec.restart_requested = true;
-                }
             }
             if let Some(t) = self.running.get(&gid) {
                 t.token.cancel();

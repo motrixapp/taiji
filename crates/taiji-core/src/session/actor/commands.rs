@@ -3052,13 +3052,7 @@ impl SessionActor {
         if dht_flag_changed {
             self.push_dht_task_change(gid).await;
         }
-        if !metadata_tracker_only
-            && self.queue.contains_active(gid)
-            && self.queue.request_pause(gid)
-        {
-            if let Some(rec) = self.queue.active_record_mut(gid) {
-                rec.restart_requested = true;
-            }
+        if !metadata_tracker_only && self.queue.request_restart(gid) {
             if let Some(t) = self.running.get(&gid) {
                 t.token.cancel();
             }
@@ -3398,10 +3392,7 @@ impl SessionActor {
                 tj.webseeds = ledger;
             }
             self.commit_torrent_row_mirror(gid, committed_row);
-            if self.queue.contains_active(gid) && self.queue.request_pause(gid) {
-                if let Some(rec) = self.queue.active_record_mut(gid) {
-                    rec.restart_requested = true;
-                }
+            if self.queue.request_restart(gid) {
                 if let Some(t) = self.running.get(&gid) {
                     t.token.cancel();
                 }
@@ -3445,10 +3436,7 @@ impl SessionActor {
                     *crate::lock(mirror) = row;
                 }
             }
-            if self.queue.contains_active(gid) && self.queue.request_pause(gid) {
-                if let Some(rec) = self.queue.active_record_mut(gid) {
-                    rec.restart_requested = true;
-                }
+            if self.queue.request_restart(gid) {
                 if let Some(t) = self.running.get(&gid) {
                     t.token.cancel();
                 }

@@ -1780,3 +1780,93 @@ async fn add_uri_rejects_sftp_scheme_with_deferred_code() {
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
 }
+
+/// Hold the Ended receipt so removal lands inside changeOption's restart
+/// window. The survivor must receive the only slot and the removed GID must
+/// appear once in results, with no durable row to reactivate.
+#[test]
+fn removal_during_option_restart_is_terminal() {
+    for force in [false, true] {
+        let dir = ok(tempfile::tempdir(), "tempdir");
+        // Drop the runtime (including engine workers from a forced abort)
+        // before removing the database used by the blocking writer.
+        let runtime = ok(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+            "runtime",
+        );
+        runtime.block_on(check_removal_during_restart(dir.path(), force));
+    }
+}
+
+async fn check_removal_during_restart(dir: &std::path::Path, force: bool) {
+    let db = dir.join("session.sqlite3");
+    let (writer, _writer_join) = ok(PersistWriter::spawn(db).await, "writer");
+    let options = SessionOptions {
+        global: GlobalOptions {
+            dir: dir.to_path_buf(),
+            max_concurrent_downloads: 1,
+            enable_dht: false,
+            enable_dht6: false,
+            ..Default::default()
+        },
+    };
+    let (handle, join) = SessionActor::spawn_with_persist(options, Some(writer.clone()));
+    let a = gid_of(
+        &call(
+            &handle,
+            torrent_cmd(build_v2_torrent(&vec![5; 128 * 1024], &dead_tracker()), dir),
+        )
+        .await,
+    );
+    let b = gid_of(
+        &call(
+            &handle,
+            torrent_cmd(
+                build_v2_torrent_named(&vec![6; 128 * 1024], &dead_tracker(), "b.bin"),
+                dir,
+            ),
+        )
+        .await,
+    );
+    assert_eq!(active_gids_of(&handle).await, [a]);
+    let held = ok(
+        handle.notices.reserve_many(EVENT_CHANNEL_CAPACITY).await,
+        "hold teardown",
+    );
+    let mut events = handle.subscribe_events();
+    ok(
+        call(
+            &handle,
+            SessionCommand::ChangeOption {
+                gid: a.to_string(),
+                options: BTreeMap::from([("seed-ratio".into(), "2.0".into())]),
+            },
+        )
+        .await,
+        "request restart",
+    );
+    let cmd = if force {
+        SessionCommand::ForceRemove { gid: a.to_string() }
+    } else {
+        SessionCommand::Remove { gid: a.to_string() }
+    };
+    ok(call(&handle, cmd).await, "remove");
+    drop(held);
+    let observed = kinds_until(&mut events, a, |k| {
+        k.contains(&EventKind::Start) || k.contains(&EventKind::Stop)
+    })
+    .await;
+    assert_eq!(observed, [EventKind::Stop], "force={force}");
+    assert_eq!(active_gids_of(&handle).await, [b]);
+    assert_eq!(tell_status_status(&handle, a).await, StatusKind::Removed);
+    assert_eq!(global_stat(&handle).await.num_stopped_total, 1);
+    let rows = ok(writer.load_torrents_at_startup().await, "read restart rows");
+    assert_eq!(
+        rows.iter().map(|s| s.row.gid.as_str()).collect::<Vec<_>>(),
+        [b.to_string()]
+    );
+    handle.shutdown().await;
+    ok(join.await, "session shutdown");
+}

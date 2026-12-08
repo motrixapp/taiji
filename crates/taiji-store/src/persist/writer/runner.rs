@@ -79,9 +79,14 @@ impl PersistWriter {
         let conn = tokio::task::spawn_blocking(move || open_and_migrate(&path_for_open))
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))??;
-        let (job_tx, job_rx) = mpsc::channel::<PersistJob>(JOB_CHANNEL_CAPACITY);
+        let (job_tx, job_rx) = mpsc::channel(JOB_CHANNEL_CAPACITY);
         let join = tokio::task::spawn_blocking(move || writer_loop(conn, job_rx, observer));
-        Ok((PersistHandle { job_tx }, join))
+        Ok((
+            PersistHandle {
+                job_tx: std::sync::Arc::new(super::task_writes::Sender::new(job_tx)),
+            },
+            join,
+        ))
     }
 }
 
@@ -95,13 +100,36 @@ impl PersistWriter {
 /// be non-blocking (the discipline is in the trait docs).
 fn writer_loop(
     mut conn: Connection,
-    mut job_rx: mpsc::Receiver<PersistJob>,
+    mut job_rx: mpsc::Receiver<super::task_writes::Request>,
     observer: SharedPersistObserve,
 ) {
     debug!(target: "taiji::store::persist", version = schema::LATEST_VERSION, "persist writer up (single writer, digest-dedup)");
-    while let Some(job) = job_rx.blocking_recv() {
+    while let Some(super::task_writes::Request { job, task }) = job_rx.blocking_recv() {
         let started = Instant::now();
         match job {
+            PersistJob::RemoveTask { gid, reply } => {
+                if task.as_ref().is_some_and(|t| t.retired()) {
+                    let _ = reply.send(Err(StoreError::TaskWriterRetired));
+                    continue;
+                }
+                let outcome = super::write_torrent::remove_task(&mut conn, &gid);
+                if outcome.is_ok()
+                    && let Some(task) = task
+                {
+                    task.revoke();
+                }
+                let _ = reply.send(outcome);
+            }
+            PersistJob::UpsertTorrent { reply, .. }
+            | PersistJob::InsertDownloadResult { reply, .. }
+            | PersistJob::UpsertHttpTask { reply, .. }
+            | PersistJob::UpsertMediaTask { reply, .. }
+            | PersistJob::UpsertTaskCookies { reply, .. }
+                if task.as_ref().is_some_and(|t| t.retired()) =>
+            {
+                let _ = reply.send(Err(StoreError::TaskWriterRetired));
+            }
+
             PersistJob::UpsertTorrentProgress { row, reply } => {
                 let outcome = upsert_torrent_progress(&mut conn, &row);
                 if matches!(&outcome, Ok(PersistOutcome::Written)) {

@@ -9,6 +9,10 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
+    /// A retired activation tried to recreate its checkpoint or cookie rows.
+    #[error("store: task writer is retired")]
+    TaskWriterRetired,
+
     /// sqlite operation failure (open/migrate/execute).
     #[error("store: sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),

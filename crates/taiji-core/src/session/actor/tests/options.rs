@@ -1225,6 +1225,8 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
                         "http-address-family-balance".to_string(),
                         "false".to_string(),
                     ),
+                    ("http-lease-rtt-factor".to_string(), "18".to_string()),
+                    ("http-endgame-split".to_string(), "false".to_string()),
                     ("http2-stream-window".to_string(), "262144".to_string()),
                     ("http2-connection-window".to_string(), "1048576".to_string()),
                     ("http2-max-connections".to_string(), "4".to_string()),
@@ -1268,6 +1270,8 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
         ("http-max-chunk", "8388608"),
         ("http-protocol", "auto"),
         ("http-address-family-balance", "false"),
+        ("http-lease-rtt-factor", "18"),
+        ("http-endgame-split", "false"),
         ("http2-stream-window", "262144"),
         ("http2-connection-window", "1048576"),
         ("http2-max-connections", "4"),
@@ -1317,6 +1321,18 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
             .map(String::as_str),
         Some("true"),
         "HTTP task echoes default http-address-family-balance=true"
+    );
+    assert_eq!(
+        echo_d_default
+            .get("http-lease-rtt-factor")
+            .map(String::as_str),
+        Some("24"),
+        "HTTP task echoes default http-lease-rtt-factor=24"
+    );
+    assert_eq!(
+        echo_d_default.get("http-endgame-split").map(String::as_str),
+        Some("true"),
+        "HTTP task echoes default http-endgame-split=true"
     );
 
     // ---- Result domain (the no-tr magnet's explicit Error terminal ->

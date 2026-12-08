@@ -4905,6 +4905,8 @@ fn http_task_option_tables_match_parsers() {
                     // Dual-stack address-family alternation: default true,
                     // so pass false to make the slot assertion distinguishable.
                     "http-address-family-balance" => "false",
+                    "http-lease-rtt-factor" => "30",
+                    "http-endgame-split" => "false",
                     // h2 flow-control windows: legal in-domain values
                     // that differ from the 8MiB/16MiB defaults so the
                     // slot assertions are distinguishable.
@@ -5206,6 +5208,47 @@ fn http_task_option_tables_match_parsers() {
                     .map(|o| {
                         !o.address_family_balance && !o.to_client_config().address_family_balance
                     })
+                    .unwrap_or(false)
+            }
+            "http-lease-rtt-factor" => {
+                opts.lease_rtt_factor == 30
+                    && http_task::HttpTaskOpts::default().lease_rtt_factor
+                        == taiji_http::scheduler::DEFAULT_LEASE_RTT_FACTOR
+                    && ["61", "-1", "abc"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-lease-rtt-factor", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-lease-rtt-factor", "0"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.lease_rtt_factor == 0)
+                    .unwrap_or(false)
+                    && http_task_runtime_options(
+                        &opts_of("http-lease-rtt-factor", "60"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.lease_rtt_factor == 60)
+                    .unwrap_or(false)
+            }
+            "http-endgame-split" => {
+                !opts.endgame_split
+                    && http_task::HttpTaskOpts::default().endgame_split
+                    && ["maybe", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-endgame-split", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-endgame-split", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.endgame_split)
                     .unwrap_or(false)
             }
             // h2 flow-control windows (taiji extension): all three keys

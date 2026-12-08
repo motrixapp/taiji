@@ -22,7 +22,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::watch;
 
-use crate::coordinator::{CoordinatorHandle, HEARTBEAT_INTERVAL, HeartbeatAck};
+use crate::coordinator::{CoordinatorHandle, ExtentLive, HEARTBEAT_INTERVAL, HeartbeatAck};
 use crate::error::{HttpError, Result};
 use crate::traits::{SegId, SegmentSink};
 
@@ -31,6 +31,11 @@ use crate::traits::{SegId, SegmentSink};
 /// fetch; callers attribute via [`ExtentHeartbeat::is_cancelled`] — the
 /// text is diagnostic only).
 const WRITE_RIGHT_LOST: &str = "extent write right lost (stolen); stopping at block boundary";
+
+/// The abort error message used by [`SegmentSink::write_at`] when an
+/// endgame midpoint split shrunk the extent's end bound and the owner has
+/// finished writing up to the new end.
+const EXTENT_TRUNCATED_DONE: &str = "extent split at midpoint; stopping cleanly at new end";
 
 /// Heartbeat outcome (the shared verdict of the ticker and the pause
 /// catch-up).
@@ -86,6 +91,16 @@ struct Shared {
     last_beat: Mutex<Instant>,
     /// Fast cancel bit (a channel-free check on the write path).
     cancelled: AtomicBool,
+    /// Original exclusive end byte of this extent (before any endgame split).
+    initial_end: u64,
+    /// Optional shared live progress/bound handle from the coordinator.
+    live: Option<Arc<ExtentLive>>,
+    /// Set when the owner cleanly finishes at a shrunk endgame split bound.
+    truncated_done: AtomicBool,
+    /// Timestamp when this extent heartbeat was assembled (TTFB measurement).
+    started: Instant,
+    /// Guard ensuring latency is reported once on the first non-empty write.
+    first_byte_reported: AtomicBool,
     /// Cancel wakeup face (where the watchdog's `cancelled().await`
     /// parks).
     notify_tx: watch::Sender<bool>,
@@ -135,6 +150,13 @@ impl Shared {
         if delta > 0 {
             *crate::lock(&self.last_beat) = Instant::now();
         }
+        if let Some(live) = &self.live {
+            let bound = live.end_byte();
+            if bound < self.initial_end && live.written_end() >= bound {
+                self.truncated_done.store(true, Ordering::SeqCst);
+                self.notify_tx.send_replace(true);
+            }
+        }
         out
     }
 }
@@ -163,8 +185,37 @@ impl ExtentHeartbeat {
         bs: u64,
         sink: Arc<dyn SegmentSink>,
     ) -> Self {
+        Self::with_end_and_live(
+            coord,
+            source,
+            extent,
+            extent_start,
+            u64::MAX,
+            bs,
+            None,
+            sink,
+        )
+    }
+
+    /// Assemble with an explicit initial end bound and optional coordinator
+    /// [`ExtentLive`] handle for zero-lag endgame midpoint splitting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ExtentHeartbeat::new with the extent's initial end bound and live handle"
+    )]
+    pub fn with_end_and_live(
+        coord: CoordinatorHandle,
+        source: u32,
+        extent: u64,
+        extent_start: u64,
+        extent_end: u64,
+        bs: u64,
+        live: Option<Arc<ExtentLive>>,
+        sink: Arc<dyn SegmentSink>,
+    ) -> Self {
         let first_full_block = extent_start.div_ceil(bs);
         let (notify_tx, _) = watch::channel(false);
+        let now = Instant::now();
         ExtentHeartbeat {
             shared: Arc::new(Shared {
                 coord,
@@ -175,8 +226,13 @@ impl ExtentHeartbeat {
                 written: AtomicU64::new(0),
                 edge_cursor: AtomicU64::new(first_full_block),
                 beat_cursor: AtomicU64::new(0),
-                last_beat: Mutex::new(Instant::now()),
+                last_beat: Mutex::new(now),
                 cancelled: AtomicBool::new(false),
+                initial_end: extent_end,
+                live,
+                truncated_done: AtomicBool::new(false),
+                started: now,
+                first_byte_reported: AtomicBool::new(false),
                 notify_tx,
                 tickers: Mutex::new(Vec::new()),
             }),
@@ -225,6 +281,11 @@ impl ExtentHeartbeat {
     /// entry and fetch closeout attribution).
     pub fn is_cancelled(&self) -> bool {
         self.shared.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Whether this extent finished cleanly at a shrunk endgame split bound.
+    pub fn is_truncated_done(&self) -> bool {
+        self.shared.truncated_done.load(Ordering::SeqCst)
     }
 
     /// Cumulative bytes written for this extent (the wave-phase verdict
@@ -323,9 +384,45 @@ impl SegmentSink for ExtentHeartbeat {
             if !self.refresh_beat().await {
                 return Err(HttpError::Transport(WRITE_RIGHT_LOST.into()));
             }
-            let n = bytes.len() as u64;
-            self.shared.sink.write_at(seg, off, bytes).await?;
+            if !bytes.is_empty()
+                && self
+                    .shared
+                    .first_byte_reported
+                    .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.shared
+                    .coord
+                    .report_latency(self.shared.source, self.shared.started.elapsed());
+            }
+            let end_bound = self
+                .shared
+                .live
+                .as_ref()
+                .map_or(self.shared.initial_end, |l| l.end_byte());
+            if off >= end_bound {
+                self.shared.truncated_done.store(true, Ordering::SeqCst);
+                return Err(HttpError::Transport(EXTENT_TRUNCATED_DONE.into()));
+            }
+            let (chunk, hit_trunc_end) = if end_bound < self.shared.initial_end
+                && off.saturating_add(bytes.len() as u64) >= end_bound
+            {
+                let keep = (end_bound - off) as usize;
+                let chunk = if keep < bytes.len() {
+                    bytes.slice(..keep)
+                } else {
+                    bytes
+                };
+                (chunk, true)
+            } else {
+                (bytes, false)
+            };
+            let n = chunk.len() as u64;
+            self.shared.sink.write_at(seg, off, chunk).await?;
             self.shared.written.fetch_add(n, Ordering::Relaxed);
+            if let Some(live) = &self.shared.live {
+                live.note_written_end(off + n);
+            }
             // Report-as-written (the watermark cursor): every block
             // whose end the cumulative write has covered **and that lies
             // fully inside the extent domain** reports exactly once
@@ -335,13 +432,17 @@ impl SegmentSink for ExtentHeartbeat {
             // watermark-full decision). Blocks doubled by the
             // fetch-final flush are absorbed by the decision face.
             let bs = self.shared.bs;
-            let covered_end = off + n;
+            let covered_end = (off + n).min(end_bound);
             let mut cursor = self.shared.edge_cursor.load(Ordering::Relaxed);
             while (cursor + 1) * bs <= covered_end {
                 self.shared.coord.complete_block(cursor).await?;
                 cursor += 1;
             }
             self.shared.edge_cursor.store(cursor, Ordering::Relaxed);
+            if hit_trunc_end {
+                self.shared.truncated_done.store(true, Ordering::SeqCst);
+                return Err(HttpError::Transport(EXTENT_TRUNCATED_DONE.into()));
+            }
             Ok(())
         })
     }
@@ -449,6 +550,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: max_blocks * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )

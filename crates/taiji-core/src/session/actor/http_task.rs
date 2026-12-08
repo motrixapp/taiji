@@ -764,6 +764,15 @@ pub(super) struct HttpTaskOpts {
     /// fallback. Set to false to preserve system resolver ordering. Runtime
     /// face: projected via [`HttpTaskOpts::to_client_config`].
     pub address_family_balance: bool,
+    /// `--http-lease-rtt-factor` (default 24, domain 0..=60; taiji extension):
+    /// RTT multiplier for dynamic lease sizing (`clamp(rtt * factor, 3s, 15s)`
+    /// and whole-block floor at RTT >= 150ms). `0` restores the legacy fixed
+    /// 3-second lease formula and sub-block floor.
+    pub lease_rtt_factor: u32,
+    /// `--http-endgame-split` (default true; taiji extension): enable zero-lag
+    /// endgame midpoint splitting of same-source in-flight extents when the
+    /// unallocated pool is empty. `false` disables endgame splitting.
+    pub endgame_split: bool,
     /// Egress bind address (`--interface`, the aria2-compatible
     /// startup option): projected onto
     /// [`taiji_http::client::ClientConfig::local_address`] (every HTTP
@@ -817,6 +826,8 @@ impl Default for HttpTaskOpts {
             http2_keep_alive_interval: None,
             batch_budget: taiji_http::batch::DEFAULT_BATCH_BUDGET,
             address_family_balance: true,
+            lease_rtt_factor: taiji_http::scheduler::DEFAULT_LEASE_RTT_FACTOR,
+            endgame_split: true,
             local_address: None,
         }
     }
@@ -3429,6 +3440,7 @@ async fn drive_segmented(
                 &GuidedConfig {
                     block_size: bs,
                     max_chunk: run.opts.max_chunk,
+                    lease_rtt_factor: run.opts.lease_rtt_factor,
                 },
                 &|b| grid.is_recorded(b),
             ) {
@@ -3483,6 +3495,9 @@ async fn drive_segmented(
                     aimd_cfg,
                 )
             };
+            if !run.opts.endgame_split {
+                let _ = coord.set_endgame_split(false).await;
+            }
             reporter.set(Some(Arc::new(coord.clone())));
             (Arc::new(coord), Some(join), throttled, Some(reporter))
         }
@@ -7911,6 +7926,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: 8 * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -8089,6 +8105,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid_a.is_recorded(b),
         )
@@ -8159,6 +8176,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: 8 * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid_b.is_recorded(b),
         )
@@ -8507,6 +8525,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -8978,6 +8997,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9085,6 +9105,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9234,6 +9255,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9425,6 +9447,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )

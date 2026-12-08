@@ -692,6 +692,23 @@ pub fn launch_worker(
                             if steal {
                                 match tokio::select! {
                                     _ = token.cancelled() => None,
+                                    v = coord.request_endgame_split(source_idx) => v.ok(),
+                                } {
+                                    None => break,
+                                    Some(Some(a)) => {
+                                        debug!(target: "taiji::http::worker", gid = %gid,
+                                            source = source_idx,
+                                            extent = a.seg.extent,
+                                            start = a.extent.start, len = a.extent.len,
+                                            "endgame midpoint split granted");
+                                        granted = Some(a);
+                                    }
+                                    Some(None) => {}
+                                }
+                            }
+                            if steal && granted.is_none() {
+                                match tokio::select! {
+                                    _ = token.cancelled() => None,
                                     v = coord.request_steal(source_idx) => v.ok(),
                                 } {
                                     // Cancelled / coordinator already
@@ -763,12 +780,15 @@ pub fn launch_worker(
             // -> throttle -> grid; the static baseline connects
             // directly (unchanged).
             let heartbeat = steal.then(|| {
-                ExtentHeartbeat::new(
+                let live = coord.extent_live(alloc.seg.extent);
+                ExtentHeartbeat::with_end_and_live(
                     coord.clone(),
                     source_idx,
                     alloc.seg.extent,
                     alloc.extent.start,
+                    extent_end,
                     bs,
+                    live,
                     Arc::clone(&sink),
                 )
             });
@@ -821,13 +841,22 @@ pub fn launch_worker(
             // success report; unwritten blocks are completed by the
             // stealer, and same-block double writes are resolved by the
             // block-completion single decision.
-            let lost = outcome.is_none() || heartbeat.as_ref().is_some_and(|h| h.is_cancelled());
+            let truncated_done = heartbeat
+                .as_ref()
+                .is_some_and(|h| !h.is_cancelled() && h.is_truncated_done());
+            let lost = !truncated_done
+                && (outcome.is_none() || heartbeat.as_ref().is_some_and(|h| h.is_cancelled()));
             if lost {
                 info!(target: "taiji::http::worker", gid = %gid,
                     source = source_idx, extent = alloc.seg.extent,
                     "extent write right lost (stolen); stopped at block boundary");
             } else {
-                match outcome {
+                let effective_outcome = if truncated_done {
+                    Some(Ok(()))
+                } else {
+                    outcome
+                };
+                match effective_outcome {
                     Some(Ok(())) => {
                         failures = 0;
                         net.note_answer();

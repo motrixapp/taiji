@@ -1341,6 +1341,18 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
          resolver order unchanged. No aria2 counterpart — transport-layer extension",
     ),
     (
+        "http-lease-rtt-factor",
+        "extension: RTT multiplier for dynamic HTTP lease sizing, domain 0..=60, default 24 \
+         (target lease = clamp(rtt * factor, 3s, 15s) with whole-block floor at RTT >= 150ms; \
+         0 = legacy fixed 3s formula and sub-block floor). No aria2 counterpart — dynamic-scheduling extension",
+    ),
+    (
+        "http-endgame-split",
+        "extension: zero-lag endgame midpoint splitting for dynamic HTTP scheduling, default true \
+         (when the unallocated pool is empty, idle workers split a same-source in-flight extent at \
+         its midpoint without reconnecting the owner; false = disabled). No aria2 counterpart — dynamic-scheduling extension",
+    ),
+    (
         "http2-adaptive-window",
         "extension + experimental window: h2 adaptive flow-control window, default false = the static\
          engine default windows (8MiB per stream / 16MiB per connection) — the hyper crate defaults\
@@ -2818,6 +2830,9 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     "http-protocol",
     // Dual-stack address-family alternation for HTTP transport DNS lookups.
     "http-address-family-balance",
+    // RTT-aware dynamic lease sizing multiplier and zero-lag endgame splitting.
+    "http-lease-rtt-factor",
+    "http-endgame-split",
     // h2 flow-control windows (experimental: adaptive windows +
     // per-stream/per-connection initial windows).
     "http2-adaptive-window",

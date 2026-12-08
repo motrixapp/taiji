@@ -893,6 +893,34 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
             Ok(())
         }),
     ),
+    OptionDecl::table_row(
+        "http-lease-rtt-factor",
+        OptionFace::http_runtime(),
+        HttpTaskApply::Runtime(|o, v| {
+            let n: u32 = v.trim().parse().map_err(|_| {
+                SessionError::failed(format!(
+                    "taiji.option.invalid: --http-lease-rtt-factor {v:?} (expected integer 0..={})",
+                    taiji_http::scheduler::MAX_LEASE_RTT_FACTOR
+                ))
+            })?;
+            if n > taiji_http::scheduler::MAX_LEASE_RTT_FACTOR {
+                return Err(SessionError::failed(format!(
+                    "taiji.option.invalid: --http-lease-rtt-factor {n} (expected 0..={})",
+                    taiji_http::scheduler::MAX_LEASE_RTT_FACTOR
+                )));
+            }
+            o.lease_rtt_factor = n;
+            Ok(())
+        }),
+    ),
+    OptionDecl::table_row(
+        "http-endgame-split",
+        OptionFace::http_runtime(),
+        HttpTaskApply::Runtime(|o, v| {
+            o.endgame_split = parse_bool_strict(v, "http-endgame-split")?;
+            Ok(())
+        }),
+    ),
     // taiji extension (aria2 has no window option — a capability extension
     // + experiment window, declared difference): h2 flow-control adaptive
     // window growth (ping/BDP estimation). Default false = the static

@@ -108,6 +108,8 @@ type HotPushTarget = (Gid, EngineHandle, Vec<(usize, String)>);
 /// Session-side handle for a running task (pause/remove/shutdown via the
 /// token; changeUri via the engine handle; forceRemove via abort).
 struct RunningTask {
+    /// Keeps the writer's per-GID scope alive through the last driver receipt.
+    _writer: Option<PersistHandle>,
     network: Option<crate::nat::PeerNetworkBinding>,
     token: CancellationToken,
     /// Execution backend (mutually exclusive shapes; the convergence source

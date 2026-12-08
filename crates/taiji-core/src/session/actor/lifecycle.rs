@@ -778,7 +778,10 @@ impl SessionActor {
         // 1b) HTTP task-row mirror flush (active/waiting task mirrors =
         // the current row truth; the driver may still advance after the
         // snapshot — its debounced write then overwrites, losslessly).
-        for job in self.jobs.values() {
+        for (gid, job) in &self.jobs {
+            if self.removal_pending(*gid) {
+                continue;
+            }
             if let Job::Http(hj) = job {
                 let row = match &hj.mirror {
                     Some(m) => crate::lock(m).clone(),
@@ -849,6 +852,9 @@ impl SessionActor {
     pub(super) fn export_entries(&self) -> Vec<SessionExportEntry> {
         let mut out = Vec::new();
         for (gid, job) in &self.jobs {
+            if self.removal_pending(*gid) {
+                continue;
+            }
             let (uri, metadata_style) = match job {
                 Job::Magnet(mj) => (mj.magnet_uri.clone(), true),
                 Job::TorrentUrl { url, .. } => (url.clone(), false),
@@ -931,6 +937,18 @@ impl SessionActor {
             }
             match tokio::time::timeout_at(deadline, self.event_rx.recv()).await {
                 Ok(Some(TaskNotice::Ended { gid, mut outcome })) => {
+                    if self.removal_pending(gid)
+                        || (matches!(self.jobs.get(&gid), Some(Job::Http(_) | Job::Media(_)))
+                            && !matches!(
+                                outcome,
+                                TaskOutcome::Media(crate::session::media::MediaEnd::DirectLink)
+                            ))
+                    {
+                        // The normal teardown owns each backend's durable row and
+                        // staging cleanup. pump_all is inert after token cancellation.
+                        self.handle_ended(gid, outcome).await;
+                        continue;
+                    }
                     self.prepare_reopened_selection(gid, &mut outcome);
                     // Seed-pool bookkeeping first: a
                     // seeding resident / budget-parked stop landing inside
@@ -990,7 +1008,8 @@ impl SessionActor {
                         self.persist_queue_renumber().await;
                     }
                 }
-                _ => break,
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
             }
         }
         // Drain timeout fallback (halt-style finalization). Tasks whose
@@ -1003,6 +1022,14 @@ impl SessionActor {
         // event_rx (the actor main loop has exited).
         let remaining: Vec<Gid> = self.running.keys().copied().collect();
         for gid in remaining {
+            if self.removal_pending(gid) {
+                // A driver may still own the output at the deadline. Use the
+                // normal forced removal, including its publication barrier.
+                if let Err(error) = self.force_remove(gid).await {
+                    warn!(target: "taiji::core::session", %gid, %error, "shutdown removal failed");
+                }
+                continue;
+            }
             // The same seed-pool face as the drain branch above (a
             // seeding resident whose Ended never landed inside the
             // budget — the row must still keep 'seeding').
@@ -1074,6 +1101,12 @@ impl SessionActor {
             num_stopped_total = self.queue.num_stopped_total(),
             total_ms = shutdown_started.elapsed().as_millis() as u64,
             "session actor exited");
+    }
+
+    pub(super) fn removal_pending(&self, gid: Gid) -> bool {
+        self.queue.active_intent(gid) == Some(StopIntent::Remove)
+            || self.queue.seeding_intent(gid) == Some(StopIntent::Remove)
+            || self.queue.synthesis_intent(gid) == Some(StopIntent::Remove)
     }
 
     /// Seed-pool shutdown bookkeeping (§4.1.4 — the

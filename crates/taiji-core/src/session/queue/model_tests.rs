@@ -425,3 +425,24 @@ fn renewed_pause_survives_the_old_engines_teardown() {
     use Event::*;
     run(&[Pause(0), UnpauseAll, Pause(0), Ended(0)]);
 }
+
+#[test]
+fn pool_commands_revoked_pause_survives_synthesis_gate_and_teardown() {
+    for processing in [false, true] {
+        let gid = Gid::from_u64(42);
+        let mut queue = QueueMan::new();
+        queue.insert_reserved(ReservedEntry { gid, paused: false }, None);
+        assert_eq!(queue.fillup(1), [gid]);
+        if processing {
+            assert!(queue.begin_synthesis_park(gid));
+            assert_eq!(queue.promote_synthesis_head(), Some(gid));
+            assert!(queue.request_synthesis_pause(gid));
+        } else {
+            assert!(queue.request_user_pause(gid));
+            assert!(queue.begin_synthesis_park(gid));
+        }
+        queue.bump_pause_epoch();
+        queue.retire_synthesis(gid, done(gid));
+        assert_eq!(queue.find(gid), Some(Location::Reserved));
+    }
+}

@@ -394,87 +394,11 @@ impl SessionActor {
                 let _ = reply.send(r);
                 self.pump_all().await;
             }
-            // pauseAll/forcePauseAll share one arm: reference
-            // pauseAllDownloads sets pauseRequested per group over
-            // active + reserved (RpcMethodImpl.cc); the force branch
-            // adds setForceHaltRequested(true, NONE), skipping tracker
-            // notification and other graceful wrap-up
-            // (pauseRequestGroup) — the local force difference follows
-            // the single-task pause/forcePause equivalence (actor
-            // `pause` note) and shares the traversal skeleton. Groups
-            // that cannot pause do not short-circuit (pauseRequestGroups
-            // swallows false per group); the reserved face is marked
-            // paused by both methods.
             C::PauseAll | C::ForcePauseAll => {
                 let mut first_error = None;
-                for gid in self.queue.active_gids() {
-                    if self.queue.can_request_user_pause(gid)
+                for gid in self.queue.pause_targets() {
+                    if !self.awaiting_torrent_selection(gid)
                         && let Err(error) = self.pause(gid).await
-                    {
-                        first_error.get_or_insert(error);
-                    }
-                }
-                // In-recheck tasks: record the pause intent (staying
-                // paused when they return to the queue) — the pause-all
-                // face covers checking tasks too. The sweep reaches
-                // **both check faces**: previously every
-                // scheduled recheck sat in the checking registry, so the
-                // in-flight loop covered all of them; since the check
-                // pool landed, a
-                // recheck parks in check_pending until the budget gate
-                // admits it (bootstrap parks all N 'checking' rows
-                // before the first pump admits two; forceRecheck beyond
-                // the budget parks the rest) — a member missed here
-                // promotes after pause-all and its recheck requeues
-                // unpaused (the paused task re-activates). The row stays
-                // 'checking' on either face (no persist — the same face
-                // as the in-flight sweep).
-                for gid in self.queue.checking_gids() {
-                    self.queue.set_checking_paused(gid, true);
-                }
-                for gid in self.queue.check_pending_gids() {
-                    self.queue.set_check_pending_paused(gid, true);
-                }
-                // Synthesis pool: the same both-faces
-                // sweep, the check pool's shape one pool over. Since the
-                // synthesis pool landed, a
-                // media task leaves the active face at its Downloading →
-                // Processing gate (the download slot releases there), so
-                // a synthesizing member (processing registry) or a
-                // gate-hung driver (proc_wait) is invisible to the
-                // active sweep above — missed here, the pump's synthesis
-                // segment would still fire the parked member's permit
-                // and every synthesis would run to Done against the
-                // global pause intent (tasks even landing Complete in
-                // results). Flag on whichever synthesis face holds the
-                // gid + the media pause flag + token cancel: the
-                // teardown lands Paused{memory: Processing} (the §3.2
-                // phase memory) and the Ended consume requeues to the
-                // paused queue front — the same landing the single-task
-                // pause arm produces.
-                for gid in self
-                    .queue
-                    .processing_gids()
-                    .into_iter()
-                    .chain(self.queue.proc_wait_gids())
-                {
-                    if self.queue.request_synthesis_pause(gid) {
-                        info!(target: "taiji::core::session", gid = %gid,
-                            "pause-all: synthesis-side member flagged (token cancel racing the gate await / synthesis)");
-                        if let Some(t) = self.running.get(&gid) {
-                            if let Some(p) = t.backend.media_pause() {
-                                p.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            t.token.cancel();
-                        }
-                    }
-                }
-                for entry in self.queue.reserved_snapshot() {
-                    if self.awaiting_torrent_selection(entry.gid) {
-                        continue;
-                    }
-                    if !entry.paused
-                        && let Err(error) = self.set_reserved_paused(entry.gid, true).await
                     {
                         first_error.get_or_insert(error);
                     }
@@ -500,20 +424,7 @@ impl SessionActor {
                 // In-recheck tasks: clear the pause intent (activation
                 // resumes as soon as they return to the queue) — on both
                 // check faces (the parked-face mirror of
-                // pause-all's sweep: a stale intent surviving on a parked
-                // member would requeue it paused after unpause-all). The
-                // synthesis faces are deliberately **not** swept here
-                // (the pool rule): a pause-flagged synthesis member always has a
-                // driver teardown already in flight (the pause face
-                // cancels the token in the same step), so its landing —
-                // requeue to the paused queue front — is fixed at the
-                // Ended consume regardless of a flag clear, the same
-                // posture as the active face's mid-teardown members
-                // (whose rescue is the epoch bump above). Clearing the
-                // flag instead would desynchronize the registry from the
-                // driver's own pause decision (the teardown reads the
-                // media pause flag, not the registry) and finalize the
-                // task into results on a mere unpause-all.
+                // pause-all's sweep). Download, seed and synthesis drivers observe the epoch at teardown.
                 for gid in self.queue.checking_gids() {
                     self.queue.set_checking_paused(gid, false);
                 }
@@ -525,7 +436,7 @@ impl SessionActor {
                         continue;
                     }
                     if entry.paused
-                        && let Err(error) = self.set_reserved_paused(entry.gid, false).await
+                        && let Err(error) = self.unpause(entry.gid).await
                     {
                         if let Some(resume) = held.get(&entry.gid) {
                             self.queue.startup_held.insert(entry.gid, *resume);

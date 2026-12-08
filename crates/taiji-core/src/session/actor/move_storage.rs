@@ -528,7 +528,7 @@ impl SessionActor {
                     "storage move committed");
                 let seed_resume = state.seed_resume && !state.user_paused;
                 self.commit_move(gid, &state.pending).await;
-                if seed_resume {
+                if seed_resume && self.queue.find(gid) == Some(Location::ReservedPaused) {
                     // Seeding provenance: the seed-pause requeue landed
                     // paused; re-enter the seed side (the unpause face
                     // routes seed_parked members back to seeding).

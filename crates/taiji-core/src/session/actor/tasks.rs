@@ -137,6 +137,10 @@ impl SessionActor {
         // Recovery event relay closure (taken before the mutable borrow of
         // `jobs`, same reason as above; the torrent and magnet paths share
         // the same HookRunner mount point).
+        let task_writer = self
+            .persist
+            .as_ref()
+            .map(|writer| writer.for_task(&gid.to_string()));
         let recovery_relay = self.recovery_relay(gid);
         // Startup recovery (task activation / upgrade face): read back the
         // recovered layers from the derived table, re-validate the admission
@@ -526,6 +530,7 @@ impl SessionActor {
                 self.running.insert(
                     gid,
                     RunningTask {
+                        _writer: task_writer.clone(),
                         network: Some(network),
                         token,
                         backend: TaskBackend::Engine {
@@ -833,6 +838,7 @@ impl SessionActor {
                 self.running.insert(
                     gid,
                     RunningTask {
+                        _writer: task_writer.clone(),
                         network: Some(network),
                         token,
                         // The metadata phase has no live handle (the upgrade
@@ -882,6 +888,7 @@ impl SessionActor {
                 self.running.insert(
                     gid,
                     RunningTask {
+                        _writer: task_writer.clone(),
                         network: None,
                         token,
                         // The fetch phase has no live handle (the upgrade
@@ -1015,7 +1022,7 @@ impl SessionActor {
                     opts,
                     per_host: self.http_per_host.clone(),
                     queue_pos: self.row_seq(),
-                    persist: self.persist.clone(),
+                    persist: task_writer.clone(),
                     limiter: Some(Arc::clone(&limiter)),
                     token: token.clone(),
                     metrics: Arc::clone(&self.metrics),
@@ -1086,6 +1093,7 @@ impl SessionActor {
                 self.running.insert(
                     gid,
                     RunningTask {
+                        _writer: task_writer.clone(),
                         network: None,
                         token,
                         // The driver trio assembled at once (live readings /
@@ -1131,6 +1139,7 @@ impl SessionActor {
                 // replacement. A read failure keeps the existing pairs
                 // (degrade, no fake).
                 let mut cfg = mj.cfg.clone();
+                cfg.persist = task_writer.clone();
                 if let Some(p) = self.persist.as_ref() {
                     match p.load_task_cookies(&gid.to_string()).await {
                         Ok(rows) => {
@@ -1169,6 +1178,7 @@ impl SessionActor {
             self.running.insert(
                 gid,
                 RunningTask {
+                    _writer: task_writer.clone(),
                     network: None,
                     token: token_clone,
                     backend: TaskBackend::Media { live, pause },
@@ -1240,6 +1250,21 @@ impl SessionActor {
     /// persistence (terminal rows / row deletion / requeue state rows)
     /// happens synchronously with the dispatch (persist_after_end).
     pub(super) async fn handle_ended(&mut self, gid: Gid, mut outcome: TaskOutcome) {
+        if !self.running.contains_key(&gid) {
+            // A forced removal can detach before its watcher's receipt arrives.
+            return;
+        }
+        if matches!(
+            outcome,
+            TaskOutcome::Fetched(_)
+                | TaskOutcome::Magnet(MagnetEnd::UpgradedPaused { .. })
+                | TaskOutcome::Media(crate::session::media::MediaEnd::DirectLink)
+        ) && self.queue.active_intent(gid) != Some(StopIntent::Running)
+        {
+            // A finished classification may be delivered after the user stopped
+            // this activation. Retire its current job before starting any follow-up.
+            outcome = TaskOutcome::Cancelled;
+        }
         // Task teardown always withdraws the LSD announce (covers pause
         // requeue / upgrade residency / natural terminal states;
         // re-activation re-announces per the gate).
@@ -1256,6 +1281,17 @@ impl SessionActor {
         if let TaskOutcome::Magnet(MagnetEnd::UpgradedPaused { meta, torrent, .. }) = outcome {
             self.residency_upgraded_paused(gid, meta, torrent).await;
             return;
+        }
+        if matches!(
+            &outcome,
+            TaskOutcome::Http(_)
+                | TaskOutcome::Media(
+                    crate::session::media::MediaEnd::Done { .. }
+                        | crate::session::media::MediaEnd::ArchiveHit { .. }
+                        | crate::session::media::MediaEnd::Failed { .. }
+                )
+        ) {
+            self.queue.finish_driver_terminal(gid);
         }
         self.prepare_reopened_selection(gid, &mut outcome);
         // Seeding-residence teardown: the engine of a
@@ -1390,21 +1426,23 @@ impl SessionActor {
             self.pump_all().await;
             return;
         }
+        if is_media && intent == Some(StopIntent::Remove) {
+            self.remove_media_staging(gid).await;
+        }
         let outcome =
             self.retire_and_fire(gid, status, total_len, completed, note.clone(), engine_code);
+        if (is_http || is_media)
+            && matches!(
+                outcome,
+                RetireOutcome::Requeued { paused: false }
+                    | RetireOutcome::RequeuedUnpauseSuperseded
+            )
+        {
+            self.resume_after_driver_pause(gid).await;
+        }
         if !is_http {
             self.persist_after_end(gid, status, note, intent, outcome, upgraded)
                 .await;
-        } else if intent == Some(StopIntent::Remove) {
-            // HTTP remove: delete the row (DeleteHttpTask; the paired
-            // delete clears the cookie rows; not rebuilt on restart).
-            self.http_remove_row(gid).await;
-        }
-        if is_media && intent == Some(StopIntent::Remove) {
-            // Media remove: delete the row (DeleteMediaTask; the FK
-            // cascade clears track/segment/key/format rows + the paired
-            // cookie clear) + the staging tree (the media remove face).
-            self.media_remove_row(gid).await;
         }
         // Terminal cookie close-out: the full
         // terminal set clears the task's unified-table cookie rows —
@@ -1418,7 +1456,10 @@ impl SessionActor {
         // row-delete is not raced (the close-out is idempotent either
         // way); the driver/write-back loops have fully exited before
         // the Ended notice arrives (no concurrent cookie writer).
-        if (is_http || is_media) && matches!(status, StatusKind::Complete | StatusKind::Error) {
+        if (is_http || is_media)
+            && intent != Some(StopIntent::Remove)
+            && matches!(status, StatusKind::Complete | StatusKind::Error)
+        {
             let kind = if is_http {
                 taiji_store::persist::TASK_KIND_HTTP
             } else {
@@ -1561,7 +1602,7 @@ impl SessionActor {
     /// (release-then-backfill — a parked member promotes in this
     /// same tick when the budget freed).
     pub(super) async fn handle_synthesis_ended(&mut self, gid: Gid, outcome: TaskOutcome) {
-        let flags = self.queue.synthesis_flags(gid);
+        let removing = self.queue.synthesis_intent(gid) == Some(StopIntent::Remove);
         let total_len = self
             .running
             .get(&gid)
@@ -1576,10 +1617,13 @@ impl SessionActor {
         // Halt semantics (the same override as retire_and_fire /
         // handle_seeding_ended): a user remove wins over every other
         // terminal.
-        if flags.is_some_and(|(_, rm)| rm) {
+        if removing {
             entry.status = StatusKind::Removed;
         }
         let retired_status = entry.status;
+        if removing {
+            self.remove_media_staging(gid).await;
+        }
         let requeued = self.queue.retire_synthesis(gid, entry);
         // The permit end dies with the driver (an un-granted permit
         // must never outlive its gate — the grant after this point
@@ -1591,12 +1635,15 @@ impl SessionActor {
             // unpause re-enters through the download-side activation
             // and converges back onto the gate (no activation-phase
             // special case — the idempotent re-walk, §4.3).
-            Some(true) => {
+            RetireOutcome::Requeued { paused: true } => {
                 // Media tasks carry no hook face.
                 self.publish(gid, EventKind::Pause);
             }
-            Some(false) => {}
-            None => {
+            RetireOutcome::Requeued { paused: false }
+            | RetireOutcome::RequeuedUnpauseSuperseded => {
+                self.resume_after_driver_pause(gid).await;
+            }
+            RetireOutcome::Result => {
                 if retired_status == StatusKind::Complete {
                     self.metrics.note_task_completed();
                 }
@@ -1614,9 +1661,6 @@ impl SessionActor {
         // the row + staging (the paired cookie clear rides the delete
         // face); the done/error terminals clear the cookies (the
         // full-terminal-set close-out, both families).
-        if flags.is_some_and(|(_, rm)| rm) {
-            self.media_remove_row(gid).await;
-        }
         if matches!(retired_status, StatusKind::Complete | StatusKind::Error) {
             self.terminal_cookie_closeout(
                 gid,
@@ -1882,14 +1926,8 @@ impl SessionActor {
         // the task becomes an error terminal (same shape as the
         // fetch-upgrade arm): no residency, no row.
         if let Err(e) = self.check_queue_admission(meta.resident_estimate_bytes()) {
-            let total = meta.meta.total_len();
-            let entry = self.build_result_entry(gid, StatusKind::Error, total, 0, None);
-            let _ = self.queue.retire_active(gid, entry);
-            self.jobs.remove(&gid);
-            self.running.remove(&gid);
-            warn!(target: "taiji::core::session", gid = %gid, err = %e,
-                "magnet paused-upgrade exceeds queued budget; task recorded as error");
-            self.pump_all().await;
+            self.fail_metadata_upgrade(gid, meta.meta.total_len(), e.to_string())
+                .await;
             return;
         }
         let (dir, seed, down, up, hooks, selected_files, flag_disable_dht, flag_http_seeding, ws) =
@@ -2096,6 +2134,18 @@ impl SessionActor {
         requeued
     }
 
+    /// Settle an admission or decode failure with the same result, event and
+    /// durable phase as a failed driver. Bootstrap must not retry a terminal URL.
+    async fn fail_metadata_upgrade(&mut self, gid: Gid, total: u64, message: String) {
+        warn!(target: "taiji::core::session", %gid, %message, "metadata upgrade failed");
+        let intent = self.queue.active_intent(gid);
+        let status = StatusKind::Error;
+        let landing = self.retire_and_fire(gid, status, total, 0, Some(message.clone()), None);
+        self.persist_after_end(gid, status, Some(message), intent, landing, None)
+            .await;
+        self.pump_all().await;
+    }
+
     /// .torrent URL metadata fetch success: parse + duplicate checks +
     /// in-place upgrade into a real task (keeps the active slot and the
     /// same GID; the engine continues on the same token; isomorphic to the
@@ -2124,42 +2174,22 @@ impl SessionActor {
                     *bt_disable_dht,
                     *enable_http_seeding,
                 ),
-                _ => {
-                    // The task was already removed (a late event from remove
-                    // racing the fetch).
-                    self.queue.drop_active(gid);
-                    self.jobs.remove(&gid);
-                    self.running.remove(&gid);
-                    return;
-                }
+                _ => return,
             };
-        // Capture the top-level attrs before bytes moves into the parse
-        // task (the bittorrent dict source). The raw bytes are the metadata
-        // BLOB; the parse task consumes a clone.
-        let attrs_top = torrent_top_attrs(&bytes);
-        let parsed = {
-            let raw = bytes.clone();
-            tokio::task::spawn_blocking(move || Metainfo::parse(&raw)).await
-        };
-        let meta = match parsed {
-            Ok(Ok(m)) => m,
+        let parsed = tokio::task::spawn_blocking(move || {
+            Metainfo::parse(&bytes).map(|meta| (meta, torrent_top_attrs(&bytes), bytes))
+        })
+        .await;
+        let (meta, attrs_top, bytes) = match parsed {
+            Ok(Ok(parsed)) => parsed,
             Ok(Err(e)) => {
-                let entry = self.build_result_entry(gid, StatusKind::Error, 0, 0, None);
-                let _ = self.queue.retire_active(gid, entry);
-                self.jobs.remove(&gid);
-                self.running.remove(&gid);
-                warn!(target: "taiji::core::session", gid = %gid, %e,
-                    "fetched metadata is not a valid metainfo; task recorded as error");
-                self.pump_all().await;
+                self.fail_metadata_upgrade(gid, 0, format!("invalid fetched metainfo: {e}"))
+                    .await;
                 return;
             }
             Err(e) => {
-                self.queue.drop_active(gid);
-                self.jobs.remove(&gid);
-                self.running.remove(&gid);
-                warn!(target: "taiji::core::session", gid = %gid, %e,
-                    "metadata parse join failed");
-                self.pump_all().await;
+                self.fail_metadata_upgrade(gid, 0, format!("metadata parse task failed: {e}"))
+                    .await;
                 return;
             }
         };
@@ -2177,50 +2207,30 @@ impl SessionActor {
         // case; the metadata is now in hand — over budget = the task
         // becomes an error terminal with no residency, the same error shape
         // as existing upgrade failures).
+        let total_len = meta.meta.total_len();
         if let Err(e) = self.check_queue_admission(meta.resident_estimate_bytes()) {
-            let total = meta.meta.total_len();
-            let entry = self.build_result_entry(gid, StatusKind::Error, total, 0, None);
-            let _ = self.queue.retire_active(gid, entry);
-            self.jobs.remove(&gid);
-            self.running.remove(&gid);
-            warn!(target: "taiji::core::session", gid = %gid, err = %e,
-                "fetched metadata exceeds queued budget; task recorded as error");
-            self.pump_all().await;
+            self.fail_metadata_upgrade(gid, total_len, e.to_string())
+                .await;
             return;
         }
         if self.identity_is_duplicate(&meta.meta.identity, gid) {
-            let total = meta.meta.total_len();
-            let entry = self.build_result_entry(gid, StatusKind::Error, total, 0, None);
-            let _ = self.queue.retire_active(gid, entry);
-            self.jobs.remove(&gid);
-            self.running.remove(&gid);
-            warn!(target: "taiji::core::session", gid = %gid,
-                "fetched metadata duplicates an existing task; recorded as error");
-            self.pump_all().await;
+            self.fail_metadata_upgrade(
+                gid,
+                total_len,
+                "fetched torrent duplicates an existing task".into(),
+            )
+            .await;
             return;
         }
-        // The upgrade product shares a dest (dir+name) with an existing
-        // task = both write the same data file — closed the same way as an
-        // identity duplicate (at the upgrade accept point the task already
-        // occupies a slot; rejection = record an error terminal, never
-        // reach the engine).
-        {
-            let name = derive_name(&meta.meta);
-            if self.torrent_dest_is_occupied(&dir, &name, gid) {
-                let total = meta.meta.total_len();
-                let entry = self.build_result_entry(gid, StatusKind::Error, total, 0, None);
-                let _ = self.queue.retire_active(gid, entry);
-                self.jobs.remove(&gid);
-                self.running.remove(&gid);
-                warn!(target: "taiji::core::session", gid = %gid,
-                    dest = %dir.join(&name).display(),
-                    "fetched metadata dest conflicts with an active BT task; \
-                     recorded as error (taiji.bt.path_conflict)");
-                self.pump_all().await;
-                return;
-            }
+        if self.torrent_dest_is_occupied(&dir, &derive_name(&meta.meta), gid) {
+            self.fail_metadata_upgrade(
+                gid,
+                total_len,
+                "taiji.bt.path_conflict: torrent output already in use".into(),
+            )
+            .await;
+            return;
         }
-        let total_len = meta.meta.total_len();
         let tiers = tiers_from_metainfo(&meta);
         let url_list = meta.url_list.clone();
         let meta = Arc::new(meta);
@@ -2235,7 +2245,7 @@ impl SessionActor {
             &derive_name(&meta.meta),
             &cfg,
         );
-        super::super::persist::fill_torrent_identity(&mut row, &meta, bytes.clone());
+        super::super::persist::fill_torrent_identity(&mut row, &meta, bytes);
         let files = file_rows(&row.gid, &meta.meta.files);
         self.persist_row(row, files).await;
         self.jobs.insert(
@@ -3685,20 +3695,7 @@ impl SessionActor {
         {
             self.commit_torrent_phase(gid, TaskPhase::Paused).await?;
         }
-        if let Some(resume) = self.queue.startup_held.get_mut(&gid) {
-            *resume = false;
-        }
-        // A user pause during an in-flight storage move overrides the
-        // move's own reactivation intent (no auto seed re-entry / the
-        // restart requeue stays paused by this flag's record).
-        if let Some(state) = self.moving.get_mut(&gid) {
-            state.user_paused = true;
-        }
-        // The same override face for an in-flight file rename.
-        if let Some(state) = self.renaming.get_mut(&gid) {
-            state.user_paused = true;
-        }
-        match location {
+        let reply = match location {
             Some(Location::Active) => {
                 if self.queue.request_user_pause(gid) {
                     if let Some(t) = self.running.get(&gid) {
@@ -3791,7 +3788,21 @@ impl SessionActor {
             _ => Err(SessionError::failed(format!(
                 "GID#{gid} cannot be paused now"
             ))),
+        }?;
+        if let Some(resume) = self.queue.startup_held.get_mut(&gid) {
+            *resume = false;
         }
+        // A user pause during an in-flight storage move overrides the
+        // move's own reactivation intent (no auto seed re-entry / the
+        // restart requeue stays paused by this flag's record).
+        if let Some(state) = self.moving.get_mut(&gid) {
+            state.user_paused = true;
+        }
+        // The same override face for an in-flight file rename.
+        if let Some(state) = self.renaming.get_mut(&gid) {
+            state.user_paused = true;
+        }
+        Ok(reply)
     }
 
     /// unpause. ReservedPaused → normal resume (back to the waiting
@@ -3836,33 +3847,14 @@ impl SessionActor {
             // the reactivation occupies a seed slot (or parks back into
             // seed_wait when the budget is full), never a download
             // slot. The download-slot count is untouched throughout.
-            Some(Location::ReservedPaused)
-                if self.seed_parked.contains(&gid) && self.moving.contains_key(&gid) =>
-            {
-                // Storage move in flight: the payload is relocating —
-                // activation on either side must wait for the commit's
-                // pump. Record the resume intent on the queue entry and
-                // answer; the commit re-enters (download-side fillup
-                // converges onto the seed side at SeedingStarted).
-                self.queue.startup_held.remove(&gid);
-                if let Some(entry) = self.queue.reserved_entry_mut(gid) {
-                    entry.paused = false;
-                }
-                Ok(CommandReply::Gid(gid))
-            }
             Some(Location::ReservedPaused) if self.seed_parked.contains(&gid) => {
                 self.commit_torrent_phase(gid, TaskPhase::Seeding).await?;
                 self.queue.startup_held.remove(&gid);
                 self.queue.remove_reserved(gid);
                 self.seed_parked.remove(&gid);
-                let budget = self.global.seed_budget();
-                if budget == 0 || self.queue.seeding_len() < budget {
-                    self.activate_seed(gid).await;
-                } else {
-                    self.queue.push_seed_wait(gid);
-                    info!(target: "taiji::core::session", gid = %gid,
-                        "seed budget full: unparked task re-queued into seed_wait");
-                }
+                // The normal pump admits this FIFO once both the seed budget
+                // and any move/rename hold permit it.
+                self.queue.push_seed_wait(gid);
                 Ok(CommandReply::Gid(gid))
             }
             Some(Location::ReservedPaused) => {
@@ -4042,24 +4034,19 @@ impl SessionActor {
             "media entry classified as a direct file; converted to the HTTP task family");
     }
 
-    /// Media remove: delete the row (the FK cascade clears track/
-    /// segment/key/format children; the delete face pairs its own
-    /// cookie clear) + the staging tree (the media remove face) + an
-    /// **unconditional idempotent** cookie clear — a waiting media
-    /// task's creation-time cookie rows exist **without** a
-    /// media_task row (the row first lands inside Resolving), and
-    /// delete_media_task's paired clear only runs when the row was
-    /// actually deleted, so the row-less form is cleared here (every
-    /// remove path funnels through this face: the graceful teardown
-    /// arm, the active-force arm, and the reserved remove arms).
-    async fn media_remove_row(&mut self, gid: Gid) {
-        if let Some(p) = self.persist.as_ref() {
-            let _ = p.delete_media_task(&gid.to_string()).await;
-            let _ = p.clear_task_cookies(&gid.to_string()).await;
-        }
-        if let Some(Job::Media(mj)) = self.jobs.get(&gid) {
-            let gid_dir = mj.cfg.staging_gid_dir();
-            let _ = taiji_media::remove_staging(&gid_dir);
+    pub(super) async fn remove_media_staging(&self, gid: Gid) {
+        let Some(Job::Media(job)) = self.jobs.get(&gid) else {
+            return;
+        };
+        let dir = job.cfg.staging_gid_dir();
+        match tokio::task::spawn_blocking(move || taiji_media::remove_staging(&dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                warn!(target: "taiji::core::session", %gid, %error, "media staging cleanup failed")
+            }
+            Err(error) => {
+                warn!(target: "taiji::core::session", %gid, %error, "media staging cleanup task failed")
+            }
         }
     }
 
@@ -4297,14 +4284,8 @@ impl SessionActor {
     /// Persistence decision: SPEC §5.3's state set has no `removed`, and
     /// aria2's session save also does not persist removed tasks
     /// (SessionSerializer.cc: FINISHED/REMOVED need --force-save) →
-    /// **remove = DeleteTorrent** (row-level FK cascade clears the child
-    /// tables); force deletes here immediately, a normal remove deletes via
-    /// the teardown event's remove-flag dispatch (persist_after_end).
-    /// HTTP tasks: the row write face is **DeleteHttpTask** (the previous
-    /// tombstone write face was a no-op when the mirror was absent — a
-    /// reserved task / already removed — so "add then remove, and the task
-    /// resurrects after restart"; deleting the row also FK-cascades the
-    /// task cookies away, the delete-clears backstop half).
+    /// Commit retirement in SQLite before acknowledging removal. The engine
+    /// may still be stopping; its late writes cannot recreate the task.
     pub(super) async fn remove(&mut self, gid: Gid) -> Result<CommandReply, SessionError> {
         self.remove_inner(gid, false).await
     }
@@ -4321,7 +4302,28 @@ impl SessionActor {
     /// public entries are [`Self::remove`] (graceful) and
     /// [`Self::force_remove`] (immediate abort).
     async fn remove_inner(&mut self, gid: Gid, force: bool) -> Result<CommandReply, SessionError> {
-        match self.queue.find(gid) {
+        let location = self.queue.find(gid);
+        if matches!(location, None | Some(Location::Result)) {
+            return Err(SessionError::failed(format!(
+                "Active Download not found for GID#{gid}"
+            )));
+        }
+        // The session owns admission and the writer owns ordering against
+        // queued driver checkpoints. On failure the task can still be retried.
+        if !self.removal_pending(gid)
+            && let Some(writer) = &self.persist
+        {
+            writer
+                .remove_task(&gid.to_string())
+                .await
+                .map_err(|e| SessionError::failed(format!("cannot remove GID#{gid}: {e}")))?;
+        }
+        self.rows.remove(&gid.to_string());
+        self.queue.startup_held.remove(&gid);
+        self.seed_parked.remove(&gid);
+        self.moving.remove(&gid);
+        self.renaming.remove(&gid);
+        match location {
             Some(Location::Active) => {
                 if !self.queue.request_remove(gid) {
                     return Err(SessionError::failed(format!(
@@ -4395,43 +4397,21 @@ impl SessionActor {
                     self.lsd_withdraw(gid).await;
                     let entry = self.build_result_entry(gid, StatusKind::Removed, total, 0, None);
                     let _ = self.queue.retire_active(gid, entry);
-                    // Media force-remove: delete the row (the paired
-                    // cookie clear rides the delete face) + the staging
-                    // tree BEFORE the job payload goes (media_remove_row
-                    // reads the staging dir off the job) — the force
-                    // path has no teardown event, nothing else would.
+                    // Capture the staging path before releasing the media job.
                     if matches!(self.jobs.get(&gid), Some(Job::Media(_))) {
-                        self.media_remove_row(gid).await;
+                        self.remove_media_staging(gid).await;
                     }
                     self.jobs.remove(&gid);
                     self.publish(gid, EventKind::Stop);
-                    // Row deletion (FK cascade clears file/progress/tracker
-                    // rows) + HTTP row deletion (the paired delete clears
-                    // the cookie rows) + closeout registry removal.
-                    self.persist_remove_row(gid).await;
-                    self.http_remove_row(gid).await;
                 } else if let Some(t) = self.running.get(&gid) {
                     t.token.cancel();
                 }
                 Ok(CommandReply::Gid(gid))
             }
             Some(Location::Reserved) | Some(Location::ReservedPaused) => {
+                self.remove_media_staging(gid).await;
                 self.queue.remove_reserved(gid);
-                // Media remove on the reserved arms (waiting/paused):
-                // delete the row + staging and clear the cookie rows —
-                // BEFORE the job payload goes (media_remove_row reads
-                // the staging dir off the job). The unconditional
-                // clear covers the never-activated waiting form whose
-                // creation-time cookie rows have no media_task row
-                // (delete_media_task's paired clear is row-scoped);
-                // for the paused-after-activation form the row delete
-                // also closes the restart-resurrection face.
-                if matches!(self.jobs.get(&gid), Some(Job::Media(_))) {
-                    self.media_remove_row(gid).await;
-                }
                 self.jobs.remove(&gid);
-                self.persist_remove_row(gid).await;
-                self.http_remove_row(gid).await;
                 Ok(CommandReply::Gid(gid))
             }
             // Check pool (in flight or parked): cancel the recheck (the
@@ -4445,7 +4425,6 @@ impl SessionActor {
                 self.queue.remove_check_pending(gid);
                 self.checking_progress.remove(&gid);
                 self.jobs.remove(&gid);
-                self.persist_remove_row(gid).await;
                 info!(target: "taiji::core::session", gid = %gid,
                     "task removed during recheck (recheck cancelled)");
                 Ok(CommandReply::Gid(gid))
@@ -4483,7 +4462,6 @@ impl SessionActor {
                     self.queue.record_result(entry);
                     self.jobs.remove(&gid);
                     self.publish(gid, EventKind::Stop);
-                    self.persist_remove_row(gid).await;
                 } else if let Some(t) = self.running.get(&gid) {
                     t.token.cancel();
                 }
@@ -4496,7 +4474,6 @@ impl SessionActor {
                 self.queue.remove_seed_wait(gid);
                 self.jobs.remove(&gid);
                 self.seed_parked.remove(&gid);
-                self.persist_remove_row(gid).await;
                 Ok(CommandReply::Gid(gid))
             }
             // Synthesis pool: remove as usual — graceful =
@@ -4529,9 +4506,9 @@ impl SessionActor {
                     self.media_gate_tx.remove(&gid);
                     let entry = self.build_result_entry(gid, StatusKind::Removed, total, 0, None);
                     self.queue.record_result(entry);
+                    self.remove_media_staging(gid).await;
                     self.jobs.remove(&gid);
                     self.publish(gid, EventKind::Stop);
-                    self.media_remove_row(gid).await;
                     // The force detach released the synthesis slot (and
                     // possibly a requeue order): the parked members
                     // backfill in this command's own pump
@@ -4545,23 +4522,6 @@ impl SessionActor {
             _ => Err(SessionError::failed(format!(
                 "Active Download not found for GID#{gid}"
             ))),
-        }
-    }
-
-    /// HTTP row deletion (the remove/forceRemove closeout; a normal
-    /// remove's deletion funnels here after the teardown path's is_http
-    /// split — idempotent at both call sites). DeleteHttpTask deletes the
-    /// row by gid in one message, no mirror needed (structurally removes
-    /// the old ordering defect); the paired delete clears the cookie
-    /// rows (no FK on the unified table). No-op for non-HTTP
-    /// tasks (independent tables).
-    pub(super) async fn http_remove_row(&mut self, gid: Gid) {
-        let Some(p) = self.persist.as_ref() else {
-            return;
-        };
-        if let Err(e) = p.delete_http_task(&gid.to_string()).await {
-            warn!(target: "taiji::core::session", gid = %gid, %e,
-                "http task row delete failed");
         }
     }
 }

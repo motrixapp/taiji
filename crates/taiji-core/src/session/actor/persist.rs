@@ -12,20 +12,8 @@ use super::*;
 use crate::session::queue::RetireOutcome;
 
 impl SessionActor {
-    /// Final persistence after a task ends (called after retire; flags
-    /// = pre-retire snapshot):
-    /// - remove flag -> DeleteTorrent (decision in [`Self::remove`]);
-    /// - pause/restart flag -> paused/queued row (task not terminal);
-    /// - natural terminal states: Complete -> done terminal row,
-    ///   Error -> error terminal row (error_msg rides with the row) —
-    ///   persists the DownloadResult (SPEC §5.3 state set);
-    /// - everything else (shutdown-interrupted, classified Removed) ->
-    ///   queued row = unfinished task (aria2 saveInProgress semantics:
-    ///   resumed after restart, not lost).
-    /// - flags = None (forceRemove immediate teardown / late event) ->
-    ///   the row was already handled by remove; nothing more to do.
-    ///   `upgraded` (magnet upgrade product) refreshes the row content
-    ///   first.
+    /// Persist the final queue disposition or terminal result. An explicit
+    /// removal has already committed and takes precedence over late metadata.
     pub(super) async fn persist_after_end(
         &mut self,
         gid: Gid,
@@ -35,6 +23,10 @@ impl SessionActor {
         landing: RetireOutcome,
         upgraded: Option<(Arc<Metainfo>, Vec<u8>)>,
     ) {
+        if intent == Some(StopIntent::Remove) {
+            // The remove command has already committed deletion.
+            return;
+        }
         let gid_hex = gid.to_string();
         if let Some((meta, torrent)) = upgraded {
             let cfg = self.job_config(&gid);
@@ -59,13 +51,10 @@ impl SessionActor {
             }
             self.persist_row(row, files).await;
         }
-        let Some(intent) = intent else {
-            return;
-        };
-        if intent == StopIntent::Remove {
-            self.persist_remove_row(gid).await;
+        if intent.is_none() {
             return;
         }
+
         let state = match landing {
             RetireOutcome::Requeued { paused: true } => TaskPhase::Paused,
             RetireOutcome::Requeued { paused: false }
@@ -527,18 +516,6 @@ impl SessionActor {
             if let Err(e) = p.upsert_torrent(row, files).await {
                 warn!(target: "taiji::core::session", gid = %gid, %e,
                     "torrent config persist failed");
-            }
-        }
-    }
-
-    /// Row deletion (remove face; the mirror is dropped in step).
-    pub(super) async fn persist_remove_row(&mut self, gid: Gid) {
-        let gid_hex = gid.to_string();
-        self.rows.remove(&gid_hex);
-        if let Some(p) = &self.persist {
-            if let Err(e) = p.delete_torrent(&gid_hex).await {
-                warn!(target: "taiji::core::session", gid = %gid_hex, %e,
-                    "torrent row delete failed");
             }
         }
     }

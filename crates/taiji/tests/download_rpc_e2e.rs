@@ -103,6 +103,7 @@ fn query_param<'a>(query: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// Fake tracker handle: port + registry probe (seeder announce readiness).
 struct TrackerHandle {
     port: u16,
+    allow_announces: tokio::sync::watch::Sender<bool>,
     registry: Arc<Mutex<HashMap<[u8; 20], Vec<u16>>>>,
 }
 
@@ -132,12 +133,14 @@ async fn spawn_fake_tracker() -> TrackerHandle {
         .port();
     let registry: Arc<Mutex<HashMap<[u8; 20], Vec<u16>>>> = Arc::new(Mutex::new(HashMap::new()));
     let reg_task = Arc::clone(&registry);
+    let (allow_announces, announced) = tokio::sync::watch::channel(true);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
             let registry = Arc::clone(&reg_task);
+            let mut announced = announced.clone();
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -174,6 +177,11 @@ async fn spawn_fake_tracker() -> TrackerHandle {
                     b.extend_from_slice(b"d8:completei1eee");
                     b
                 } else {
+                    // Gate before registration as well as before replying: either
+                    // endpoint can initiate a peer connection once it learns a port.
+                    if announced.wait_for(|allow| *allow).await.is_err() {
+                        return;
+                    }
                     let aport = query_param(&query, b"port")
                         .and_then(|v| String::from_utf8_lossy(v).parse::<u16>().ok());
                     let peers = {
@@ -210,7 +218,11 @@ async fn spawn_fake_tracker() -> TrackerHandle {
             });
         }
     });
-    TrackerHandle { port, registry }
+    TrackerHandle {
+        port,
+        registry,
+        allow_announces,
+    }
 }
 
 /// taiji subprocess (stderr written to a file for failure diagnosis;
@@ -470,7 +482,7 @@ fn pstr(p: &std::path::Path) -> &str {
 /// Readiness = the infohash appears in the tracker registry (rqbit's
 /// announce arrived). Locking: the caller holds SWARM_GATE for the
 /// whole test body; this function takes no lock.
-async fn spawn_swarm(tag: &str) -> (PathBuf, Proc, PathBuf, [u8; 20]) {
+async fn spawn_swarm(tag: &str) -> (PathBuf, Proc, PathBuf, [u8; 20], TrackerHandle) {
     let tracker = spawn_fake_tracker().await;
     let tmp = temp_dir(tag);
     let payload = tmp.join("payload");
@@ -502,7 +514,7 @@ async fn spawn_swarm(tag: &str) -> (PathBuf, Proc, PathBuf, [u8; 20]) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    (tmp, seeder, dl_dir, ih)
+    (tmp, seeder, dl_dir, ih, tracker)
 }
 
 const SWARM_SECRET: &str = "dlrpc-sekrit";
@@ -514,7 +526,8 @@ const SWARM_SECRET: &str = "dlrpc-sekrit";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn download_with_rpc_full_lifecycle_e2e() {
     let _gate = SWARM_GATE.lock().await;
-    let (tmp, _seeder, dl_dir, ih) = spawn_swarm("lifecycle").await;
+    let (tmp, _seeder, dl_dir, ih, tracker) = spawn_swarm("lifecycle").await;
+    tracker.allow_announces.send_replace(false);
     let torrent_path = tmp.join("bench.torrent");
 
     // WS subscription first (the event window covers the whole download).
@@ -529,6 +542,9 @@ async fn download_with_rpc_full_lifecycle_e2e() {
             "--listen-port",
             &free_port().to_string(),
             "--enable-rpc",
+            "--enable-dht=false",
+            "--enable-dht6=false",
+            "--bt-lsd=false",
             "--rpc-listen-port",
             &dl_rpc.to_string(),
             "--rpc-secret",
@@ -556,6 +572,8 @@ async fn download_with_rpc_full_lifecycle_e2e() {
         "gid = hex16 (the GroupId::toHex semantics, u64)"
     );
 
+    // The WebSocket subscription and active-state sample are established.
+    tracker.allow_announces.send_replace(true);
     // The completion event arrives (canonical name taiji.onBtDownloadComplete).
     let frame = ws_wait_event(&mut ws, "onBtDownloadComplete", Duration::from_secs(90)).await;
     assert!(
@@ -629,7 +647,7 @@ async fn download_with_rpc_full_lifecycle_e2e() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bare_download_without_rpc_snapshot() {
     let _gate = SWARM_GATE.lock().await;
-    let (tmp, _seeder, dl_dir, _ih) = spawn_swarm("bare").await;
+    let (tmp, _seeder, dl_dir, _ih, _tracker) = spawn_swarm("bare").await;
     let torrent_path = tmp.join("bench.torrent");
     let leecher = spawn_taiji(
         &tmp,

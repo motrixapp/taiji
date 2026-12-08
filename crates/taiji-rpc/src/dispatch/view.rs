@@ -139,6 +139,11 @@ pub(crate) fn encode_reply(reply: CommandReply) -> Result<Value, CommandReply> {
             "kind": tree.kind,
             "formats": tree.formats.iter().map(format_node_json).collect::<Vec<_>>(),
         })),
+        CommandReply::StartupTasks{session_id,hold_enabled,tasks,next_after} => Ok(json!({
+            "sessionId":session_id,"holdEnabled":hold_enabled,
+            "tasks": tasks.into_iter().map(|(gid,resume)|json!({"gid":gid.to_string(),"resume":resume})).collect::<Vec<_>>(),
+            "nextAfter":next_after.map(|gid|gid.to_string())
+        })),
         CommandReply::SessionInfo { session_id } => Ok(json!({ "sessionId": session_id })),
         CommandReply::UriChange { deleted, added } => Ok(json!([deleted, added])),
         // taiji.addTracker/removeTracker reply: a self-describing dict

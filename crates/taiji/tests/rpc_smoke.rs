@@ -188,3 +188,109 @@ fn cli_rpc_listen_port_smoke_and_rpc_shutdown_exits_cleanly() {
         "graceful shutdown must exit 0 within budget"
     );
 }
+
+struct RecoveryDaemon(Child);
+
+impl Drop for RecoveryDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn recovery_daemon(dir: &std::path::Path, hold: bool) -> (RecoveryDaemon, u16) {
+    let port = free_port();
+    let child = Command::new(env!("CARGO_BIN_EXE_taiji"))
+        .current_dir(dir)
+        .arg("--sqlite3-db-path")
+        .arg(dir.join("state.sqlite3"))
+        .arg("--dir")
+        .arg(dir)
+        .args([
+            "--rpc-secret=smoke-sekrit",
+            "--enable-dht=false",
+            "--enable-dht6=false",
+            "--bt-lsd=false",
+        ])
+        .arg(format!("--rpc-listen-port={port}"))
+        .env("MOTRIX_TAIJI_STARTUP_HOLD", if hold { "1" } else { "0" })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn: {e}"));
+    let child = RecoveryDaemon(child);
+    assert!(wait_port_open(port, Duration::from_secs(10)));
+    (child, port)
+}
+
+fn native_call(port: u16, method: &str, args: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut params = vec![serde_json::json!("token:smoke-sekrit")];
+    params.extend(args);
+    let (_,body)=rpc_post(port,&serde_json::json!({"jsonrpc":"2.0","id":1,"method":format!("taiji.{method}"),"params":params}).to_string());
+    serde_json::from_str(&body).unwrap_or_else(|e| panic!("RPC response {body}: {e}"))
+}
+
+#[test]
+fn media_admission_survives_kill_before_resolution_and_reconciles_one_session() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let source = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
+    source
+        .set_nonblocking(true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let url = format!(
+        "http://{}/index.m3u8",
+        source.local_addr().unwrap_or_else(|e| panic!("{e}"))
+    );
+    let gid = "00000000000000a7";
+    let add = vec![
+        json!(url),
+        json!({"pause":"true","gid":gid,"out":"clip.mp4"}),
+    ];
+    let (first, port) = recovery_daemon(dir.path(), false);
+    let old = native_call(port, "getSessionInfo", vec![])["result"]["sessionId"].clone();
+    assert_eq!(native_call(port, "addMedia", add.clone())["result"], gid);
+    drop(first); // Kill immediately after the RPC acknowledgement.
+    let (_second, port) = recovery_daemon(dir.path(), true);
+    let page = native_call(port, "listStartupTasks", vec![])["result"].clone();
+    assert_eq!(page["holdEnabled"], true);
+    assert_eq!(page["tasks"], json!([{"gid":gid,"resume":false}]));
+    assert_eq!(page["nextAfter"], serde_json::Value::Null);
+    assert_ne!(page["sessionId"], old);
+    assert_eq!(native_call(port, "addMedia", add.clone())["result"], gid);
+    let mut conflict = add;
+    conflict[1]["out"] = json!("changed.mp4");
+    assert!(native_call(port, "addMedia", conflict)["error"].is_object());
+    for method in ["releaseStartupTasks", "discardStartupTask"] {
+        let arg = if method == "releaseStartupTasks" {
+            json!([gid])
+        } else {
+            json!(gid)
+        };
+        assert!(native_call(port, method, vec![old.clone(), arg])["error"].is_object());
+    }
+    assert_eq!(
+        native_call(
+            port,
+            "releaseStartupTasks",
+            vec![page["sessionId"].clone(), json!([gid])]
+        )["result"],
+        "OK"
+    );
+    assert_eq!(
+        native_call(port, "tellStatus", vec![json!(gid), json!(["status"])])["result"]["status"],
+        "paused"
+    );
+    assert!(matches!(source.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    for _ in 0..2 {
+        assert_eq!(
+            native_call(
+                port,
+                "discardStartupTask",
+                vec![page["sessionId"].clone(), json!(gid)]
+            )["result"],
+            "OK"
+        );
+    }
+    assert!(native_call(port, "tellStatus", vec![json!(gid)])["error"].is_object());
+}

@@ -1632,6 +1632,46 @@ pub(super) enum DriveStop {
     ContentRestart,
 }
 
+pub(super) fn fresh_http_row(
+    gid: Gid,
+    url: String,
+    dir: &Path,
+    out: Option<String>,
+    opts: &HttpTaskOpts,
+    queue_pos: i64,
+) -> HttpTaskRow {
+    HttpTaskRow {
+        gid: gid.to_string(),
+        url,
+        final_url: String::new(),
+        mirrors_json: None,
+        state: TaskPhase::Queued.as_v1_str().into(),
+        queue_pos,
+        dir: dir.display().to_string(),
+        out: out.unwrap_or_default(),
+        // The concurrency intent is frozen onto the row: the
+        // starting concurrency on resume/reactivation is the same
+        // value as the first run (AIMD start + loop cap) — after a
+        // kill -9, bootstrap replays this face instead of degrading
+        // to a single connection via session defaults.
+        config_json: HttpPersistConfig {
+            concurrency: Some(HttpConcurrencyPersist::of(opts)),
+            ..HttpPersistConfig::default()
+        }
+        .to_json(),
+        probe_json: None,
+        validator_digest: None,
+        block_size: opts.block_size as i64,
+        block_bitmap: None,
+        block_count: None,
+        total_done: 0,
+        error_code: None,
+        error_msg: None,
+        created_at: now_epoch(),
+        updated_at: now_epoch(),
+    }
+}
+
 /// Activation entry: spawns the driver task and returns the live counters
 /// handle, the row mirror, the pause flag and the driver `JoinHandle` (the
 /// actor watcher consumes `DriveStop` into `TaskNotice::Ended` — the same
@@ -1660,36 +1700,14 @@ pub(super) fn spawn_http_task(
         Some(m) => m,
         None => Arc::new(StdMutex::new(match &run.restore {
             Some(r) => r.clone(),
-            None => HttpTaskRow {
-                gid: run.gid.to_string(),
-                url: run.uris.first().cloned().unwrap_or_default(),
-                final_url: String::new(),
-                mirrors_json: None,
-                state: TaskPhase::Queued.as_v1_str().into(),
-                queue_pos: run.queue_pos,
-                dir: run.dir.display().to_string(),
-                out: String::new(),
-                // The concurrency intent is frozen onto the row: the
-                // starting concurrency on resume/reactivation is the same
-                // value as the first run (AIMD start + loop cap) — after a
-                // kill -9, bootstrap replays this face instead of degrading
-                // to a single connection via session defaults.
-                config_json: HttpPersistConfig {
-                    concurrency: Some(HttpConcurrencyPersist::of(&run.opts)),
-                    ..HttpPersistConfig::default()
-                }
-                .to_json(),
-                probe_json: None,
-                validator_digest: None,
-                block_size: run.opts.block_size as i64,
-                block_bitmap: None,
-                block_count: None,
-                total_done: 0,
-                error_code: None,
-                error_msg: None,
-                created_at: now_epoch(),
-                updated_at: now_epoch(),
-            },
+            None => fresh_http_row(
+                run.gid,
+                run.uris.first().cloned().unwrap_or_default(),
+                &run.dir,
+                run.out.clone(),
+                &run.opts,
+                run.queue_pos,
+            ),
         })),
     };
     let initial_cfg = HttpPersistConfig::from_json(&crate::lock(&mirror).config_json);

@@ -104,13 +104,8 @@ fn task_row_exists(conn: &Connection, gid: &str) -> Result<bool, StoreError> {
 /// payload `task_kind`. Dangling-task policy (the FK-free table's
 /// replacement discipline): a `http` payload requires an existing
 /// http_task row (the family's invariant — cookies never outlive their
-/// http task row); a `media` payload is accepted without a media_task
-/// row because addMedia lands cookies at creation while the media_task
-/// row first lands inside Resolving (the pipeline's row lifecycle)
-/// — the single-writer serialization keeps the ordering
-/// durable, and a media cookie row whose task never materialized is an
-/// orphan the startup GC clears (the task is unrecoverable without its
-/// row). Payload order is irrelevant (both sides are normalized to
+/// http task row). Media may still be represented by its admission before
+/// resolution. Payload order is irrelevant (both sides are normalized to
 /// primary-key order before comparison).
 pub(super) fn upsert_task_cookies(
     conn: &mut Connection,
@@ -143,9 +138,19 @@ pub(super) fn upsert_task_cookies(
         return Ok(PersistOutcome::SkippedUnchanged);
     }
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM task_cookie WHERE gid = ?1", params![gid])?;
-    for c in &proposed {
-        tx.execute(
+    replace_cookie_rows(&tx, gid, &proposed)?;
+    tx.commit()?;
+    Ok(PersistOutcome::Written)
+}
+
+pub(super) fn replace_cookie_rows(
+    conn: &Connection,
+    gid: &str,
+    rows: &[TaskCookieRow],
+) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM task_cookie WHERE gid = ?1", params![gid])?;
+    for c in rows {
+        conn.execute(
             &format!(
                 "INSERT INTO task_cookie ({TASK_COOKIE_COLS})
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
@@ -164,8 +169,7 @@ pub(super) fn upsert_task_cookies(
             ],
         )?;
     }
-    tx.commit()?;
-    Ok(PersistOutcome::Written)
+    Ok(())
 }
 
 /// Clear a task's cookies (the terminal close-out entry: the
@@ -222,7 +226,7 @@ pub(super) fn read_cookie_row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task
 
 /// Startup GC ("the startup GC cleans crash orphans"). One transaction, three
 /// residue classes:
-/// - orphans: rows whose gid has no http_task and no media_task row
+/// - orphans: rows whose GID has no task row or pending admission
 ///   (crash between the task-row delete and the paired cookie delete);
 /// - terminal residue: rows whose task row sits at done/error (crash
 ///   before the terminal clear fired) — error-form groups are reported
@@ -240,7 +244,7 @@ pub(super) fn sweep_task_cookies(
     // (a) Orphans: no parent row in either family.
     let orphaned = tx.execute(
         "DELETE FROM task_cookie WHERE gid NOT IN (SELECT gid FROM http_task)
-         AND gid NOT IN (SELECT gid FROM media_task)",
+         AND gid NOT IN (SELECT gid FROM media_task) AND gid NOT IN (SELECT gid FROM media_admission WHERE pending_json IS NOT NULL)",
         [],
     )?;
     // (b) Terminal residue, collected per (gid, task_kind) before

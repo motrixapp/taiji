@@ -594,7 +594,7 @@ pub(super) fn load_media_format(
 /// queue_pos; the arrival order is the stable key).
 pub(super) fn load_media_tasks_at_startup(
     conn: &Connection,
-) -> Result<Vec<MediaTaskRow>, StoreError> {
+) -> Result<Vec<(Option<i64>, MediaTaskRow)>, StoreError> {
     let active_states = TaskPhase::active_words(TaskFamily::Media);
     let placeholders = active_states
         .iter()
@@ -602,13 +602,12 @@ pub(super) fn load_media_tasks_at_startup(
         .collect::<Vec<_>>()
         .join(", ");
     let mut stmt = conn.prepare(&format!(
-        "SELECT {MEDIA_TASK_READ_COLS} FROM media_task WHERE state IN ({placeholders}) \
+        "SELECT {MEDIA_TASK_READ_COLS},queue_pos FROM media_task WHERE state IN ({placeholders}) \
          ORDER BY created_at, gid"
     ))?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(active_states.iter()),
-        read_media_task_row,
-    )?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(active_states.iter()), |r| {
+        Ok((r.get(18)?, read_media_task_row(r)?))
+    })?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
@@ -660,6 +659,10 @@ pub(super) fn set_reserved_media_pause(
     paused: bool,
 ) -> Result<Option<MediaTaskRow>, StoreError> {
     let tx = conn.transaction()?;
+    let pending = tx.execute(
+        "UPDATE media_admission SET paused=?2 WHERE gid=?1 AND pending_json IS NOT NULL",
+        params![gid, paused],
+    )?;
     if paused {
         tx.execute(
             "UPDATE media_task SET state = ?2, updated_at = ?3
@@ -676,6 +679,11 @@ pub(super) fn set_reserved_media_pause(
         unpause_media_task(&tx, gid)?;
     }
     let row = load_media_task(&tx, gid)?;
+    if row.is_none() && pending == 0 {
+        return Err(StoreError::Internal(format!(
+            "missing media admission for GID#{gid}"
+        )));
+    }
     tx.commit()?;
     Ok(row)
 }
@@ -1242,9 +1250,9 @@ mod tests {
         assert!(upsert_media_task(&mut c, &terminal).is_ok());
         let startup = load_media_tasks_at_startup(&c).ok().unwrap_or_default();
         assert_eq!(startup.len(), 1);
-        assert_eq!(startup[0].gid, gid);
-        assert_eq!(startup[0].selector_json.as_deref(), Some("best"));
-        assert_eq!(startup[0].output_name.as_deref(), Some("clip.mp4"));
+        assert_eq!(startup[0].1.gid, gid);
+        assert_eq!(startup[0].1.selector_json.as_deref(), Some("best"));
+        assert_eq!(startup[0].1.output_name.as_deref(), Some("clip.mp4"));
         // Single-row read (any state).
         assert_eq!(
             load_media_task(&c, done_gid)

@@ -1759,6 +1759,150 @@ fn media_task_row(gid: &str, state: &str) -> MediaTaskRow {
     }
 }
 
+#[test]
+fn v5_media_rows_keep_their_restore_order_when_admissions_are_introduced() {
+    let path = tmp_db("v5-media-order");
+    let mut old = ok(crate::persist::open_and_migrate_up_to(&path, 5), "v5");
+    let gids = ["8000000000000002", "8000000000000001"];
+    for gid in gids {
+        ok(
+            write_media::upsert_media_task(&mut old, &media_task_row(gid, "paused")),
+            "old media",
+        );
+    }
+    drop(old);
+    let db = ok(open_and_migrate(&path), "upgrade");
+    let rows = ok(
+        write_media::load_media_tasks_at_startup(&db),
+        "ranked media",
+    );
+    assert_eq!(
+        rows.iter()
+            .map(|(pos, r)| (*pos, r.gid.as_str()))
+            .collect::<Vec<_>>(),
+        [(Some(0), gids[1]), (Some(1), gids[0])]
+    );
+    assert_eq!(
+        ok(write_torrent::load_max_queue_pos(&db), "queue maximum"),
+        1
+    );
+    assert!(ok(admission::load_pending(&db), "pending").is_empty());
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn media_checkpoint_and_direct_handoff_preserve_the_admission() {
+    let path = tmp_db("direct-handoff");
+    let mut db = ok(open_and_migrate(&path), "open");
+    let gid = "8000000000000001";
+    let request = MediaAdmission {
+        gid: gid.into(),
+        request_hash: vec![42; 32],
+        queue_pos: 7,
+        paused: false,
+        pending_json: "{}".into(),
+    };
+    let cookie = TaskCookieRow {
+        gid: gid.into(),
+        task_kind: TASK_KIND_MEDIA.into(),
+        name: "sid".into(),
+        domain: "example.test".into(),
+        path: "/".into(),
+        value: "v".into(),
+        expires_utc: None,
+        secure: true,
+        host_only: true,
+        creation_utc: 1,
+    };
+    ok(admission::admit(&mut db, &request, &[cookie], &[]), "admit");
+    ok(
+        write_media::set_reserved_media_pause(&mut db, gid, true),
+        "pause before checkpoint",
+    );
+    ok(
+        write_media::upsert_media_task(&mut db, &media_task_row(gid, "downloading")),
+        "late checkpoint",
+    );
+    let rows = ok(write_media::load_media_tasks_at_startup(&db), "checkpoint");
+    assert_eq!((rows[0].0, rows[0].1.state.as_str()), (Some(7), "paused"));
+    assert!(ok(admission::load_pending(&db), "pending").is_empty());
+    ok(
+        write_media::set_reserved_media_pause(&mut db, gid, false),
+        "resume",
+    );
+    let row = http_task_row(gid, "queued", 0);
+    ok(db.execute_batch("CREATE TRIGGER deny_handoff BEFORE UPDATE OF task_kind ON task_cookie BEGIN SELECT RAISE(ABORT,'retag failed'); END;"), "fault");
+    assert!(admission::promote_http(&mut db, row.clone()).is_err());
+    assert!(
+        ok(
+            write_media::load_media_task(&db, gid),
+            "owner after rollback"
+        )
+        .is_some()
+    );
+    ok(db.execute_batch("DROP TRIGGER deny_handoff"), "clear fault");
+    let snapshot = ok(admission::promote_http(&mut db, row.clone()), "handoff");
+    assert_eq!(snapshot.row.queue_pos, 7);
+    let cookies = snapshot.cookies;
+    assert_eq!(
+        (cookies[0].task_kind.as_str(), cookies[0].value.as_str()),
+        (TASK_KIND_HTTP, "v")
+    );
+    assert!(ok(write_media::load_media_task(&db, gid), "old owner").is_none());
+    assert!(admission::promote_http(&mut db, row.clone()).is_err());
+    assert_eq!(
+        ok(admission::request_hash(&db, gid), "receipt"),
+        Some(request.request_hash)
+    );
+    ok(write_torrent::remove_task(&mut db, gid), "retire");
+    assert!(ok(admission::request_hash(&db, gid), "retired receipt").is_none());
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn failed_admission_rolls_back_new_owners_files_and_queue_changes() {
+    let path = tmp_db("admit-rollback");
+    let mut db = ok(open_and_migrate(&path), "open");
+    let head = "8000000000000001";
+    let gid = "8000000000000002";
+    let old = torrent_row(head, "queued", 11);
+    ok(
+        admission::admit_torrent(&mut db, &old, &[], &[]),
+        "existing task",
+    );
+    let torrent = torrent_row(gid, "queued", 12);
+    let files = [torrent_file_row(gid, 0, "clip")];
+    let order = [(head.to_owned(), 13)];
+    let http = http_task_row(gid, "queued", 0);
+    ok(db.execute_batch("CREATE TRIGGER deny_order BEFORE UPDATE OF queue_pos ON torrent BEGIN SELECT RAISE(ABORT,'ordering failed'); END;"), "fault");
+    assert!(admission::admit_torrent(&mut db, &torrent, &files, &order).is_err());
+    assert!(admission::admit_http(&mut db, &http, &[], &order).is_err());
+    ok(
+        admission::ensure_available(&db, gid),
+        "rolled back both owners",
+    );
+    assert_eq!(
+        ok(
+            db.query_row("SELECT COUNT(*) FROM torrent_file", [], |r| r
+                .get::<_, i64>(0)),
+            "rolled back files"
+        ),
+        0
+    );
+    assert_eq!(ok(write_torrent::load_max_queue_pos(&db), "old rank"), 11);
+    ok(db.execute_batch("DROP TRIGGER deny_order"), "retry");
+    ok(
+        admission::admit_torrent(&mut db, &torrent, &files, &order),
+        "accept retry",
+    );
+    assert!(admission::admit_http(&mut db, &http, &[], &[]).is_err());
+    assert_eq!(ok(write_torrent::load_max_queue_pos(&db), "new rank"), 13);
+    drop(db);
+    let _ = std::fs::remove_file(path);
+}
+
 /// The upsert guard across the whole guarded set (paused/error/
 /// done — the unified vocabulary's guarded derivation,
 /// `TaskPhase::guarded_words`): a stale detached live-phase

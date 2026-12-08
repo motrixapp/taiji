@@ -63,6 +63,8 @@ pub use task_phase::{TaskFamily, TaskPhase, TaskPhaseError};
 pub use write_cookie::{TaskCookieSweepEntry, TaskCookieSweepReport};
 pub use write_metadata_cache::MetadataCacheIdentity;
 
+mod admission;
+pub use admission::MediaAdmission;
 mod handle;
 mod job;
 mod observer;

@@ -3065,6 +3065,7 @@ use views::{group_tiers, random_session_id};
 #[cfg(test)]
 mod tests;
 
+mod admission_order;
 mod commands;
 mod config_commit;
 mod discovery;
@@ -3080,6 +3081,7 @@ mod http_source_rebind;
 pub(super) mod http_task;
 mod lifecycle;
 mod magnet;
+mod media_admission;
 /// The media task family's actor glue: the Job payload, the
 /// addMedia option-parse face, and the driver spawn; the pipeline is
 /// `crate::session::media`.
@@ -3094,6 +3096,7 @@ mod persist;
 mod rename_file;
 mod reserved_pause;
 mod seed_transition;
+mod startup_authorization;
 /// Periodic task summary log (the `--summary-interval` feed; pub(crate)
 /// so the `taiji http` / bare-run doc face can reference the summary
 /// format from the same source — a format golden test lives in the

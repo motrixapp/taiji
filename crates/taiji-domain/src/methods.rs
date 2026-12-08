@@ -106,6 +106,9 @@ pub const RPC_METHODS: &[&str] = &[
     "taiji.confirmTorrentSelection",
     "taiji.getHttpOutput",
     "taiji.finalizeHttp",
+    "taiji.listStartupTasks",
+    "taiji.releaseStartupTasks",
+    "taiji.discardStartupTask",
     "taiji.getDiskTier",
     "taiji.setDiskTier",
     // Structured capability discovery face (taiji.* namespace; a
@@ -519,6 +522,21 @@ pub const RPC_METHOD_INFO: &[RpcMethodDescriptor] = &[
     },
     RpcMethodDescriptor {
         name: "taiji.finalizeHttp",
+        read_only: false,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.listStartupTasks",
+        read_only: true,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.releaseStartupTasks",
+        read_only: false,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.discardStartupTask",
         read_only: false,
         kind: RpcMethodKind::Control,
     },

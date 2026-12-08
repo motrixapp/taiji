@@ -4,6 +4,16 @@ Per-module upstream anchors and reference essays for taiji-store.
 Code headers in the source files keep only a mechanism summary and point
 here.
 
+## Task admission and protocol ownership
+
+Schema v6 adds `media_admission` and a queue position on `media_task`. Migration assigns existing active media rows their previous recovery order. The writer commits a new task, its cookie or torrent-file rows, and any positional queue edits in one SQLite transaction. The session publishes the GID after the commit.
+
+An unresolved media request owns its GID through its pending payload. The first protocol insert consumes that payload in its transaction. A direct HTTP handoff also transfers cookie ownership and retires the previous media row. The original request digest remains available for retries until removal or terminal result cleanup.
+
+Reordering a waiting queue commits just the affected position columns through the same writer. If a user-requested move fails, the session restores its previous order and returns the storage error. These recovery guarantees cover process exits. With WAL and `synchronous=NORMAL`, a power loss can discard recently committed transactions. [SQLite synchronous settings](https://www.sqlite.org/pragma.html#pragma_synchronous)
+
+`python3 scripts/bench_queue_reorder.py BASELINE_BINARY CANDIDATE_BINARY` measures end-to-end RPC latency on freshly created SQLite queues of 64 and 256 paused HTTP tasks. Each sample moves the last task to the front. The comparison alternates binaries, excludes warmup calls and verifies the resulting order.
+
 ## merkle.rs
 
 Rules quoted from BEP52 (bittorrent.org `beps/bep_0052.rst`) and its

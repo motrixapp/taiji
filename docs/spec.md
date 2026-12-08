@@ -430,6 +430,10 @@ knob restoring the upstream (aria2/libtorrent) behavior bit-for-bit.
 
 ## 7. Session and task model
 
+With session storage enabled, adding an HTTP, torrent or media task commits its initial owner and queue position before acknowledging the GID. A media entry can recover its accepted input before its protocol is known. A host can freeze restored tasks and reconcile them using a daemon-scoped session ID. The retry rules and startup RPCs are specified in the [RPC contract](rpc-api.md#durable-admission-and-startup-recovery).
+
+For host-managed HTTP publication, the engine records whether the file reached its destination. The host commits file references and its completion occurrence in its own transaction. On reconnect, it reconciles the engine receipt with its task history. An already committed completion can retire its matching engine receipt and deliver its pending occurrence even after a lost notification.
+
 ### 7.1 GIDs and lifecycle
 
 16-hex aria2-style identifiers with cross-restart reservation. Tasks move

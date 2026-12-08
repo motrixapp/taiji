@@ -107,6 +107,7 @@ include!("torrent_selection.rs");
 include!("events.rs");
 include!("persist.rs");
 include!("reserved_pause.rs");
+include!("admission.rs");
 include!("pool_commands.rs");
 include!("bans.rs");
 include!("http.rs");

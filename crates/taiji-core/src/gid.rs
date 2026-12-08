@@ -69,6 +69,12 @@ impl GidAllocator {
         self.used.insert(raw)
     }
 
+    /// Release a newly allocated GID if its admission transaction failed
+    /// before any task, writer activation or client acknowledgement existed.
+    pub(crate) fn cancel_admission(&mut self, gid: Gid) {
+        self.used.remove(&gid.as_u64());
+    }
+
     pub fn reserve(&mut self, raw: u64) {
         self.used.insert(raw);
     }

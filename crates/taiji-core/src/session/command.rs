@@ -50,7 +50,7 @@ use super::view::{
 /// the taiji-http storage face has no HttpOnly bit (cookies.rs module
 /// doc, same rule; the fork only stores the bit, and the behavioral
 /// difference is unobservable).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TaskCookieSpec {
     /// Cookie name (non-empty, the RFC 6265 token charset — validated
     /// at the RPC layer).
@@ -333,6 +333,17 @@ pub enum SessionCommand {
     GetGlobalStat,
     GetVersion,
     GetSessionInfo,
+    ListStartupTasks {
+        after: Option<String>,
+    },
+    DiscardStartupTask {
+        session_id: String,
+        gid: String,
+    },
+    ReleaseStartupTasks {
+        session_id: String,
+        gids: Vec<String>,
+    },
     /// tellActive (payload finalized: keys carried; execution in the
     /// RPC layer).
     TellActive {
@@ -562,6 +573,12 @@ pub enum CommandReply {
     },
     /// getSessionInfo: a random session id hex (RpcMethodImpl.cc;
     /// util::toHex(sessionId), 16 random bytes → 32 hex chars).
+    StartupTasks {
+        session_id: String,
+        hold_enabled: bool,
+        tasks: Vec<(Gid, bool)>,
+        next_after: Option<Gid>,
+    },
     SessionInfo {
         session_id: String,
     },
@@ -771,6 +788,9 @@ mod tests {
         ("taiji.confirmTorrentSelection", false),
         ("taiji.getHttpOutput", true),
         ("taiji.finalizeHttp", false),
+        ("taiji.listStartupTasks", true),
+        ("taiji.releaseStartupTasks", false),
+        ("taiji.discardStartupTask", false),
         ("taiji.getDiskTier", true),
         ("taiji.setDiskTier", false),
         ("taiji.getCapabilities", true),

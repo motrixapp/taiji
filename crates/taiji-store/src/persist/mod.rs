@@ -23,12 +23,12 @@ pub use fork_import::{
 };
 pub use schema::{MIGRATIONS, Migration, SCHEMA_V2_TABLES, SCHEMA_V3_TABLES};
 pub use writer::{
-    DhtStateRow, HttpTaskRow, HttpTaskSnapshot, IpfilterRow, MediaArchiveRow, MediaFormatRow,
-    MediaKeyRow, MediaSegmentRow, MediaTaskRow, MediaTrackRow, MetadataCacheIdentity, PeerBanRow,
-    PersistHandle, PersistJob, PersistObserve, PersistOutcome, PersistWriter, RecoveredLayerRow,
-    SharedPersistObserve, TASK_KIND_HTTP, TASK_KIND_MEDIA, TaskCookieRow, TaskCookieSweepEntry,
-    TaskCookieSweepReport, TaskFamily, TaskPhase, TaskPhaseError, TorrentFileRow,
-    TorrentProgressRow, TorrentRow, TorrentSnapshot, TrackerRow,
+    DhtStateRow, HttpTaskRow, HttpTaskSnapshot, IpfilterRow, MediaAdmission, MediaArchiveRow,
+    MediaFormatRow, MediaKeyRow, MediaSegmentRow, MediaTaskRow, MediaTrackRow,
+    MetadataCacheIdentity, PeerBanRow, PersistHandle, PersistJob, PersistObserve, PersistOutcome,
+    PersistWriter, RecoveredLayerRow, SharedPersistObserve, TASK_KIND_HTTP, TASK_KIND_MEDIA,
+    TaskCookieRow, TaskCookieSweepEntry, TaskCookieSweepReport, TaskFamily, TaskPhase,
+    TaskPhaseError, TorrentFileRow, TorrentProgressRow, TorrentRow, TorrentSnapshot, TrackerRow,
 };
 
 use std::path::Path;
@@ -743,6 +743,7 @@ mod tests {
 
     use crate::persist::schema::{
         LATEST_VERSION, SCHEMA_V1_TABLES, SCHEMA_V2_TABLES, SCHEMA_V3_TABLES, SCHEMA_V5_TABLES,
+        SCHEMA_V6_TABLES,
     };
     use rusqlite::params;
 
@@ -752,6 +753,7 @@ mod tests {
             + SCHEMA_V2_TABLES.len()
             + SCHEMA_V3_TABLES.len()
             + SCHEMA_V5_TABLES.len()
+            + SCHEMA_V6_TABLES.len()
     }
 
     /// Unique tmp database path (pid + nanosecond tag; no tempfile dependency).

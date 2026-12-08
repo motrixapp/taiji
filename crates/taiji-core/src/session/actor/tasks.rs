@@ -45,7 +45,7 @@ pub(super) fn activation_rejection_observations() -> Vec<String> {
 }
 
 impl SessionActor {
-    fn allocate_task_gid(
+    pub(super) fn allocate_task_gid(
         &mut self,
         options: &BTreeMap<String, String>,
     ) -> Result<Gid, SessionError> {
@@ -2355,100 +2355,6 @@ impl SessionActor {
 
     // ---- add ----
 
-    /// taiji.addMedia: the media task's add
-    /// face. Classification is **not** synchronous — Resolving does it
-    /// (a direct media file converts to the HTTP family there, the
-    /// zero-new-surface rule; a non-media entry fails with
-    /// `not_media`). The probe-token face consumes the server-side
-    /// snapshot here (unknown/expired/mismatched token = the explicit
-    /// `probe_expired` error, §4's anti-forgery posture).
-    pub(super) async fn add_media(
-        &mut self,
-        url: String,
-        options: BTreeMap<String, String>,
-        cookies: Vec<TaskCookieSpec>,
-        position: Option<usize>,
-    ) -> Result<CommandReply, SessionError> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(SessionError::failed(
-                "taiji.option.invalid: media entries are http(s) URLs",
-            ));
-        }
-        let pause_add = options
-            .get("pause")
-            .map(|v| v == "true" || v == "1")
-            .unwrap_or(false);
-        let mut cfg = media_task::media_cfg_from_options(&url, &options, &cookies, &self.global)?;
-        if let Some(token) = options
-            .get("probe-token")
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-        {
-            let snap = self
-                .probe_face
-                .consume(token, &url)
-                .map_err(|e| SessionError::failed(e.to_string()))?;
-            cfg.probe_snapshot = Some(snap);
-        }
-        // The media payload is lightweight (no metadata fetch at add
-        // time — Resolving owns the network); the queued budget uses
-        // est=0 (the magnet precedent; the staging quota governs the
-        // disk face at admission).
-        self.check_queue_admission(0)?;
-        let gid = self.allocate_task_gid(&options)?;
-        cfg.gid = gid.to_string();
-        // Structured cookies land in the unified table at creation
-        // (persist-first): task_kind=media, the whole
-        // set in one write. The media_task row itself first lands
-        // inside Resolving (the media row lifecycle), so the cookie
-        // write deliberately **precedes** it — the single-writer
-        // serialization keeps the order durable, and a task whose row
-        // never materialized (crash inside Resolving / not_media) is an
-        // orphan the startup GC clears. A persist failure fails the
-        // add (the setTaskCookies persist-first rule — never accept a
-        // cookie payload that is not durable). No cookies = no write.
-        if !cookies.is_empty() {
-            let Some(p) = self.persist.as_ref() else {
-                return Err(SessionError::failed(
-                    "taiji.option.invalid: media task cookies require session storage",
-                ));
-            };
-            let entries = cookies_from_specs(&cookies);
-            let now = now_epoch();
-            let rows: Vec<taiji_store::persist::TaskCookieRow> = entries
-                .iter()
-                .map(|c| taiji_store::persist::TaskCookieRow {
-                    gid: gid.to_string(),
-                    task_kind: taiji_store::persist::TASK_KIND_MEDIA.to_string(),
-                    name: c.name.clone(),
-                    domain: c.domain.clone(),
-                    path: c.path.clone(),
-                    value: c.value.clone(),
-                    expires_utc: c.expires,
-                    secure: c.secure,
-                    host_only: c.host_only,
-                    creation_utc: now,
-                })
-                .collect();
-            p.upsert_task_cookies(
-                &gid.to_string(),
-                taiji_store::persist::TASK_KIND_MEDIA,
-                rows,
-            )
-            .await
-            .map_err(|e| SessionError::failed(format!("addMedia cookie persist failed: {e}")))?;
-        }
-        self.jobs.insert(
-            gid,
-            Job::Media(Box::new(media_task::MediaJob {
-                cfg,
-                cookie_specs: cookies,
-            })),
-        );
-        self.enqueue(gid, pause_add, position);
-        Ok(CommandReply::Gid(gid))
-    }
-
     pub(super) async fn add_uri(
         &mut self,
         uris: Vec<String>,
@@ -2563,7 +2469,6 @@ impl SessionActor {
                     "duplicate download: magnet identity already registered",
                 ));
             }
-            let gid = self.allocate_task_gid(&options)?;
             let tr_tiers: Vec<(usize, String)> = parsed
                 .tr
                 .iter()
@@ -2618,6 +2523,7 @@ impl SessionActor {
                         .unwrap_or_else(|| parsed.btmh.map(|b| b.to_vec()).unwrap_or_default());
                     id.iter().map(|b| format!("{b:02x}")).collect()
                 });
+            let gid = self.allocate_task_gid(&options)?;
             let mut row = super::super::persist::torrent_row(
                 &gid.to_string(),
                 if patch.pause {
@@ -2631,7 +2537,8 @@ impl SessionActor {
             );
             row.v1_infohash = parsed.btih.map(|b| b.to_vec());
             row.v2_infohash = parsed.btmh.map(|b| b.to_vec());
-            self.persist_row(row, Vec::new()).await;
+            self.admit_torrent_row(gid, row, Vec::new(), position)
+                .await?;
             self.magnet_services.queue_resolution_at(gid, received_at);
             self.jobs.insert(
                 gid,
@@ -2715,7 +2622,8 @@ impl SessionActor {
                 url,
                 &cfg,
             );
-            self.persist_row(row, Vec::new()).await;
+            self.admit_torrent_row(gid, row, Vec::new(), position)
+                .await?;
             self.jobs.insert(
                 gid,
                 Job::TorrentUrl {
@@ -2762,7 +2670,6 @@ impl SessionActor {
                  and http(s) .torrent URLs",
             ));
         };
-        let gid = self.allocate_task_gid(&options)?;
         let hooks = resolve_hook_set(&self.global, &patch);
         // Submission instant (the ChainTrace t0 anchor): the start of the
         // queued/activation segment.
@@ -2877,6 +2784,9 @@ impl SessionActor {
         // with the row — writing `queued` for an add with pause=true would
         // auto-start the task after restart, so the row state and the queue
         // bookkeeping both write paused from the same source).
+        let gid = self.allocate_task_gid(&options)?;
+        let queue_pos = self.row_seq();
+        let order = self.admission_suffix(position);
         let row = taiji_store::persist::HttpTaskRow {
             gid: gid.to_string(),
             url: first.clone(),
@@ -2894,7 +2804,7 @@ impl SessionActor {
             }
             .as_v1_str()
             .into(),
-            queue_pos: self.row_seq(),
+            queue_pos,
             dir: patch
                 .dir
                 .clone()
@@ -2932,41 +2842,30 @@ impl SessionActor {
             created_at: now_epoch(),
             updated_at: now_epoch(),
         };
-        self.persist_http_row(&row).await;
-        // Persist initial cookies before admission. A fast failure or a paused
-        // task may never reach the periodic cookie write-back tick.
-        if !cookie_seed.is_empty() {
-            if let Some(persist) = &self.persist {
-                let rows = cookie_seed
-                    .iter()
-                    .map(|c| taiji_store::persist::TaskCookieRow {
-                        gid: gid.to_string(),
-                        task_kind: taiji_store::persist::TASK_KIND_HTTP.into(),
-                        name: c.name.clone(),
-                        domain: c.domain.clone(),
-                        path: c.path.clone(),
-                        value: c.value.clone(),
-                        expires_utc: c.expires,
-                        secure: c.secure,
-                        host_only: c.host_only,
-                        creation_utc: now_epoch(),
-                    })
-                    .collect();
-                if let Err(error) = persist
-                    .upsert_task_cookies(
-                        &gid.to_string(),
-                        taiji_store::persist::TASK_KIND_HTTP,
-                        rows,
-                    )
-                    .await
-                {
-                    let _ = persist.delete_http_task(&gid.to_string()).await;
-                    return Err(SessionError::failed(format!(
-                        "HTTP cookie persist failed: {error}"
-                    )));
-                }
+        if let Some(writer) = &self.persist {
+            let rows = cookie_seed
+                .iter()
+                .map(|c| taiji_store::persist::TaskCookieRow {
+                    gid: row.gid.clone(),
+                    task_kind: taiji_store::persist::TASK_KIND_HTTP.into(),
+                    name: c.name.clone(),
+                    domain: c.domain.clone(),
+                    path: c.path.clone(),
+                    value: c.value.clone(),
+                    expires_utc: c.expires,
+                    secure: c.secure,
+                    host_only: c.host_only,
+                    creation_utc: now_epoch(),
+                })
+                .collect();
+            if let Err(error) = writer.admit_http(row.clone(), rows, order.clone()).await {
+                self.gid.cancel_admission(gid);
+                return Err(SessionError::failed(format!(
+                    "HTTP admission failed: {error}"
+                )));
             }
         }
+        self.accept_admission_order(&order);
         // Cap effect face: the session registry mutates only after all
         // rejection faces pass and the row is persisted. The value domain
         // is pinned ≤ u32::MAX at parse time (a CLI-same-domain explicit
@@ -3098,7 +2997,6 @@ impl SessionActor {
         self.check_queue_admission(meta.resident_estimate_bytes())?;
         let total_len = meta.meta.total_len();
         let tiers = tiers_from_metainfo(&meta);
-        let gid = self.allocate_task_gid(&options)?;
         // Task-final hook set (global + per-task overrides, fixed at add
         // time).
         let hooks = resolve_hook_set(&self.global, &patch);
@@ -3115,6 +3013,7 @@ impl SessionActor {
         // discipline — the dispatch layer serializes the RPC
         // parameter there; http(s) only, the engine's Range face).
         let webseeds = union_webseeds(&meta.url_list, &webseed_uris_from_options(&options)?);
+        let gid = self.allocate_task_gid(&options)?;
         let meta = Arc::new(meta);
         let mut row = super::super::persist::torrent_row(
             &gid.to_string(),
@@ -3134,7 +3033,7 @@ impl SessionActor {
             selected_files.as_deref(),
             None,
         );
-        self.persist_row(row, files).await;
+        self.admit_torrent_row(gid, row, files, position).await?;
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
@@ -3693,7 +3592,13 @@ impl SessionActor {
             self.set_reserved_paused(gid, true).await?;
         } else if location == Some(Location::SeedWaiting) || self.queue.can_request_user_pause(gid)
         {
-            self.commit_torrent_phase(gid, TaskPhase::Paused).await?;
+            if let Some(Job::Media(job)) = self.jobs.get_mut(&gid)
+                && let Some(writer) = &self.persist
+            {
+                job.commit_reserved_pause(writer, gid, true).await?;
+            } else {
+                self.commit_torrent_phase(gid, TaskPhase::Paused).await?;
+            }
         }
         let reply = match location {
             Some(Location::Active) => {
@@ -3998,9 +3903,31 @@ impl SessionActor {
         let url = mj.cfg.url.clone();
         let dir = mj.cfg.output_dir.clone();
         let out = mj.cfg.out.clone();
-        let cookie_specs = mj.cookie_specs.clone();
-        let cookie_seed: Vec<taiji_http::cookies::NetscapeCookie> =
-            cookies_from_specs(&cookie_specs);
+        let cookie_seed = if self.persist.is_some() {
+            Vec::new()
+        } else {
+            cookies_from_specs(&mj.cookie_specs)
+        };
+        let opts = http_task::HttpTaskOpts::default().with_session_interface(self.global.interface);
+        let row =
+            http_task::fresh_http_row(gid, url.clone(), &dir, out.clone(), &opts, self.row_seq());
+        let (row, cookies) = if let Some(writer) = &self.persist {
+            match writer.promote_media_http(row).await {
+                Ok(snapshot) => (snapshot.row, snapshot.cookies),
+                Err(error) => {
+                    warn!(target:"taiji::core::session",%gid,%error,"direct-link handoff failed; retaining media admission for retry");
+                    self.queue.request_user_pause(gid);
+                    let _ = self.retire_and_fire(gid, StatusKind::Removed, 0, 0, None, None);
+                    if let Err(error) = self.set_reserved_paused(gid, true).await {
+                        warn!(%gid,%error,"could not checkpoint paused handoff");
+                    }
+                    self.pump_all().await;
+                    return;
+                }
+            }
+        } else {
+            (row, Vec::new())
+        };
         let hooks = Arc::new(self.global.hooks.clone());
         self.jobs.insert(
             gid,
@@ -4011,11 +3938,10 @@ impl SessionActor {
                 max_download_limit: 0,
                 max_upload_limit: 0,
                 hooks,
-                opts: http_task::HttpTaskOpts::default()
-                    .with_session_interface(self.global.interface),
-                restore: None,
+                opts,
+                restore: Some(row),
                 mirror: None,
-                cookies: Vec::new(),
+                cookies,
                 cookie_seed,
                 submitted: std::time::Instant::now(),
             })),
@@ -4172,7 +4098,7 @@ impl SessionActor {
         let Some(persist) = self.persist.clone() else {
             return Vec::new();
         };
-        let rows = match persist.load_media_tasks_at_startup().await {
+        let rows = match persist.load_ranked_media_tasks().await {
             Ok(rows) => rows,
             Err(e) => {
                 warn!(target: "taiji::core::session", %e,
@@ -4221,7 +4147,7 @@ impl SessionActor {
             }
         }
         let mut reserved: Vec<(i64, Gid, bool)> = Vec::new();
-        for (pos, row) in rows.into_iter().enumerate() {
+        for (fallback, (pos, row)) in rows.into_iter().enumerate() {
             let Ok(raw_gid) = u64::from_str_radix(&row.gid, 16) else {
                 warn!(target: "taiji::core::session", gid = %row.gid,
                     "startup media row has malformed gid; skipped");
@@ -4258,10 +4184,8 @@ impl SessionActor {
                     cookie_specs: Vec::new(),
                 })),
             );
-            // media rows carry no queue_pos — the created_at order is
-            // the stable restore key (pos keeps the relative order
-            // inside the merged reserved set).
-            reserved.push((pos as i64, gid, paused));
+            // Legacy rows without a rank retain their prior created-at order.
+            reserved.push((pos.unwrap_or(fallback as i64), gid, paused));
         }
         if !reserved.is_empty() {
             info!(target: "taiji::core::session", restored = reserved.len(),

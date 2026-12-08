@@ -1677,27 +1677,43 @@ async fn probe_classification_faces() {
     // http sub-dict, no media sub-dict).
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let url = format!("http://{addr}/clip.mp4");
-    let token = match session.call(SessionCommand::ProbeMedia { url }).await {
+    let token = match session
+        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .await
+    {
         Ok(CommandReply::MediaProbe { token, .. }) => token,
         other => panic!("{other:?}"),
     };
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let gid = match session
-        .call(SessionCommand::AddMedia {
-            url: format!("http://{addr}/clip.mp4"),
-            options: {
-                let mut m = media_options(&dir);
-                m.insert("probe-token".into(), token);
-                m
-            },
-            cookies: Vec::new(),
-            position: None,
-        })
-        .await
-    {
+    let make_request = || SessionCommand::AddMedia {
+        url: url.clone(),
+        options: {
+            let mut options = media_options(&dir);
+            options.insert("probe-token".into(), token.clone());
+            options.insert("gid".into(), "8000000000000042".into());
+            options.insert("pause".into(), "true".into());
+            options
+        },
+        cookies: Vec::new(),
+        position: None,
+    };
+    let gid = match session.call(make_request()).await {
         Ok(CommandReply::Gid(g)) => g,
         other => panic!("{other:?}"),
     };
+    session.shutdown().await;
+    let session = session_flagged(&dir, &dir, true).await;
+    // The new daemon has an empty probe cache. The admission owns the
+    // previously validated input and the original token can be replayed.
+    assert!(matches!(session.call(make_request()).await, Ok(CommandReply::Gid(g)) if g == gid));
+    assert!(
+        session
+            .call(SessionCommand::Unpause {
+                gid: gid.to_string()
+            })
+            .await
+            .is_ok()
+    );
     let (status, err) = wait_terminal(&session, &gid.to_string()).await;
     assert_eq!(status, StatusKind::Complete, "{err:?}");
     let view = match session
@@ -1710,6 +1726,7 @@ async fn probe_classification_faces() {
         Ok(CommandReply::TorrentStatus(v)) => *v,
         other => panic!("{other:?}"),
     };
+    assert!(matches!(session.call(make_request()).await, Ok(CommandReply::Gid(g)) if g == gid));
     assert!(view.media.is_none(), "converted: the HTTP family face");
     assert!(view.http.is_some(), "the http sub-dict carries the task");
     assert!(dir.join("clip.mp4").exists() || dir.join("clip.mp4.part").exists());

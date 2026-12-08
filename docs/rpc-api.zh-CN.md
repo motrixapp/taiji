@@ -209,6 +209,22 @@ tellStatus 轮询语义），会话数据库与任务行和 RPC 面完全同构 
 并可通过常驻守护进程的 RPC 方法面管理。见用户手册的 `taiji http` 一节
 （续传/并发守卫/attach 对比语义）。
 
+## 任务受理与启动恢复
+
+启用会话存储时，`taiji.addMedia(url, options, position?)` 在返回 GID 前提交请求内容、初始任务 Cookie、队列位置和暂停意图。暂停任务在第一次访问下载源之前就可以恢复。解析器建立 HLS、DASH 或 HTTP 检查点后，由对应协议接管任务。转换为 HTTP 直链时保留 GID 和 Cookie。
+
+如果客户端没有收到应答，可在 `options.gid` 提供相同的完整 16 位十六进制 GID，并重发相同的 URL、选项、Cookie 和位置。受理记录仍在时，即使引擎已重启或探测令牌已过期，完全相同的请求也会返回原 GID。相同 GID 配合不同输入会报错。移除任务或清理该任务的终态结果时会删除受理记录。省略 GID 会创建新任务。
+
+宿主以 `MOTRIX_TAIJI_STARTUP_HOLD=1` 启动 Taiji 后，可从 `taiji.getCapabilities().rpcExtensions` 发现以下接口。
+
+| 方法 | 应答与行为 |
+|---|---|
+| `taiji.listStartupTasks(afterGid?)` | 返回 `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`。每页最多 256 项，按 GID 升序排列。将返回的游标传给下一页，直到收到 null。 |
+| `taiji.releaseStartupTasks(sessionId, gids)` | 先校验整批最多 1,000 个完整 GID，再放行可运行的任务。暂停和等待文件选择的任务继续挂起。成功及重复放行均返回 `"OK"`。 |
+| `taiji.discardStartupTask(sessionId, gid)` | 移除仍在启动清单中的任务及其持久化输入。任务已移除或已放行时返回 `"OK"`。 |
+
+两个写接口都要求通过鉴权，并启用启动挂起。守护进程重启后，旧会话 ID 的写请求会被拒绝。宿主应先读完同一会话的全部分页，再操作清单。旧版引擎通过全局选项 `motrix-startup-tasks` 和 `motrix-release-startup` 提供清单与放行操作。
+
 ## taiji 扩展方法
 
 | 方法 | 说明 |

@@ -587,10 +587,41 @@ DROP TABLE session_kv;",
             "CREATE INDEX torrent_metadata_v2 ON torrent(v2_infohash,updated_at DESC) WHERE metadata IS NOT NULL;",
         ],
     },
+    Migration {
+        version: 6,
+        sqls: &[
+            "ALTER TABLE media_task ADD COLUMN queue_pos INTEGER",
+            "WITH ranked AS MATERIALIZED (
+                SELECT gid, ROW_NUMBER() OVER (ORDER BY created_at,gid)-1 AS pos
+                  FROM media_task WHERE state NOT IN ('done','error')
+             ) UPDATE media_task SET queue_pos=ranked.pos FROM ranked WHERE ranked.gid=media_task.gid",
+            "CREATE TABLE media_admission (
+                gid TEXT PRIMARY KEY, request_hash BLOB NOT NULL CHECK(length(request_hash)=32),
+                queue_pos INTEGER NOT NULL, paused INTEGER NOT NULL CHECK(paused IN (0,1)),
+                pending_json TEXT
+            )",
+            "CREATE INDEX media_admission_pending ON media_admission(queue_pos) WHERE pending_json IS NOT NULL",
+            "CREATE TRIGGER media_admission_resolved AFTER INSERT ON media_task BEGIN
+                UPDATE media_task
+                   SET queue_pos=a.queue_pos,
+                       state=CASE WHEN a.paused AND NEW.state NOT IN ('done','error') THEN 'paused' ELSE NEW.state END
+                  FROM media_admission AS a
+                 WHERE media_task.gid=NEW.gid AND a.gid=NEW.gid AND a.pending_json IS NOT NULL;
+                UPDATE media_admission SET pending_json=NULL WHERE gid=NEW.gid; END",
+            "CREATE TRIGGER media_admission_direct AFTER INSERT ON http_task BEGIN
+                UPDATE media_admission SET pending_json=NULL WHERE gid=NEW.gid; END",
+            "CREATE TRIGGER media_admission_retire_media AFTER DELETE ON media_task WHEN NOT EXISTS(SELECT 1 FROM http_task WHERE gid=OLD.gid) BEGIN
+                DELETE FROM media_admission WHERE gid=OLD.gid; END",
+            "CREATE TRIGGER media_admission_retire_http AFTER DELETE ON http_task BEGIN
+                DELETE FROM media_admission WHERE gid=OLD.gid; END",
+        ],
+    },
 ];
 
 /// Content-only cache added without changing existing task ownership.
 pub const SCHEMA_V5_TABLES: &[&str] = &["metadata_cache"];
+
+pub const SCHEMA_V6_TABLES: &[&str] = &["media_admission"];
 
 /// Highest schema version the current code supports.
 pub const LATEST_VERSION: i64 = match MIGRATIONS.last() {

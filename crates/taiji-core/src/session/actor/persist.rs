@@ -437,6 +437,29 @@ impl SessionActor {
         }
     }
 
+    pub(super) async fn admit_torrent_row(
+        &mut self,
+        gid: Gid,
+        row: TorrentRow,
+        files: Vec<TorrentFileRow>,
+        position: Option<usize>,
+    ) -> Result<(), SessionError> {
+        let order = self.admission_suffix(position);
+        if let Some(writer) = &self.persist
+            && let Err(error) = writer
+                .admit_torrent(row.clone(), files.clone(), order.clone())
+                .await
+        {
+            self.gid.cancel_admission(gid);
+            return Err(SessionError::failed(format!(
+                "torrent admission failed: {error}"
+            )));
+        }
+        self.accept_admission_order(&order);
+        self.rows.insert(row.gid.clone(), (row, files));
+        Ok(())
+    }
+
     /// Persist a row + register the mirror (single PersistWriter;
     /// failure only warns — a lost write converges on the next
     /// transition/saveSession rewrite and does not block the command
@@ -520,79 +543,26 @@ impl SessionActor {
         }
     }
 
-    /// Renumber and persist `queue_pos` across the whole waiting queue.
-    /// Two triggers: changePosition reordering (commands.rs
-    /// `change_position`) and re-queueing at the front on retirement
-    /// (the tasks.rs `retire_and_fire` pause/restart branch, same as
-    /// the shutdown drain — queue.rs `retire_active` push_front has
-    /// already rewritten the reserved FIFO order; without this rewrite
-    /// the recovery order after restart would differ from the running
-    /// order at shutdown). Rewrites reserved rows one by one in the
-    /// post-reorder FIFO order, with row_seq as the monotonically
-    /// increasing key (torrent/magnet/torrent-url mirror rows go to the
-    /// torrent table; HTTP waiting-task rows go to the http_task
-    /// table) — recovery reads `ORDER BY queue_pos` on keys from one
-    /// family-wide source (the bootstrap merge face in lifecycle.rs).
-    /// New keys are always strictly greater than every existing key
-    /// (the row_seq monotonic-source invariant — bootstrap seeds it
-    /// from the global `queue_pos` upper bound in the store, MAX over
-    /// the torrent/http tables with terminal rows counted, the
-    /// lifecycle::bootstrap seeding segment), so there is zero conflict
-    /// with the old keys of active/done rows and the enqueue tail
-    /// position for adds after restart is unaffected. Failure only
-    /// warns (a lost write converges on the next transition/saveSession
-    /// rewrite — same policy as persist_row).
+    /// Automatic requeues can proceed in memory if a checkpoint fails.
     pub(super) async fn persist_queue_renumber(&mut self) {
-        for entry in self.queue.reserved_snapshot() {
-            let pos = self.row_seq();
-            let gid_hex = entry.gid.to_string();
-            // Torrent-family rows (including magnet metadata/torrent-url
-            // rows — queue_pos shares the same column and source; the
-            // row-level compare always becomes a real write because
-            // queue_pos changed; write_torrent TORRENT_CMP_COLS includes
-            // queue_pos).
-            if let Some((row, files)) = self.rows.get_mut(&gid_hex) {
-                row.queue_pos = pos;
-                let (row, files) = (row.clone(), files.clone());
-                if let Some(p) = &self.persist {
-                    if let Err(e) = p.upsert_torrent(row, files).await {
-                        warn!(target: "taiji::core::session", gid = %gid_hex, %e,
-                            "queue renumber torrent persist failed");
-                    }
-                }
-                continue;
-            }
-            // HTTP-family rows. Truth-source dispatch: activated =
-            // mirror (the driver shares the row mirror, which holds the
-            // latest bitmap/final URL/row state — a paused/queued row
-            // returning to the front has always been activated and
-            // always takes this arm; restore is a bootstrap/add-time
-            // snapshot, stale after activation, and writing it would
-            // roll the whole progress face back); never activated =
-            // restore (the driver has not taken over yet; the row is
-            // the add/bootstrap persisted value). The rewrite goes
-            // through the mirror so any later snapshot write inherits
-            // the new key — the renumber is not lost.
-            if let Some(Job::Http(hj)) = self.jobs.get_mut(&entry.gid) {
-                // The lock only wraps the rewrite (MutexGuard is !Send —
-                // dropped at block exit before the await, so the future
-                // stays Send).
-                let mirrored = match &hj.mirror {
-                    Some(m) => {
-                        let mut guard = crate::lock(m);
-                        guard.queue_pos = pos;
-                        Some(guard.clone())
-                    }
-                    None => None,
-                };
-                if let Some(row) = mirrored {
-                    self.persist_http_row(&row).await;
-                } else if let Some(row) = hj.restore.as_mut() {
-                    row.queue_pos = pos;
-                    let row = row.clone();
-                    self.persist_http_row(&row).await;
-                }
-            }
+        if let Err(error) = self.commit_queue_order().await {
+            warn!(%error, "could not persist waiting queue order");
         }
+    }
+
+    /// The writer changes only queue positions. Existing progress snapshots and
+    /// torrent file rows need no rewrite when moving an entry.
+    pub(super) async fn commit_queue_order(&mut self) -> Result<(), SessionError> {
+        let order = self.admission_suffix(Some(0));
+        if let Some(writer) = &self.persist {
+            writer
+                .set_queue_order(order.clone())
+                .await
+                .map_err(|error| {
+                    SessionError::failed(format!("cannot persist waiting queue order: {error}"))
+                })?;
+        }
+        self.accept_admission_order(&order);
+        Ok(())
     }
 }

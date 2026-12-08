@@ -45,6 +45,7 @@ pub(crate) struct MediaJob {
 /// unified registration's per-task parse set; unknown keys fail
 /// explicitly through the shared option face).
 pub(crate) const MEDIA_OPTION_KEYS: &[&str] = &[
+    "gid",
     "dir",
     "out",
     "media-selector",

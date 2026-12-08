@@ -2133,32 +2133,19 @@ async fn run_metalink(args: HttpArgs, path: PathBuf, interface: Option<std::net:
 /// Subcommand entry: the session mutex -> session bootstrap -> the
 /// attach verdict (an in-flight same-source task hit waits for it) ->
 /// addUri -> terminal-state polling -> wind-down.
-/// The top-level URL positional form : minimal default
-/// HttpArgs (dir + the session-db defaults aligned with the clap
-/// defaults — the Default-derive zeros differ from the clap defaults in
-/// these two places, filled in explicitly), reusing the full http
-/// subcommand pipeline (attach verdict / bitmap resume / exit codes).
-/// Since `summary_interval` is passed in by the caller (the
-/// top-level `--summary-interval` flag — previously hard-coded
-/// SUMMARY_INTERVAL_DEFAULT, the flag was silently ineffective in that
-/// form; the default matches the clap default at 60). Since domain B
-/// `ca_certificate` maps the same way (the top-level `--ca-certificate`
-/// -> the addUri option — a single source at the session parse arm;
-/// None = unset, the platform trust roots). Since domain C
-/// `load_cookies` maps the same way (the top-level `--load-cookies` ->
-/// the addUri option — the same gate as `taiji http --load-cookies`;
-/// None = unset, no cookie seed).
+/// Map the top-level URL and its session settings onto the HTTP download pipeline.
 pub(crate) fn args_from_positional(
     url: String,
     dir: PathBuf,
     summary_interval: u32,
     ca_certificate: Option<String>,
     load_cookies: Option<String>,
+    sqlite3_db_path: PathBuf,
 ) -> HttpArgs {
     HttpArgs {
         urls: vec![url],
         dir,
-        sqlite3_db_path: PathBuf::from("taiji.sqlite3"),
+        sqlite3_db_path,
         summary_interval,
         ca_certificate,
         load_cookies,
@@ -2170,22 +2157,6 @@ pub(crate) fn args_from_positional(
         follow_torrent: true,
         ..Default::default()
     }
-}
-
-/// Top-level positional URL: delegate to the http subcommand pipeline.
-pub(crate) async fn delegate_positional(
-    url: String,
-    dir: PathBuf,
-    summary_interval: u32,
-    ca_certificate: Option<String>,
-    load_cookies: Option<String>,
-    interface: Option<std::net::IpAddr>,
-) -> i32 {
-    run(
-        args_from_positional(url, dir, summary_interval, ca_certificate, load_cookies),
-        interface,
-    )
-    .await
 }
 
 /// `taiji http` pipeline. `interface` = the top-level `--interface`
@@ -4142,6 +4113,7 @@ mod tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert!(a.follow_torrent, "the positional form keeps the default");
     }
@@ -4163,6 +4135,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert_eq!(a.urls, vec!["http://h/f.bin".to_string()]);
         assert_eq!(a.dir, std::path::PathBuf::from("/d"));
@@ -4186,7 +4159,14 @@ mod cli_ex1_tests {
     #[test]
     fn args_from_positional_summary_interval_decision_table() {
         // 0 = disabled.
-        let a = args_from_positional("http://h/f.bin".into(), PathBuf::from("/d"), 0, None, None);
+        let a = args_from_positional(
+            "http://h/f.bin".into(),
+            PathBuf::from("/d"),
+            0,
+            None,
+            None,
+            PathBuf::from("taiji.sqlite3"),
+        );
         assert_eq!(a.summary_interval, 0, "0 = summary disabled");
         // 60 = default (clap default_value = SUMMARY_INTERVAL_DEFAULT).
         let a = args_from_positional(
@@ -4195,6 +4175,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert_eq!(
             a.summary_interval,
@@ -4209,6 +4190,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_MAX,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert_eq!(
             a.summary_interval,
@@ -4230,6 +4212,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert!(
             !a.add_options()
@@ -4243,6 +4226,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             Some("/etc/taiji/ca.pem".to_string()),
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert_eq!(
             a.add_options()
@@ -4267,6 +4251,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             None,
+            PathBuf::from("taiji.sqlite3"),
         );
         assert!(
             !a.add_options()
@@ -4280,6 +4265,7 @@ mod cli_ex1_tests {
             taiji_core::session::SUMMARY_INTERVAL_DEFAULT,
             None,
             Some("/tmp/cookies.txt".to_string()),
+            PathBuf::from("taiji.sqlite3"),
         );
         assert_eq!(
             a.add_options()

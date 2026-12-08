@@ -5133,19 +5133,19 @@ fn http_task_option_tables_match_parsers() {
                     .is_err()
             }
             // Protocol shape (taiji extension): h2 lands in the slot;
-            // the default is auto (the status-quo anchor, not confused
-            // by the legal value); h1/auto are accepted; unknown values
-            // are rejected; the to_client_config projection carries the
-            // full domain (the transport-level switch), and the default
-            // projection stays Auto.
+            // the default is h1 (not confused by the legal value);
+            // h1/auto/h2 are accepted; unknown values are rejected; the
+            // to_client_config projection carries the full domain (the
+            // transport-level switch), and the default projection stays
+            // Http1.
             "http-protocol" => {
                 use taiji_http::client::HttpProtocol;
                 opts.http_protocol == HttpProtocol::Http2
-                    && taiji_http::client::HttpProtocol::default() == HttpProtocol::Auto
+                    && taiji_http::client::HttpProtocol::default() == HttpProtocol::Http1
                     && http_task::HttpTaskOpts::default()
                         .to_client_config()
                         .http_protocol
-                        == HttpProtocol::Auto
+                        == HttpProtocol::Http1
                     && ["auto", "h1", "h2"].iter().all(|v| {
                         http_task_runtime_options(
                             &opts_of("http-protocol", v),

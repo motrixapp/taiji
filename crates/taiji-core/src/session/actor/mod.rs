@@ -834,9 +834,10 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
     ),
     // taiji extension (aria2 has no protocol selection option — a
     // capability extension + experiment window, declared difference):
-    // auto (default = current behavior) | h1 | h2 (h2c prior knowledge in
-    // cleartext, no fallback). Runtime face; a transport-level switch,
-    // effective per task via the to_client_config projection.
+    // h1 (default = http1_only) | auto (opt-in ALPN h2/h1) | h2 (opt-in
+    // h2c prior knowledge in cleartext, no fallback). Runtime face; a
+    // transport-level switch, effective per task via the to_client_config
+    // projection.
     OptionDecl::table_row(
         "http-protocol",
         OptionFace::http_runtime(),
@@ -1267,12 +1268,12 @@ fn http_task_options(
 const STALL_WINDOW_MIN_SECS: u64 = 3 * taiji_http::coordinator::HEARTBEAT_INTERVAL.as_secs();
 
 /// `--http-protocol` value-domain parsing (the protocol-shape face, a
-/// taiji extension — aria2 has no protocol selection option): `auto`
-/// (default = the settled status quo: cleartext h1 + rustls ALPN
-/// negotiation on https, h1 fallback when the server has no h2) / `h1`
-/// (http1_only, upgrade closed) / `h2` (prior knowledge: h2c on cleartext
-/// endpoints, h2 directly on TLS endpoints, no fallback — an
-/// experiment-window stance; fails outright against h1-only peers).
+/// taiji extension — aria2 has no protocol selection option): `h1`
+/// (default: http1_only, ALPN narrowed to http/1.1, upgrade closed) /
+/// `auto` (opt-in: cleartext h1 + rustls ALPN negotiation on https, h1
+/// fallback when the server has no h2) / `h2` (opt-in prior knowledge:
+/// h2c on cleartext endpoints, h2 directly on TLS endpoints, no fallback
+/// — an experiment-window stance; fails outright against h1-only peers).
 /// Unknown value = `taiji.option.invalid` task rejection (same rule: no
 /// silent fallback to defaults).
 fn parse_http_protocol(v: &str) -> Result<taiji_http::client::HttpProtocol, SessionError> {

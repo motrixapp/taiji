@@ -704,12 +704,12 @@ pub(super) struct HttpTaskOpts {
     /// min-chunk): the guided extent ceiling. Runtime changes take effect via
     /// the changeOption restart semantics (scheduling class).
     pub max_chunk: u64,
-    /// `--http-protocol` (default auto; taiji extension, declared in the diff
-    /// doc): the protocol shape — auto = status quo (cleartext h1; https
-    /// negotiates h2/h1 via rustls ALPN); h1 = http1_only (upgrade closed, the
-    /// fallback/control knob); h2 = prior HTTP/2 knowledge (cleartext endpoints
-    /// speak h2c with no Upgrade and no fallback — fails outright against
-    /// h1-only peers). Runtime face: projected via
+    /// `--http-protocol` (default h1; taiji extension, declared in the diff
+    /// doc): the protocol shape — h1 (default) = http1_only (ALPN narrowed to
+    /// http/1.1, upgrade closed); auto (opt-in) = cleartext h1 plus https
+    /// negotiating h2/h1 via rustls ALPN; h2 (opt-in) = prior HTTP/2 knowledge
+    /// (cleartext endpoints speak h2c with no Upgrade and no fallback — fails
+    /// outright against h1-only peers). Runtime face: projected via
     /// [`HttpTaskOpts::to_client_config`]; rebuilt from session defaults after
     /// a restart.
     pub http_protocol: taiji_http::client::HttpProtocol,

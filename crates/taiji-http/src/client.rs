@@ -67,22 +67,19 @@ pub const MAX_REDIRECT_DRAIN_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 pub const DEFAULT_H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 
-/// HTTP protocol shape (`--http-protocol=auto|h1|h2`; default `Auto` =
-/// current behavior, unchanged).
+/// HTTP protocol shape (`--http-protocol=auto|h1|h2`; default `Http1`).
 ///
-/// - `Auto` (default): plaintext endpoints use http/1.1; https
-///   negotiates via rustls ALPN (h2 when the server advertises it,
-///   http/1.1 fallback otherwise). This is the status quo once reqwest's
-///   `http2` feature is enabled — the anchor value for unchanged
-///   default behavior.
-/// - `Http1`: http/1.1 only ([`reqwest::ClientBuilder::
-/// http1_only`]; the ALPN advertisement narrows to http/1.1) — a
-///   fallback/control knob that shuts the h2 upgrade path.
-/// - `Http2`: HTTP/2 prior knowledge (RFC 7540 §3.5,
-///   [`reqwest::ClientBuilder::
-/// http2_prior_knowledge`]): plaintext endpoints speak h2c directly
-///   (no Upgrade, **no h1 fallback**); https endpoints speak h2
-///   directly over TLS (no ALPN). Experimental: it fails outright
+/// - `Http1` (default): http/1.1 only ([`reqwest::ClientBuilder::http1_only`];
+///   the ALPN advertisement narrows to http/1.1, shutting off the h2 upgrade
+///   path so multi-connection downloads open distinct TCP connections).
+/// - `Auto` (opt-in): plaintext endpoints use http/1.1; https negotiates via
+///   rustls ALPN (h2 when the server advertises it, http/1.1 fallback
+///   otherwise). Under h2, "connection count" means concurrent streams
+///   multiplexed onto one socket when `http2_max_connections` is 1.
+/// - `Http2` (opt-in): HTTP/2 prior knowledge (RFC 7540 §3.5,
+///   [`reqwest::ClientBuilder::http2_prior_knowledge`]): plaintext endpoints
+///   speak h2c directly (no Upgrade, **no h1 fallback**); https endpoints
+///   speak h2 directly over TLS (no ALPN). Experimental: it fails outright
 ///   against h1-only peers, hence off by default.
 ///
 /// No separate `h2c` value and no `h2c-auto` naming: reqwest prior
@@ -93,12 +90,12 @@ pub const DEFAULT_H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 /// pairs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HttpProtocol {
-    /// Negotiated status quo (default): plaintext h1 + https ALPN (h2 preferred, h1 fallback).
-    #[default]
+    /// Opt-in negotiated mode: plaintext h1 + https ALPN (h2 preferred, h1 fallback).
     Auto,
-    /// Force http/1.1 (h2 upgrade shut off).
+    /// HTTP/1.1 only (default; ALPN narrowed to http/1.1, h2 upgrade shut off).
+    #[default]
     Http1,
-    /// HTTP/2 prior knowledge (plaintext = h2c; no fallback; experimental).
+    /// Opt-in HTTP/2 prior knowledge (plaintext = h2c; no fallback; experimental).
     Http2,
 }
 
@@ -225,8 +222,11 @@ pub struct ClientConfig {
     /// Part of the bucket key. Effective surface =
     /// [`build_transport`] `ClientBuilder::tls_version_min`.
     pub min_tls_version: Option<MinTlsVersion>,
-    /// HTTP protocol shape (`--http-protocol`; default `Auto` = current
-    /// behavior, plaintext h2c is experimental).
+    /// HTTP protocol shape (`--http-protocol`; default `Http1` = HTTP/1.1
+    /// only; `Auto` is opt-in ALPN-negotiated h2/h1 multiplexing where
+    /// "connection count" means concurrent streams on one socket when
+    /// `http2_max_connections` is 1; `Http2` prior-knowledge h2/h2c is
+    /// opt-in and experimental).
     pub http_protocol: HttpProtocol,
     /// h2 adaptive flow-control receive window (`--http2-adaptive-window`,
     /// experimental; default false = static engine defaults 8MiB/16MiB —
@@ -1536,10 +1536,11 @@ fn build_transport(
     if let Some(v) = cfg.min_tls_version {
         builder = builder.tls_version_min(v.to_reqwest());
     }
-    // Protocol shape (`--http-protocol`): Auto = status quo (reqwest's
-    // default already advertises h2+http/1.1 via ALPN); Http1 = upgrade
-    // path shut; Http2 = prior knowledge (plaintext h2c, no fallback —
-    // experimental, semantics in [`HttpProtocol`]).
+    // Protocol shape (`--http-protocol`): Http1 (default) narrows ALPN to
+    // http/1.1 and shuts off h2 upgrades; Auto (opt-in) leaves reqwest's
+    // ALPN h2+http/1.1 negotiation enabled; Http2 (opt-in) uses prior
+    // knowledge (plaintext h2c, no fallback — experimental, semantics in
+    // [`HttpProtocol`]).
     builder = match cfg.http_protocol {
         HttpProtocol::Auto => builder,
         HttpProtocol::Http1 => builder.http1_only(),
@@ -2170,13 +2171,12 @@ mod tests {
         assert!(cfg.allow_insecure_downgrade);
     }
 
-    /// Protocol shape switch: default Auto (the status quo anchor);
-    /// transport instances build for all three values (builder branches —
-    /// wire-level assertions for negotiation/fallback/h2c live in
-    /// tests/h2_mock.rs).
+    /// Protocol shape switch: default Http1; transport instances build
+    /// for all three values (builder branches — wire-level assertions for
+    /// default h1/ALPN/fallback/h2c live in tests/h2_mock.rs).
     #[test]
     fn http_protocol_default_and_builder_branches() {
-        assert_eq!(ClientConfig::default().http_protocol, HttpProtocol::Auto);
+        assert_eq!(ClientConfig::default().http_protocol, HttpProtocol::Http1);
         for protocol in [HttpProtocol::Auto, HttpProtocol::Http1, HttpProtocol::Http2] {
             let cfg = ClientConfig {
                 http_protocol: protocol,

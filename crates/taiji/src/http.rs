@@ -398,10 +398,11 @@ pub struct HttpArgs {
     )]
     pub http_max_per_host: Option<u32>,
     /// Protocol form (taiji extension `--http-protocol=auto|h1|h2`;
-    /// default auto = plaintext h1 plus rustls ALPN-negotiated h2/h1
-    /// fallback on https; h1 = force HTTP/1.1 (upgrades disabled); h2 =
-    /// HTTP/2 with prior knowledge (plaintext endpoints use h2c, no
-    /// Upgrade and no fallback — fails outright against h1-only peers).
+    /// default h1 = HTTP/1.1 only (ALPN narrowed to http/1.1, upgrades
+    /// disabled); auto = opt-in plaintext h1 plus rustls ALPN-negotiated
+    /// h2/h1 fallback on https; h2 = opt-in HTTP/2 with prior knowledge
+    /// (plaintext endpoints use h2c, no Upgrade and no fallback — fails
+    /// outright against h1-only peers).
     /// aria2 has no such option. Unknown values reject the task
     /// (`taiji.option.invalid`, the same session-side parser — not a clap
     /// value parser, the scheduler-group rule).

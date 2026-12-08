@@ -1326,11 +1326,12 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
     ),
     (
         "http-protocol",
-        "extension + experimental window: protocol form auto|h1|h2. auto (default) = the ruled current state:\
-         plaintext h1 plus rustls ALPN negotiation with h2/h1 fallback on https — behavior unchanged;\
-         h1 = http1_only, upgrade paths shut off; h2 = HTTP/2 prior knowledge, h2c on plaintext\
-         endpoints, no Upgrade and no fallback, fails outright against h1-only peers —\
-         experimental-window semantics. No aria2 protocol-selection option — capability extension)",
+        "extension + experimental window: protocol form auto|h1|h2. h1 (default) = http1_only \
+         (ALPN narrowed to http/1.1, upgrade paths shut off); auto (opt-in) = plaintext h1 plus \
+         rustls ALPN negotiation with h2/h1 fallback on https; h2 (opt-in) = HTTP/2 prior \
+         knowledge, h2c on plaintext endpoints, no Upgrade and no fallback, fails outright \
+         against h1-only peers — experimental-window semantics. No aria2 protocol-selection \
+         option — capability extension)",
     ),
     (
         "http2-adaptive-window",

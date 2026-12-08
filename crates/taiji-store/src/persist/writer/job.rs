@@ -18,8 +18,46 @@ use super::rows::{
 /// its segment rows, per track).
 pub type MediaTrackSet = Vec<(MediaTrackRow, Vec<MediaSegmentRow>)>;
 
+/// Media rows in recovery order with their optional cross-family queue positions.
+pub type RankedMediaTasks = Vec<(Option<i64>, MediaTaskRow)>;
+
 /// One persistence command.
 pub enum PersistJob {
+    PromoteMediaHttp {
+        row: HttpTaskRow,
+        reply: oneshot::Sender<Result<HttpTaskSnapshot, StoreError>>,
+    },
+    AdmitHttp {
+        order: Vec<(String, i64)>,
+        row: HttpTaskRow,
+        cookies: Vec<TaskCookieRow>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    AdmitTorrent {
+        order: Vec<(String, i64)>,
+        row: TorrentRow,
+        files: Vec<TorrentFileRow>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+
+    AdmitMedia {
+        order: Vec<(String, i64)>,
+        admission: super::MediaAdmission,
+        cookies: Vec<TaskCookieRow>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    MediaRequestHash {
+        gid: String,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, StoreError>>,
+    },
+    LoadPendingMedia {
+        reply: oneshot::Sender<Result<Vec<super::MediaAdmission>, StoreError>>,
+    },
+    SetQueueOrder {
+        order: Vec<(String, i64)>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+
     /// Derived verified metadata, independent of a task's lifetime.
     CacheMetadata {
         identity: super::MetadataCacheIdentity,
@@ -402,6 +440,9 @@ pub enum PersistJob {
     /// set (every state except done/error), created_at order.
     LoadMediaTasksAtStartup {
         reply: oneshot::Sender<Result<Vec<MediaTaskRow>, StoreError>>,
+    },
+    LoadRankedMediaTasks {
+        reply: oneshot::Sender<Result<RankedMediaTasks, StoreError>>,
     },
     /// Single-row read (any state; the Error→unpause re-resolve
     /// arm's row-fact source); no row = `Ok(None)`.

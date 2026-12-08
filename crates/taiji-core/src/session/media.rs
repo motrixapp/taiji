@@ -745,8 +745,24 @@ fn variant_policy_projection(policy: &taiji_media::VariantPolicy) -> String {
 /// restart-recovery face; unknown config keys degrade to defaults —
 /// a row written by this code always round-trips).
 pub fn media_config_from_row(row: &taiji_store::persist::MediaTaskRow) -> MediaRunConfig {
-    let c: serde_json::Value =
-        serde_json::from_str(&row.config_json).unwrap_or(serde_json::Value::Null);
+    let mut cfg = media_config_from_admission(
+        &row.gid,
+        &row.manifest_url,
+        &row.output_path,
+        &row.config_json,
+    );
+    cfg.selector = row.selector_json.clone().or(cfg.selector);
+    cfg.restore = Some(row.clone());
+    cfg
+}
+
+pub(super) fn media_config_from_admission(
+    gid: &str,
+    url: &str,
+    directory: &str,
+    config: &str,
+) -> MediaRunConfig {
+    let c: serde_json::Value = serde_json::from_str(config).unwrap_or(serde_json::Value::Null);
     let get_s = |k: &str| {
         c.get(k)
             .and_then(|v| v.as_str())
@@ -758,11 +774,11 @@ pub fn media_config_from_row(row: &taiji_store::persist::MediaTaskRow) -> MediaR
         _ => SubtitleMode::Sidecar,
     };
     MediaRunConfig {
-        gid: row.gid.clone(),
-        url: row.manifest_url.clone(),
-        output_dir: PathBuf::from(&row.output_path),
+        gid: gid.into(),
+        url: url.into(),
+        output_dir: PathBuf::from(directory),
         out: get_s("out"),
-        selector: row.selector_json.clone().or_else(|| get_s("selector")),
+        selector: get_s("selector"),
         // The policy snapshot round-trips through the same parse face
         // that accepted it (absent/legacy rows degrade to the default
         // — never a rejected recovery).
@@ -816,7 +832,7 @@ pub fn media_config_from_row(row: &taiji_store::persist::MediaTaskRow) -> MediaR
         output_format: get_s("output_format")
             .and_then(|v| taiji_media::parse_output_format(&v).ok())
             .unwrap_or(OutputFormat::Mp4),
-        restore: Some(row.clone()),
+        restore: None,
         probe_snapshot: None,
         persist: None,
         ffmpeg: None,

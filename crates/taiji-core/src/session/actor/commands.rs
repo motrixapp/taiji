@@ -789,6 +789,21 @@ impl SessionActor {
                 );
                 let _ = reply.send(Ok(CommandReply::Options(echo)));
             }
+            C::ListStartupTasks { after } => {
+                let _ = reply.send(self.list_startup_tasks(after.as_deref()));
+            }
+            C::DiscardStartupTask { session_id, gid } => {
+                let result = self.discard_startup_task(&session_id, &gid).await;
+                let _ = reply.send(result);
+            }
+            C::ReleaseStartupTasks { session_id, gids } => {
+                let result = self.release_startup_tasks(&session_id, &gids);
+                let released = result.is_ok();
+                let _ = reply.send(result);
+                if released {
+                    self.pump_all().await;
+                }
+            }
             C::GetSessionInfo => {
                 let _ = reply.send(Ok(CommandReply::SessionInfo {
                     session_id: self.session_id.clone(),
@@ -2246,7 +2261,7 @@ impl SessionActor {
     ///   (dest == current, e.g. POS_CUR clamped to 0 or a single
     ///   element) leaves the order unchanged and skips the queue_pos
     ///   rewrite; an actual move renumbers the whole segment and
-    ///   persists it ([`Self::persist_queue_renumber`]).
+    ///   persists it ([`Self::commit_queue_order`]).
     /// - **three phase FIFO segments** (check_pending / seed_wait /
     ///   proc_wait — the §5 revision): POS_SET / POS_CUR / POS_END are
     ///   interpreted **inside the owning segment** (a phase segment is
@@ -2282,8 +2297,13 @@ impl SessionActor {
         // Only the reserved segment owns the persisted face: an actual
         // (non-in-place) move renumbers the queue_pos keys; a phase-FIFO
         // move is runtime-only ordering.
-        if moved.segment == WaitingSegment::Reserved && moved.from != moved.to {
-            self.persist_queue_renumber().await;
+        if moved.segment == WaitingSegment::Reserved
+            && moved.from != moved.to
+            && let Err(error) = self.commit_queue_order().await
+        {
+            self.queue
+                .move_waiting(gid, moved.from as i64, OffsetMode::Set);
+            return Err(error);
         }
         info!(target: "taiji::core::session", gid = %gid, from = moved.from, dest = moved.to,
             segment = ?moved.segment,

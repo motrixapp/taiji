@@ -680,6 +680,15 @@ impl PersistHandle {
         let (tx, rx) = oneshot::channel();
         self.job_tx
             .send(PersistJob::LoadMediaTasksAtStartup { reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+    pub async fn load_ranked_media_tasks(
+        &self,
+    ) -> Result<Vec<(Option<i64>, MediaTaskRow)>, StoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.job_tx
+            .send(PersistJob::LoadRankedMediaTasks { reply: tx })
             .await
             .map_err(|_| StoreError::WriterClosed)?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
@@ -711,8 +720,8 @@ impl PersistHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Set the pause intent of an existing media row, preserving its download facts.
-    /// A task that has never reached resolution has no media row.
+    /// Commit the pause intent on the current owner. An unresolved admission
+    /// returns None. A resolved row retains its protocol and progress facts.
     pub async fn set_reserved_media_pause(
         &self,
         gid: &str,

@@ -107,6 +107,55 @@ fn writer_loop(
     while let Some(super::task_writes::Request { job, task }) = job_rx.blocking_recv() {
         let started = Instant::now();
         match job {
+            PersistJob::PromoteMediaHttp { row, reply } => {
+                let _ = reply.send(super::admission::promote_http(&mut conn, row));
+            }
+
+            PersistJob::AdmitHttp {
+                row,
+                cookies,
+                order,
+                reply,
+            } => {
+                let _ = reply.send(super::admission::admit_http(
+                    &mut conn, &row, &cookies, &order,
+                ));
+            }
+            PersistJob::AdmitTorrent {
+                row,
+                files,
+                order,
+                reply,
+            } => {
+                let _ = reply.send(super::admission::admit_torrent(
+                    &mut conn, &row, &files, &order,
+                ));
+            }
+            PersistJob::AdmitMedia {
+                admission,
+                cookies,
+                order,
+                reply,
+            } => {
+                let _ = reply.send(super::admission::admit(
+                    &mut conn, &admission, &cookies, &order,
+                ));
+            }
+            PersistJob::MediaRequestHash { gid, reply } => {
+                let _ = reply.send(super::admission::request_hash(&conn, &gid));
+            }
+            PersistJob::LoadPendingMedia { reply } => {
+                let _ = reply.send(super::admission::load_pending(&conn));
+            }
+            PersistJob::SetQueueOrder { order, reply } => {
+                let result = (|| {
+                    let tx = conn.transaction()?;
+                    super::admission::write_order(&tx, &order)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                let _ = reply.send(result);
+            }
             PersistJob::RemoveTask { gid, reply } => {
                 if task.as_ref().is_some_and(|t| t.retired()) {
                     let _ = reply.send(Err(StoreError::TaskWriterRetired));
@@ -415,6 +464,11 @@ fn writer_loop(
                 let _ = reply.send(load_media_format(&conn, &gid));
             }
             PersistJob::LoadMediaTasksAtStartup { reply } => {
+                let rows = load_media_tasks_at_startup(&conn)
+                    .map(|ranked| ranked.into_iter().map(|(_, row)| row).collect());
+                let _ = reply.send(rows);
+            }
+            PersistJob::LoadRankedMediaTasks { reply } => {
                 let _ = reply.send(load_media_tasks_at_startup(&conn));
             }
             PersistJob::LoadMediaTask { gid, reply } => {

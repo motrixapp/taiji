@@ -140,9 +140,18 @@ pub(super) fn upsert_torrent(
     if same {
         return Ok(PersistOutcome::SkippedUnchanged);
     }
-    let updated_at = now_epoch_secs();
     let tx = conn.transaction()?;
-    tx.execute(
+    write_torrent_row(&tx, row, files)?;
+    tx.commit()?;
+    Ok(PersistOutcome::Written)
+}
+
+pub(super) fn write_torrent_row(
+    conn: &Connection,
+    row: &TorrentRow,
+    files: Option<&[TorrentFileRow]>,
+) -> Result<(), StoreError> {
+    conn.execute(
         "INSERT INTO torrent (
             gid, name, state, queue_pos, dir, config_json, kind,
             v1_infohash, v2_infohash, is_private, metadata, error_code, error_msg,
@@ -178,15 +187,15 @@ pub(super) fn upsert_torrent(
             row.error_code,
             row.error_msg,
             row.created_at,
-            updated_at,
+            now_epoch_secs(),
         ],
     )?;
     // Authoritative file-set replacement (few rows; identical content was
     // already intercepted by the skip path).
     if let Some(files) = files {
-        tx.execute("DELETE FROM torrent_file WHERE gid = ?1", params![row.gid])?;
+        conn.execute("DELETE FROM torrent_file WHERE gid = ?1", params![row.gid])?;
         for f in files {
-            tx.execute(
+            conn.execute(
                 "INSERT INTO torrent_file (
                     gid, file_index, path, length, attr, pieces_root, piece_layer,
                     v1_offset, selected, priority
@@ -206,8 +215,7 @@ pub(super) fn upsert_torrent(
             )?;
         }
     }
-    tx.commit()?;
-    Ok(PersistOutcome::Written)
+    Ok(())
 }
 
 /// Delete the torrent parent row (remove face): FK ON DELETE CASCADE clears
@@ -295,6 +303,8 @@ pub(super) fn load_max_queue_pos(conn: &Connection) -> Result<i64, StoreError> {
              SELECT MAX(queue_pos) AS q FROM torrent
              UNION ALL
              SELECT MAX(queue_pos) AS q FROM http_task
+             UNION ALL SELECT MAX(queue_pos) FROM media_admission
+             UNION ALL SELECT MAX(queue_pos) FROM media_task
          )",
         [],
         |r| r.get(0),
@@ -354,7 +364,13 @@ pub(super) fn purge_download_results(conn: &mut Connection) -> Result<PersistOut
 pub(super) fn remove_task(conn: &mut Connection, gid: &str) -> Result<PersistOutcome, StoreError> {
     let tx = conn.transaction()?;
     let mut affected = 0;
-    for table in ["torrent", "http_task", "media_task", "task_cookie"] {
+    for table in [
+        "torrent",
+        "http_task",
+        "media_task",
+        "task_cookie",
+        "media_admission",
+    ] {
         affected += tx.execute(&format!("DELETE FROM {table} WHERE gid=?1"), [gid])?;
     }
     affected += tx.execute(
@@ -375,6 +391,15 @@ pub(super) fn remove_download_result(
     gid: &str,
 ) -> Result<PersistOutcome, StoreError> {
     let tx = conn.transaction()?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM media_admission WHERE gid=?1 AND pending_json IS NOT NULL)",
+        [gid],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::Internal(
+            "cannot remove an active task through the result API".into(),
+        ));
+    }
     let terminal_states = TaskPhase::terminal_words();
     let placeholders = terminal_states
         .iter()

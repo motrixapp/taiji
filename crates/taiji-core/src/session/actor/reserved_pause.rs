@@ -51,7 +51,7 @@ impl SessionActor {
 }
 
 impl MediaJob {
-    async fn commit_reserved_pause(
+    pub(super) async fn commit_reserved_pause(
         &mut self,
         writer: &PersistHandle,
         gid: Gid,
@@ -64,7 +64,7 @@ impl MediaJob {
                 SessionError::failed(format!("cannot persist media intent for GID#{gid}: {e}"))
             })?;
         let Some(row) = row else {
-            // A new media job acquires its first row during resolution.
+            // The writer committed the pause on the unresolved admission.
             return if self.cfg.restore.is_none() {
                 Ok(())
             } else {

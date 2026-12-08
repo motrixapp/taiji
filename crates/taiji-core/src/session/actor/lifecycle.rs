@@ -546,6 +546,7 @@ impl SessionActor {
         // the observed roots before activation).
         let media_reserved = self.bootstrap_media().await;
         reserved.extend(media_reserved);
+        reserved.extend(self.restore_media_admissions().await);
         reserved.sort_by_key(|(pos, _, _)| *pos);
         for (_, gid, paused) in reserved {
             self.queue

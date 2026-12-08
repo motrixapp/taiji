@@ -1108,6 +1108,38 @@ pub(crate) async fn execute_session_method(
                 // rule) — a write face through the gate.
                 Ok(SessionCommand::ClearMediaArchive)
             }
+            "taiji.listStartupTasks" => {
+                if params.len() > 1 {
+                    return Err(RpcError::generic("expected an optional GID cursor"));
+                }
+                let after = params.first()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| param_error(0, false)))
+                    .transpose()?;
+                Ok(SessionCommand::ListStartupTasks { after })
+            }
+            "taiji.discardStartupTask" => {
+                if params.len() != 2 {
+                    return Err(RpcError::generic("expected session ID and GID"));
+                }
+                let session_id = required(&params, 0)?.as_str()
+                    .ok_or_else(|| param_error(0, false))?.to_owned();
+                Ok(SessionCommand::DiscardStartupTask { session_id, gid: gid_param(&params, 1)? })
+            }
+            "taiji.releaseStartupTasks" => {
+                if params.len() != 2 {
+                    return Err(RpcError::generic("expected session ID and GIDs"));
+                }
+                let session_id = required(&params, 0)?.as_str()
+                    .ok_or_else(|| param_error(0, false))?.to_owned();
+                let values = required(&params, 1)?.as_array().ok_or_else(|| param_error(1, false))?;
+                if values.len() > 1000 {
+                    return Err(RpcError::generic("too many startup tasks"));
+                }
+                let gids = values.iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| param_error(1, false)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(SessionCommand::ReleaseStartupTasks { session_id, gids })
+            }
             "taiji.getCapabilities" => {
                 // Structured capability discovery (the taiji.* namespace;
                 // a parameterless query face; schema_version=1 is fixed by

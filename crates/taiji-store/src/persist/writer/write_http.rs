@@ -129,9 +129,14 @@ pub(super) fn upsert_http_task(
     if same {
         return Ok(PersistOutcome::SkippedUnchanged);
     }
-    let updated_at = now_epoch_secs();
     let tx = conn.transaction()?;
-    tx.execute(
+    write_http_row(&tx, row)?;
+    tx.commit()?;
+    Ok(PersistOutcome::Written)
+}
+
+pub(super) fn write_http_row(conn: &Connection, row: &HttpTaskRow) -> Result<(), StoreError> {
+    conn.execute(
         "INSERT INTO http_task (
             gid, url, final_url, mirrors_json, state, queue_pos, dir, out,
             config_json, probe_json, validator_digest, block_size, block_bitmap,
@@ -175,11 +180,10 @@ pub(super) fn upsert_http_task(
             row.error_code,
             row.error_msg,
             row.created_at,
-            updated_at,
+            now_epoch_secs(),
         ],
     )?;
-    tx.commit()?;
-    Ok(PersistOutcome::Written)
+    Ok(())
 }
 
 /// Startup recovery read face: all rows in the active set (the

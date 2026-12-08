@@ -938,6 +938,7 @@ impl HttpTaskOpts {
             net,
             write_coalesce: self.write_coalesce,
             limiter,
+            write_buf_pool: Arc::new(taiji_http::coalesce::WriteBufPool::default()),
         }
     }
 }

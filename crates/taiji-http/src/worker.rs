@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::client::HttpClient;
-use crate::coalesce::CoalescingSink;
+use crate::coalesce::{CoalescingSink, WriteBufPool};
 use crate::coordinator::{self, CoordinatorHandle, RuntimeStats};
 use crate::error::HttpError;
 use crate::ftp::{FtpConfig, FtpTransport};
@@ -220,6 +220,8 @@ pub struct WorkerOpts {
     /// Optional download rate limiter checked dynamically by [`CoalescingSink`]
     /// so rate-limited tasks bypass coalescing and preserve fine-grained pacing.
     pub limiter: Option<HttpLimiter>,
+    /// Per-task recycling pool of coalescing write buffers shared across workers.
+    pub write_buf_pool: Arc<WriteBufPool>,
 }
 
 impl Default for WorkerOpts {
@@ -231,6 +233,7 @@ impl Default for WorkerOpts {
             net: Arc::new(crate::network::NetworkWait::default()),
             write_coalesce: true,
             limiter: None,
+            write_buf_pool: Arc::new(WriteBufPool::default()),
         }
     }
 }
@@ -582,6 +585,7 @@ pub fn launch_worker(
     let net = Arc::clone(&opts.net);
     let write_coalesce = opts.write_coalesce;
     let limiter = opts.limiter.clone();
+    let write_buf_pool = Arc::clone(&opts.write_buf_pool);
     let single_source = sources.len() == 1;
     set.spawn(async move {
         let source_idx = src_idx as u32;
@@ -830,7 +834,8 @@ pub fn launch_worker(
             // ExtentHeartbeat so buffered bytes never advance watermarks or
             // mark blocks complete before landing on disk.
             let coalescer =
-                CoalescingSink::with_defaults(&tally, write_coalesce, limiter.clone(), live);
+                CoalescingSink::with_defaults(&tally, write_coalesce, limiter.clone(), live)
+                    .with_pool(Arc::clone(&write_buf_pool));
             // biased + fetch polled first: when completion and
             // cancellation become ready together, completion wins (the
             // final catch-up report / success report is not swallowed

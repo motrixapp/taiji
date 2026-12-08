@@ -46,6 +46,85 @@ pub const DEFAULT_WRITE_COALESCE_BYTES: usize = 256 * 1024;
 /// streams responsive).
 pub const DEFAULT_WRITE_COALESCE_MAX_AGE: Duration = Duration::from_millis(50);
 
+/// Default upper bound on pooled coalescing buffers per task (20 × 256 KiB <= 5 MiB).
+pub const DEFAULT_WRITE_BUF_POOL_CAP: usize = 20;
+
+/// Bounded per-task recycling pool of coalescing write buffers.
+///
+/// Workers check out `Vec<u8>` buffers of `batch_bytes` capacity and wrap
+/// flushed batches in [`Bytes::from_owner`] so that once the disk writer
+/// finishes `pwrite_all` and drops the [`Bytes`], the allocation returns here
+/// instead of churning cross-thread allocator magazines. Dropping the task
+/// drops the pool and returns all memory to the allocator.
+#[derive(Debug)]
+pub struct WriteBufPool {
+    free: Mutex<Vec<Vec<u8>>>,
+    max_pooled: usize,
+}
+
+impl WriteBufPool {
+    /// Create a bounded pool retaining at most `max_pooled` buffers.
+    pub fn new(max_pooled: usize) -> Self {
+        WriteBufPool {
+            free: Mutex::new(Vec::new()),
+            max_pooled,
+        }
+    }
+
+    fn acquire(&self, cap: usize) -> Vec<u8> {
+        let mut free = crate::lock(&self.free);
+        if let Some(mut buf) = free.pop() {
+            buf.clear();
+            if buf.capacity() < cap {
+                buf.reserve(cap - buf.len());
+            }
+            return buf;
+        }
+        drop(free);
+        Vec::with_capacity(cap)
+    }
+
+    fn release(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        buf.clear();
+        let mut free = crate::lock(&self.free);
+        if free.len() < self.max_pooled {
+            free.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    fn pooled_len(&self) -> usize {
+        crate::lock(&self.free).len()
+    }
+}
+
+impl Default for WriteBufPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_WRITE_BUF_POOL_CAP)
+    }
+}
+
+struct PooledBuf {
+    buf: Vec<u8>,
+    pool: Arc<WriteBufPool>,
+}
+
+impl AsRef<[u8]> for PooledBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.release(buf);
+    }
+}
+
 struct BufferState {
     first_flushed: bool,
     buf: Vec<u8>,
@@ -68,16 +147,23 @@ impl BufferState {
         }
     }
 
-    fn take_pending(&mut self) -> Option<(SegId, u64, Bytes)> {
+    fn take_pending(&mut self, pool: Option<&Arc<WriteBufPool>>) -> Option<(SegId, u64, Bytes)> {
         if self.buf.is_empty() {
             self.first_at = None;
             return None;
         }
         let seg = self.seg;
         let off = self.start_off;
-        // Transfer unique Vec ownership into Bytes (no BytesMut shared-tail
-        // pinning and no capacity doubling past `batch_bytes`).
-        let data = Bytes::from(std::mem::take(&mut self.buf));
+        let raw = std::mem::take(&mut self.buf);
+        // Transfer unique Vec ownership into Bytes (returning to `pool` on
+        // drop when pooled so writer-thread frees never churn allocator zones).
+        let data = match pool {
+            Some(pool) => Bytes::from_owner(PooledBuf {
+                buf: raw,
+                pool: Arc::clone(pool),
+            }),
+            None => Bytes::from(raw),
+        };
         self.first_at = None;
         Some((seg, off, data))
     }
@@ -97,6 +183,7 @@ pub struct CoalescingSink<'a> {
     max_age: Duration,
     limiter: Option<HttpLimiter>,
     live: Option<Arc<ExtentLive>>,
+    pool: Option<Arc<WriteBufPool>>,
     state: Mutex<BufferState>,
 }
 
@@ -118,8 +205,16 @@ impl<'a> CoalescingSink<'a> {
             max_age,
             limiter,
             live,
+            pool: None,
             state: Mutex::new(BufferState::new()),
         }
+    }
+
+    /// Attach a per-task [`WriteBufPool`] so flushed buffers recycle back to
+    /// workers after disk writes finish.
+    pub fn with_pool(mut self, pool: Arc<WriteBufPool>) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     /// Construct a coalescing sink using default batch parameters when
@@ -148,7 +243,7 @@ impl<'a> CoalescingSink<'a> {
     pub async fn flush(&self) -> Result<()> {
         let pending = {
             let mut state = crate::lock(&self.state);
-            state.take_pending()
+            state.take_pending(self.pool.as_ref())
         };
         if let Some((seg, off, bytes)) = pending {
             self.inner.write_at(seg, off, bytes).await?;
@@ -162,8 +257,12 @@ impl<'a> CoalescingSink<'a> {
     /// or stolen tail bytes are never flushed to disk.
     pub fn discard(&self) {
         let mut state = crate::lock(&self.state);
-        state.buf = Vec::new();
+        let old = std::mem::take(&mut state.buf);
         state.first_at = None;
+        drop(state);
+        if let Some(pool) = &self.pool {
+            pool.release(old);
+        }
     }
 }
 
@@ -185,7 +284,7 @@ impl SegmentSink for CoalescingSink<'_> {
                 if !bytes.is_empty() {
                     state.first_flushed = true;
                 }
-                match state.take_pending() {
+                match state.take_pending(self.pool.as_ref()) {
                     Some(pending) => WriteAction::FlushTwo(pending, (seg, off, bytes)),
                     None => WriteAction::Direct(seg, off, bytes),
                 }
@@ -199,7 +298,7 @@ impl SegmentSink for CoalescingSink<'_> {
                 let would_overflow = !state.buf.is_empty()
                     && state.buf.len().saturating_add(bytes.len()) > self.batch_bytes;
                 let prior = if non_contiguous || would_overflow {
-                    state.take_pending()
+                    state.take_pending(self.pool.as_ref())
                 } else {
                     None
                 };
@@ -214,7 +313,10 @@ impl SegmentSink for CoalescingSink<'_> {
                         state.seg = seg;
                         state.start_off = off;
                         state.first_at = Some(Instant::now());
-                        state.buf = Vec::with_capacity(self.batch_bytes);
+                        state.buf = match &self.pool {
+                            Some(pool) => pool.acquire(self.batch_bytes),
+                            None => Vec::with_capacity(self.batch_bytes),
+                        };
                     }
                     state.buf.extend_from_slice(&bytes);
 
@@ -225,7 +327,7 @@ impl SegmentSink for CoalescingSink<'_> {
                     });
 
                     let ready = if size_ready || age_ready || bound_ready {
-                        state.take_pending()
+                        state.take_pending(self.pool.as_ref())
                     } else {
                         None
                     };
@@ -723,5 +825,54 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("actor join: {e}"))
             .unwrap_or_else(|e| panic!("actor result: {e}"));
+    }
+
+    #[tokio::test]
+    async fn pooled_buffers_recycle_across_flushes_without_growth() {
+        /// Sink that drops each incoming `Bytes` immediately (simulating `PartFile`).
+        struct DropSink {
+            writes: std::sync::atomic::AtomicUsize,
+            bytes: std::sync::atomic::AtomicU64,
+        }
+        impl SegmentSink for DropSink {
+            fn write_at(&self, _seg: SegId, _off: u64, bytes: Bytes) -> BoxFuture<'_, Result<()>> {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.bytes
+                    .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                drop(bytes);
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn complete_block(&self, _block: u64) -> BoxFuture<'_, Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let inner = DropSink {
+            writes: std::sync::atomic::AtomicUsize::new(0),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+        };
+        let pool = Arc::new(WriteBufPool::new(4));
+        let sink =
+            CoalescingSink::with_defaults(&inner, true, None, None).with_pool(Arc::clone(&pool));
+        let seg = SegId {
+            source: 0,
+            extent: 1,
+        };
+        // Feed 10 batches worth of 16 KiB chunks sequentially; each batch
+        // drops immediately in DropSink and returns its Vec to `pool`, so
+        // at most 1 buffer ever accumulates in the pool.
+        let chunk = Bytes::from(vec![0xAB; 16 * 1024]);
+        for i in 0u64..161 {
+            sink.write_at(seg, i * 16 * 1024, chunk.clone())
+                .await
+                .unwrap_or_else(|e| panic!("write {i}: {e}"));
+        }
+        sink.flush().await.unwrap_or_else(|e| panic!("flush: {e}"));
+        assert_eq!(
+            inner.bytes.load(std::sync::atomic::Ordering::Relaxed),
+            161 * 16 * 1024
+        );
+        assert_eq!(pool.pooled_len(), 1);
     }
 }

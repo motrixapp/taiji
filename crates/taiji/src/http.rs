@@ -408,10 +408,12 @@ pub struct HttpArgs {
     /// value parser, the scheduler-group rule).
     #[arg(long = "http-protocol")]
     pub http_protocol: Option<String>,
-    /// Dual-stack address-family alternation (taiji extension
-    /// `--http-address-family-balance=true|false`; default true = alternate
-    /// leading IPv6/IPv4 across successive dual-stack HTTP DNS lookups while
-    /// preserving Happy Eyeballs fallback; false = system resolver order.
+    /// Adaptive dual-stack address-family selection (taiji extension
+    /// `--http-address-family-balance=true|false`; default true = probe IPv6
+    /// then IPv4 once on the first two dual-stack HTTP DNS lookups and let
+    /// measured connect RTT decide the leading family while keeping the
+    /// opposite family for Happy Eyeballs fallback, re-probed on network
+    /// change or after 5 minutes idle; false = system resolver order.
     /// aria2 has no such option. Invalid values reject the task, same
     /// session-side parser).
     #[arg(long = "http-address-family-balance")]

@@ -5180,7 +5180,7 @@ fn http_task_option_tables_match_parsers() {
                         .unwrap_or(false)
                     }
             }
-            // Dual-stack address-family alternation (taiji extension):
+            // Adaptive dual-stack address-family selection (taiji extension):
             // default true, overridden to false here; invalid values rejected
             // with taiji.option.invalid; both true and false project through
             // to_client_config.

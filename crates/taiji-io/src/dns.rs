@@ -33,7 +33,10 @@ use crate::metrics::{DnsCacheEvent, DnsFamilyMix, DnsLookupResult, MetricsRegist
 
 mod shared;
 mod system;
-pub use shared::{DnsPolicy, SharedDns, order_for_transport};
+pub use shared::{
+    DnsPolicy, FAMILY_PREFERENCE_TTL, FAMILY_PROBE_LOOKUPS, FAMILY_RTT_WIN_RATIO, FamilyRtt,
+    FamilyStats, SharedDns, order_for_transport,
+};
 pub use system::{BlockingHostLookup, SystemDnsPolicy, SystemResolver, TokioHostResolver};
 
 /// Typed resolver seam; opaque string resolvers use its default adapter.

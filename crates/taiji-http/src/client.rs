@@ -281,13 +281,15 @@ pub struct ClientConfig {
     /// `HttpTaskOpts.local_address` (a startup-time session global, no
     /// per-task option face).
     pub local_address: Option<std::net::IpAddr>,
-    /// Dual-stack address-family alternation (`--http-address-family-balance`,
-    /// default `true`): when enabled, successive HTTP DNS resolutions for
-    /// dual-stack hosts alternate which family (IPv6 vs IPv4) leads the list
-    /// returned to hyper-util's Happy Eyeballs connector while keeping the
-    /// opposite family immediately after it for fallback. Set to `false` to
-    /// preserve the system resolver order unchanged. Part of the shared pool
-    /// bucket key.
+    /// Adaptive dual-stack address-family selection
+    /// (`--http-address-family-balance`, default `true`): when enabled, the
+    /// first two dual-stack HTTP DNS resolutions for a host probe IPv6 then
+    /// IPv4 once each, and measured connect RTT then decides which family
+    /// leads the list returned to hyper-util's Happy Eyeballs connector while
+    /// keeping the opposite family immediately after it for fallback
+    /// (re-probed on network change or after 5 minutes idle). Set to `false`
+    /// to preserve the system resolver order unchanged. Part of the shared
+    /// pool bucket key.
     pub address_family_balance: bool,
 }
 
@@ -387,6 +389,14 @@ pub struct HttpClient {
     /// wiring, not transport configuration (same rule as the
     /// [`DnsAdapter`] resolver note).
     metrics: Arc<MetricsRegistry>,
+    /// Per-client freshly-established connection counter incremented by
+    /// [`crate::conn_timing::ConnTimingLayer`] on each successful connect.
+    /// Read around `RequestBuilder::send()` so only brand-new connections
+    /// (not pooled keep-alive reuse) report connect-RTT samples into
+    /// [`Self::dns`]. **Not** part of the [`ClientConfig`] bucket key —
+    /// observability wiring, not transport configuration (same rule as
+    /// [`Self::metrics`]).
+    conn_established: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -642,7 +652,20 @@ impl HttpClient {
                 cfg.pinned_resolve.push((host.clone(), *addr));
             }
         }
-        Self::build_standalone(cfg, (*self.jar).clone(), Arc::clone(&self.metrics))
+        Self::build_with_dns(
+            cfg,
+            (*self.jar).clone(),
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.dns),
+        )
+    }
+
+    /// Build a standalone client wired to an isolated [`SharedDns`] instance
+    /// (test seam for asserting per-host family connect-RTT sampling without
+    /// touching the process-wide resolver).
+    #[cfg(test)]
+    fn with_dns(cfg: ClientConfig, dns: Arc<SharedDns>) -> Result<Self, HttpError> {
+        Self::build_with_dns(cfg, CookieJar::new(), Arc::new(MetricsRegistry::new()), dns)
     }
 
     /// The active pin table (read face for the pin consumers and the
@@ -661,20 +684,37 @@ impl HttpClient {
         jar: CookieJar,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, HttpError> {
+        Self::build_with_dns(cfg, jar, metrics, SharedDns::shared_default())
+    }
+
+    fn build_with_dns(
+        cfg: ClientConfig,
+        jar: CookieJar,
+        metrics: Arc<MetricsRegistry>,
+        dns: Arc<SharedDns>,
+    ) -> Result<Self, HttpError> {
         let k = cfg.http2_max_connections.max(1) as usize;
+        let conn_established = Arc::new(AtomicU64::new(0));
         let mut inners = Vec::with_capacity(k);
         for _ in 0..k {
-            inners.push(build_transport(&cfg, true, &metrics)?);
+            inners.push(build_transport(
+                &cfg,
+                true,
+                &metrics,
+                &dns,
+                &conn_established,
+            )?);
         }
-        let raw = build_transport(&cfg, false, &metrics)?;
+        let raw = build_transport(&cfg, false, &metrics, &dns, &conn_established)?;
         Ok(Self {
             inner: inners.into_boxed_slice(),
             raw,
             cfg: Arc::new(cfg),
             jar: Arc::new(jar),
             rr: Arc::new(AtomicU64::new(0)),
-            dns: SharedDns::shared_default(),
+            dns,
             metrics,
+            conn_established,
         })
     }
 
@@ -894,10 +934,24 @@ impl HttpClient {
                 identity_encoding,
                 pending_auth.take().as_deref(),
             );
+            let conn_before = self.conn_established.load(Ordering::Acquire);
+            let send_started = Instant::now();
             let mut resp = rb
                 .send()
                 .await
                 .map_err(|e| transport_err_counted(self.metrics.http(), e))?;
+            // Feed per-host address-family connect-RTT samples only when
+            // adaptive family selection is enabled and this call actually
+            // established a fresh connection (pooled reuse leaves
+            // `conn_established` unchanged).
+            if self.cfg.address_family_balance
+                && self.conn_established.load(Ordering::Acquire) > conn_before
+                && let Some(host) = current.domain()
+                && let Some(peer) = resp.remote_addr()
+            {
+                self.dns
+                    .note_family_connect(host, peer.ip(), send_started.elapsed());
+            }
             let status = resp.status();
 
             // Task cookie capture: Set-Cookie from both 3xx hop and
@@ -1421,6 +1475,8 @@ fn build_transport(
     cfg: &ClientConfig,
     auto_decompress: bool,
     metrics: &Arc<MetricsRegistry>,
+    dns: &Arc<SharedDns>,
+    conn_established: &Arc<AtomicU64>,
 ) -> Result<Client, HttpError> {
     // TLS provider: the workspace TLS stack is uniformly ring — with the
     // rustls-no-provider setup, every reqwest build point reads the
@@ -1429,12 +1485,11 @@ fn build_transport(
     // it).
     taiji_io::tls::install_ring_provider_default();
     let mut builder = Client::builder()
-        // DNS surface: process-level shared resolver service; the
-        // `SharedDns` instance is process-level wiring while
-        // `cfg.address_family_balance` is part of the ClientConfig bucket key
-        // (see the [`DnsAdapter`] note).
+        // DNS surface: shared resolver service; the `SharedDns` instance is
+        // process-level wiring while `cfg.address_family_balance` is part of
+        // the ClientConfig bucket key (see the [`DnsAdapter`] note).
         .dns_resolver(Arc::new(DnsAdapter {
-            dns: SharedDns::shared_default(),
+            dns: Arc::clone(dns),
             balance_families: cfg.address_family_balance,
         }))
         .user_agent(cfg.user_agent.clone())
@@ -1452,9 +1507,10 @@ fn build_transport(
         // resolver/pinning table live in the base connector below this
         // layer, so pinning stacking semantics are unchanged. Data/probe
         // instances feed at the same layer and share one registry.
-        .connector_layer(crate::conn_timing::ConnTimingLayer::new(Arc::clone(
-            metrics,
-        )));
+        .connector_layer(crate::conn_timing::ConnTimingLayer::new(
+            Arc::clone(metrics),
+            Arc::clone(conn_established),
+        ));
     // DNS pinning (the media SSRF connection-pin face;
     // also the wire-cross-validation surface): keys matched lowercase
     // per reqwest normalization. reqwest's overrides layer wraps **above**
@@ -2255,7 +2311,7 @@ mod tests {
         let _ = client.data_transport();
     }
 
-    /// Dual-stack address-family alternation: default true; toggling to false
+    /// Adaptive dual-stack family selection: default true; toggling to false
     /// produces a distinct `ClientConfig` and `SHARED_CLIENTS` bucket entry.
     #[test]
     fn address_family_balance_default_and_bucket_separation() {
@@ -2902,6 +2958,105 @@ mod tests {
                 "class {class:?} must keep the Transport shape"
             );
         }
+    }
+
+    /// Adaptive dual-stack connect-RTT measurement wire proof: a fresh
+    /// connection response records one family sample on the client's
+    /// `SharedDns`, while a subsequent pooled keep-alive reuse does not;
+    /// disabling `address_family_balance` or using an IP literal records
+    /// nothing.
+    #[tokio::test]
+    async fn fresh_connect_records_family_sample_and_pool_reuse_does_not() {
+        let port = marker_server("family-sample-ok").await;
+        let stub = WireStubResolver::new(&["family-sample.example"]);
+        let dns = Arc::new(SharedDns::with_resolver(Arc::new(stub.clone())));
+        let client = HttpClient::with_dns(ClientConfig::default(), Arc::clone(&dns))
+            .unwrap_or_else(|e| panic!("client: {e}"));
+        let ctx = RequestCtx::default();
+        let url = format!("http://family-sample.example:{port}/item");
+
+        assert!(dns.family_stats("family-sample.example").is_none());
+
+        // First request establishes a fresh connection -> records 1 IPv4 sample.
+        let body = client
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("first get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("first body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert_eq!(
+            client.conn_established.load(Ordering::Acquire),
+            1,
+            "first request must open one fresh connection"
+        );
+        let Some(stats_after_first) = dns.family_stats("family-sample.example") else {
+            panic!("fresh connection must record a family sample");
+        };
+        assert_eq!(stats_after_first.v4.samples, 1);
+        assert_eq!(stats_after_first.v6.samples, 0);
+        assert_eq!(dns.family_preference("family-sample.example"), None);
+
+        // Second request reuses the pooled keep-alive connection -> sample count unchanged.
+        let body = client
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("second get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("second body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert_eq!(
+            client.conn_established.load(Ordering::Acquire),
+            1,
+            "second request must reuse the pooled connection"
+        );
+        let Some(stats_after_reuse) = dns.family_stats("family-sample.example") else {
+            panic!("family stats should remain present after reuse");
+        };
+        assert_eq!(
+            stats_after_reuse.v4.samples, 1,
+            "pooled reuse must not record an additional connect sample"
+        );
+        assert_eq!(stats_after_reuse.v6.samples, 0);
+
+        // IP-literal URL never records family stats.
+        let literal_url = format!("http://127.0.0.1:{port}/literal");
+        let body = client
+            .get(&literal_url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("literal get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("literal body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert!(dns.family_stats("127.0.0.1").is_none());
+
+        // With address_family_balance=false, even a fresh hostname connect records nothing.
+        let dns_off = Arc::new(SharedDns::with_resolver(Arc::new(stub)));
+        let cfg_off = ClientConfig {
+            address_family_balance: false,
+            ..ClientConfig::default()
+        };
+        let client_off = HttpClient::with_dns(cfg_off, Arc::clone(&dns_off))
+            .unwrap_or_else(|e| panic!("client_off: {e}"));
+        let body = client_off
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("off get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("off body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert!(
+            dns_off.family_stats("family-sample.example").is_none(),
+            "address_family_balance=false must not record connect samples"
+        );
     }
 
     /// Classification seam wire proof (isolated registry injection): a

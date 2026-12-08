@@ -703,9 +703,11 @@ const DECLARED_DIFFERENCE_REGISTRY: &[(&str, &[&str])] = &[
             "--http-protocol=auto|h1|h2 capability extension + experimental window (default h1 = \
              HTTP/1.1 only; auto = opt-in ALPN h2/h1; h2 = opt-in prior-knowledge h2c cleartext \
              form, no Upgrade, no fallback)",
-            "--http-address-family-balance capability extension (default true = alternate leading \
-             IPv6/IPv4 across successive dual-stack HTTP DNS lookups while preserving Happy \
-             Eyeballs fallback; false = preserve system resolver order)",
+            "--http-address-family-balance capability extension (default true = probe IPv6 then \
+             IPv4 once on the first two dual-stack HTTP DNS lookups, then let measured connect \
+             RTT pick the leading family while keeping the opposite family for Happy Eyeballs \
+             fallback, re-probed on network change or after 5 minutes idle; false = preserve \
+             system resolver order)",
             "--http-lease-rtt-factor/--http-endgame-split/--http-write-coalesce capability \
              extensions (RTT-aware dynamic lease sizing multiplier 0..=60 default 24; zero-lag \
              endgame midpoint splitting default true; per-extent 256 KiB write coalescing default \

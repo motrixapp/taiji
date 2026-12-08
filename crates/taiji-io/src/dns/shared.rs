@@ -30,6 +30,35 @@ impl Default for DnsPolicy {
     }
 }
 
+/// How many leading probes are spent before the preference locks in
+/// (one per family on a dual-stack answer).
+pub const FAMILY_PROBE_LOOKUPS: u64 = 2;
+/// EWMA weight of a new connect-RTT sample (α = 0.5).
+const FAMILY_RTT_ALPHA: f64 = 0.5;
+/// A family wins only when its RTT is at most this fraction of the other's.
+pub const FAMILY_RTT_WIN_RATIO: f64 = 0.9;
+/// Preference expires after this idle time so path changes get re-probed.
+pub const FAMILY_PREFERENCE_TTL: Duration = Duration::from_secs(300);
+/// Upper clamp for a single connect-RTT sample (30s).
+const FAMILY_RTT_MAX_SAMPLE_MS: f64 = 30_000.0;
+
+/// Smoothed connect-RTT summary for one address family on a host.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FamilyRtt {
+    pub ewma_ms: f64,
+    pub samples: u32,
+}
+
+/// Per-host dual-stack probe and connect-RTT preference state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FamilyStats {
+    pub v4: FamilyRtt,
+    pub v6: FamilyRtt,
+    pub lookups: u64,
+    pub preferred_v6: Option<bool>,
+    pub decided_at: Option<Instant>,
+}
+
 type Answer = Result<Vec<IpAddr>, ResolveError>;
 struct Flight {
     result: watch::Sender<Option<Answer>>,
@@ -48,6 +77,7 @@ struct Inner {
     generation: AtomicU64,
     network_changes: watch::Sender<u64>,
     family_turn: AtomicU64,
+    family_stats: Mutex<HashMap<String, FamilyStats>>,
 }
 
 /// One process-wide production instance is shared by HTTP, FTP, trackers and
@@ -93,6 +123,7 @@ impl SharedDns {
                 generation: AtomicU64::new(0),
                 network_changes: watch::Sender::new(0),
                 family_turn: AtomicU64::new(0),
+                family_stats: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -130,6 +161,7 @@ impl SharedDns {
     pub fn network_changed(&self) {
         let mut state = crate::lock(&self.inner.state);
         state.cache.clear();
+        crate::lock(&self.inner.family_stats).clear();
         for (_, flight) in state.flights.drain() {
             flight.cancel.cancel();
         }
@@ -308,12 +340,91 @@ impl SharedDns {
             .collect())
     }
 
-    /// Resolves `host` for HTTP transport connections, alternating the leading
-    /// address family across successive dual-stack lookups while keeping the
-    /// opposite family immediately after it for Happy Eyeballs fallback.
+    /// Record a freshly established connection's RTT for `host` and `addr`,
+    /// updating the per-family EWMA and re-evaluating the dual-stack family
+    /// preference once both families have been observed.
+    pub fn note_family_connect(&self, host: &str, addr: IpAddr, connect: Duration) {
+        let key = host.to_ascii_lowercase();
+        let sample_ms = (connect.as_secs_f64() * 1_000.0).min(FAMILY_RTT_MAX_SAMPLE_MS);
+        let mut map = crate::lock(&self.inner.family_stats);
+        let stats = map.entry(key).or_default();
+        if stats.preferred_v6.is_some()
+            && stats
+                .decided_at
+                .is_none_or(|t| t.elapsed() >= FAMILY_PREFERENCE_TTL)
+        {
+            *stats = FamilyStats::default();
+        }
+        let family = match addr {
+            IpAddr::V4(_) => &mut stats.v4,
+            IpAddr::V6(_) => &mut stats.v6,
+        };
+        if family.samples == 0 {
+            family.ewma_ms = sample_ms;
+        } else {
+            family.ewma_ms =
+                FAMILY_RTT_ALPHA * sample_ms + (1.0 - FAMILY_RTT_ALPHA) * family.ewma_ms;
+        }
+        family.samples = family.samples.saturating_add(1);
+        if stats.v4.samples >= 1 && stats.v6.samples >= 1 {
+            if stats.v6.ewma_ms < stats.v4.ewma_ms
+                && stats.v6.ewma_ms <= stats.v4.ewma_ms * FAMILY_RTT_WIN_RATIO
+            {
+                stats.preferred_v6 = Some(true);
+            } else if stats.v4.ewma_ms < stats.v6.ewma_ms
+                && stats.v4.ewma_ms <= stats.v6.ewma_ms * FAMILY_RTT_WIN_RATIO
+            {
+                stats.preferred_v6 = Some(false);
+            }
+            if stats.preferred_v6.is_some() {
+                stats.decided_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Current active dual-stack address-family preference for `host`:
+    /// `Some(true)` = IPv6 preferred, `Some(false)` = IPv4 preferred,
+    /// `None` = undecided or expired.
+    pub fn family_preference(&self, host: &str) -> Option<bool> {
+        let key = host.to_ascii_lowercase();
+        let map = crate::lock(&self.inner.family_stats);
+        let stats = map.get(&key)?;
+        if stats
+            .decided_at
+            .is_some_and(|t| t.elapsed() < FAMILY_PREFERENCE_TTL)
+        {
+            stats.preferred_v6
+        } else {
+            None
+        }
+    }
+
+    /// Snapshot of the per-host dual-stack family probe and connect-RTT state,
+    /// if any dual-stack lookup or connect sample has been recorded for `host`.
+    pub fn family_stats(&self, host: &str) -> Option<FamilyStats> {
+        let key = host.to_ascii_lowercase();
+        crate::lock(&self.inner.family_stats).get(&key).copied()
+    }
+
+    #[cfg(test)]
+    fn age_family_preference(&self, host: &str, by: Duration) {
+        let key = host.to_ascii_lowercase();
+        let mut map = crate::lock(&self.inner.family_stats);
+        if let Some(stats) = map.get_mut(&key)
+            && let Some(decided_at) = stats.decided_at
+        {
+            stats.decided_at = decided_at.checked_sub(by);
+        }
+    }
+
+    /// Resolves `host` for HTTP transport connections with adaptive dual-stack
+    /// address-family selection: the first [`FAMILY_PROBE_LOOKUPS`] dual-stack
+    /// lookups probe IPv6 then IPv4 once each, after which the family with the
+    /// lower smoothed connect RTT leads while keeping the opposite family
+    /// immediately after it for Happy Eyeballs fallback.
     ///
     /// Literal IP addresses and single-family answers are returned untouched
-    /// without advancing the alternation counter.
+    /// without consuming probes or creating per-host family stats.
     pub async fn resolve_for_transport_balanced(
         &self,
         host: &str,
@@ -323,8 +434,31 @@ impl SharedDns {
         if !is_dual_stack(&addrs) {
             return Ok(addrs);
         }
-        let turn = self.inner.family_turn.fetch_add(1, Ordering::Relaxed);
-        Ok(order_for_transport(addrs, turn % 2 == 0))
+        let key = host.to_ascii_lowercase();
+        let lead_ipv6 = {
+            let mut map = crate::lock(&self.inner.family_stats);
+            let stats = map.entry(key).or_default();
+            if stats.preferred_v6.is_some()
+                && stats
+                    .decided_at
+                    .is_none_or(|t| t.elapsed() >= FAMILY_PREFERENCE_TTL)
+            {
+                *stats = FamilyStats::default();
+            }
+            if let Some(pref) = stats.preferred_v6 {
+                pref
+            } else if stats.lookups < FAMILY_PROBE_LOOKUPS {
+                let lead = stats.lookups % 2 == 0;
+                stats.lookups += 1;
+                lead
+            } else if stats.v6.samples != stats.v4.samples {
+                stats.v6.samples > stats.v4.samples
+            } else {
+                let turn = self.inner.family_turn.fetch_add(1, Ordering::Relaxed);
+                turn % 2 == 0
+            }
+        };
+        Ok(order_for_transport(addrs, lead_ipv6))
     }
 }
 
@@ -788,6 +922,366 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{e}")),
             v6_first
+        );
+
+        // Literal IPs and single-family hosts never created per-host family stats.
+        for host in ["192.0.2.1", "2001:db8::1", "v4only.test", "v6only.test"] {
+            assert!(
+                shared.family_stats(host).is_none(),
+                "{host} must not create family stats"
+            );
+        }
+    }
+
+    struct StaticTableResolver {
+        records: HashMap<String, Vec<IpAddr>>,
+    }
+    impl HostResolver for StaticTableResolver {
+        fn resolve(&self, host: String) -> ResolverFuture {
+            let first = self
+                .records
+                .get(&host)
+                .and_then(|list| list.first().copied())
+                .ok_or_else(|| format!("unknown host {host}"));
+            Box::pin(std::future::ready(first))
+        }
+        fn resolve_list_classified(&self, host: String) -> ClassifiedListFuture {
+            let answer = self
+                .records
+                .get(&host)
+                .cloned()
+                .ok_or_else(|| ResolveError::Failed(format!("unknown host {host}")));
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    fn dual_stack_shared() -> (SharedDns, IpAddr, IpAddr, Vec<SocketAddr>, Vec<SocketAddr>) {
+        let v4a = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let v4b = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+        let v6a = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+        let shared = SharedDns::with_resolver(Arc::new(StaticTableResolver {
+            records: HashMap::from([
+                ("dual.test".to_string(), vec![v4a, v4b, v6a, v6b]),
+                ("v4only.test".to_string(), vec![v4a, v4b]),
+                ("v6only.test".to_string(), vec![v6a, v6b]),
+            ]),
+        }));
+        let sa = |ip| SocketAddr::new(ip, 443);
+        let v6_first = vec![sa(v6a), sa(v6b), sa(v4a), sa(v4b)];
+        let v4_first = vec![sa(v4a), sa(v4b), sa(v6a), sa(v6b)];
+        (shared, v4a, v6a, v6_first, v4_first)
+    }
+
+    #[test]
+    fn note_family_connect_ewma_and_30s_clamp() {
+        let (shared, v4, v6, _, _) = dual_stack_shared();
+
+        // First sample sets EWMA directly; host key is case-insensitive.
+        shared.note_family_connect("Dual.TEST", v4, Duration::from_millis(100));
+        let Some(stats) = shared.family_stats("dual.test") else {
+            panic!("expected stats after first v4 sample");
+        };
+        assert_eq!(stats.v4.samples, 1);
+        assert!((stats.v4.ewma_ms - 100.0).abs() < 1e-6);
+        assert_eq!(stats.v6.samples, 0);
+
+        // Second sample blends 50/50 (α = 0.5).
+        shared.note_family_connect("dual.test", v4, Duration::from_millis(200));
+        let Some(stats) = shared.family_stats("dual.test") else {
+            panic!("expected stats after second v4 sample");
+        };
+        assert_eq!(stats.v4.samples, 2);
+        assert!((stats.v4.ewma_ms - 150.0).abs() < 1e-6);
+
+        // Outlier above 30s is clamped to 30_000 ms.
+        shared.note_family_connect("dual.test", v6, Duration::from_secs(120));
+        let Some(stats) = shared.family_stats("dual.test") else {
+            panic!("expected stats after v6 sample");
+        };
+        assert_eq!(stats.v6.samples, 1);
+        assert!((stats.v6.ewma_ms - 30_000.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn family_preference_decision_table() {
+        struct Case {
+            label: &'static str,
+            v4_ms: Option<u64>,
+            v6_ms: Option<u64>,
+            want_pref: Option<bool>,
+        }
+        let cases = [
+            Case {
+                label: "v6 much faster",
+                v4_ms: Some(120),
+                v6_ms: Some(40),
+                want_pref: Some(true),
+            },
+            Case {
+                label: "v4 much faster",
+                v4_ms: Some(50),
+                v6_ms: Some(200),
+                want_pref: Some(false),
+            },
+            Case {
+                label: "v6 at exact 0.9 ratio wins",
+                v4_ms: Some(100),
+                v6_ms: Some(90),
+                want_pref: Some(true),
+            },
+            Case {
+                label: "v4 at exact 0.9 ratio wins",
+                v4_ms: Some(90),
+                v6_ms: Some(100),
+                want_pref: Some(false),
+            },
+            Case {
+                label: "within 10% stays undecided (v6 slightly faster)",
+                v4_ms: Some(100),
+                v6_ms: Some(95),
+                want_pref: None,
+            },
+            Case {
+                label: "within 10% stays undecided (v4 slightly faster)",
+                v4_ms: Some(95),
+                v6_ms: Some(100),
+                want_pref: None,
+            },
+            Case {
+                label: "equal zero RTT stays undecided",
+                v4_ms: Some(0),
+                v6_ms: Some(0),
+                want_pref: None,
+            },
+            Case {
+                label: "only v4 sampled stays undecided",
+                v4_ms: Some(80),
+                v6_ms: None,
+                want_pref: None,
+            },
+            Case {
+                label: "only v6 sampled stays undecided",
+                v4_ms: None,
+                v6_ms: Some(80),
+                want_pref: None,
+            },
+        ];
+
+        for Case {
+            label,
+            v4_ms,
+            v6_ms,
+            want_pref,
+        } in cases
+        {
+            let (shared, v4, v6, v6_first, v4_first) = dual_stack_shared();
+            // Consume both probe lookups first.
+            let _ = shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: probe 0: {e}"));
+            let _ = shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: probe 1: {e}"));
+            if let Some(ms) = v4_ms {
+                shared.note_family_connect("dual.test", v4, Duration::from_millis(ms));
+            }
+            if let Some(ms) = v6_ms {
+                shared.note_family_connect("dual.test", v6, Duration::from_millis(ms));
+            }
+            assert_eq!(
+                shared.family_preference("dual.test"),
+                want_pref,
+                "{label}: preference mismatch"
+            );
+
+            // Verify post-probe ordering matches the decision.
+            match (want_pref, v4_ms, v6_ms) {
+                (Some(true), _, _) => {
+                    for _ in 0..3 {
+                        assert_eq!(
+                            shared
+                                .resolve_for_transport_balanced("dual.test", 443)
+                                .await
+                                .unwrap_or_else(|e| panic!("{label}: {e}")),
+                            v6_first,
+                            "{label}"
+                        );
+                    }
+                }
+                (Some(false), _, _) => {
+                    for _ in 0..3 {
+                        assert_eq!(
+                            shared
+                                .resolve_for_transport_balanced("dual.test", 443)
+                                .await
+                                .unwrap_or_else(|e| panic!("{label}: {e}")),
+                            v4_first,
+                            "{label}"
+                        );
+                    }
+                }
+                (None, Some(_), None) => {
+                    // Only v4 connected: v4 leads because it has more samples.
+                    for _ in 0..3 {
+                        assert_eq!(
+                            shared
+                                .resolve_for_transport_balanced("dual.test", 443)
+                                .await
+                                .unwrap_or_else(|e| panic!("{label}: {e}")),
+                            v4_first,
+                            "{label}"
+                        );
+                    }
+                }
+                (None, None, Some(_)) => {
+                    // Only v6 connected: v6 leads because it has more samples.
+                    for _ in 0..3 {
+                        assert_eq!(
+                            shared
+                                .resolve_for_transport_balanced("dual.test", 443)
+                                .await
+                                .unwrap_or_else(|e| panic!("{label}: {e}")),
+                            v6_first,
+                            "{label}"
+                        );
+                    }
+                }
+                (None, Some(_), Some(_)) | (None, None, None) => {
+                    // Tied within 10% (equal sample counts): alternates via family_turn.
+                    let a = shared
+                        .resolve_for_transport_balanced("dual.test", 443)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    let b = shared
+                        .resolve_for_transport_balanced("dual.test", 443)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert_eq!(a, v6_first, "{label}: tie turn 0");
+                    assert_eq!(b, v4_first, "{label}: tie turn 1");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_preference_locks_lead_without_consuming_probes() {
+        let (shared, v4, v6, v6_first, v4_first) = dual_stack_shared();
+
+        // Probe 0 leads IPv6, probe 1 leads IPv4.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
+        );
+        shared.note_family_connect("dual.test", v6, Duration::from_millis(42));
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
+        );
+        shared.note_family_connect("dual.test", v4, Duration::from_millis(117));
+
+        assert_eq!(shared.family_preference("dual.test"), Some(true));
+        let lookups_before = shared
+            .family_stats("dual.test")
+            .map(|s| s.lookups)
+            .unwrap_or(0);
+        assert_eq!(lookups_before, FAMILY_PROBE_LOOKUPS);
+
+        for _ in 0..5 {
+            let addrs = shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(addrs, v6_first);
+        }
+        let lookups_after = shared
+            .family_stats("dual.test")
+            .map(|s| s.lookups)
+            .unwrap_or(0);
+        assert_eq!(
+            lookups_after, lookups_before,
+            "locked preference must not consume further probe lookups"
+        );
+    }
+
+    #[tokio::test]
+    async fn family_preference_ttl_expiry_triggers_reprobe() {
+        let (shared, v4, v6, v6_first, v4_first) = dual_stack_shared();
+
+        // Decide IPv4 is faster.
+        shared.note_family_connect("dual.test", v6, Duration::from_millis(250));
+        shared.note_family_connect("dual.test", v4, Duration::from_millis(50));
+        assert_eq!(shared.family_preference("dual.test"), Some(false));
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
+        );
+
+        // Expire the preference past FAMILY_PREFERENCE_TTL.
+        shared.age_family_preference("dual.test", FAMILY_PREFERENCE_TTL + Duration::from_secs(1));
+        assert_eq!(shared.family_preference("dual.test"), None);
+
+        // Next lookups re-probe IPv6 then IPv4, then alternate on tie with no samples.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
+        );
+    }
+
+    #[tokio::test]
+    async fn network_changed_clears_family_stats() {
+        let (shared, v4, v6, v6_first, v4_first) = dual_stack_shared();
+
+        shared.note_family_connect("dual.test", v6, Duration::from_millis(250));
+        shared.note_family_connect("dual.test", v4, Duration::from_millis(40));
+        assert_eq!(shared.family_preference("dual.test"), Some(false));
+
+        shared.network_changed();
+        assert_eq!(shared.family_preference("dual.test"), None);
+        assert!(shared.family_stats("dual.test").is_none());
+
+        // Re-probes IPv6 then IPv4 after network change.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
         );
     }
 }

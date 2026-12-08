@@ -1335,9 +1335,10 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
     ),
     (
         "http-address-family-balance",
-        "extension: HTTP dual-stack address-family alternation, default true = alternate \
-         leading IPv6/IPv4 on dual-stack DNS lookups so multi-connection downloads spread \
-         across both families while preserving Happy Eyeballs fallback; false = system \
+        "extension: adaptive HTTP dual-stack address-family selection, default true = probe \
+         IPv6 then IPv4 once on the first two dual-stack DNS lookups and let measured connect \
+         RTT decide the leading family while keeping the opposite family for Happy Eyeballs \
+         fallback (re-probed on network change or after 5 minutes idle); false = system \
          resolver order unchanged. No aria2 counterpart — transport-layer extension",
     ),
     (
@@ -2835,7 +2836,7 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     // Protocol shape (experimental: the h2c prior-knowledge plaintext
     // switch).
     "http-protocol",
-    // Dual-stack address-family alternation for HTTP transport DNS lookups.
+    // Adaptive dual-stack address-family selection for HTTP transport DNS lookups.
     "http-address-family-balance",
     // RTT-aware dynamic lease sizing multiplier, zero-lag endgame splitting,
     // and per-extent HTTP write coalescing.

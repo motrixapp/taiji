@@ -758,11 +758,13 @@ pub(super) struct HttpTaskOpts {
     /// persistence).
     pub batch_budget: u32,
     /// `--http-address-family-balance` (default true; taiji extension,
-    /// declared in the diff doc): alternate the leading address family
-    /// (IPv6 vs IPv4) across successive dual-stack HTTP DNS lookups while
+    /// declared in the diff doc): adaptive dual-stack address-family selection
+    /// for HTTP DNS lookups — the first two lookups probe IPv6 then IPv4 once
+    /// each, and measured connect RTT then decides which family leads while
     /// keeping the opposite family immediately after it for Happy Eyeballs
-    /// fallback. Set to false to preserve system resolver ordering. Runtime
-    /// face: projected via [`HttpTaskOpts::to_client_config`].
+    /// fallback (re-probed on network change or after 5 minutes idle). Set to
+    /// false to preserve system resolver ordering. Runtime face: projected via
+    /// [`HttpTaskOpts::to_client_config`].
     pub address_family_balance: bool,
     /// `--http-lease-rtt-factor` (default 24, domain 0..=60; taiji extension):
     /// RTT multiplier for dynamic lease sizing (`clamp(rtt * factor, 3s, 15s)`

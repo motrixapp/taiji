@@ -108,6 +108,7 @@ include!("events.rs");
 include!("persist.rs");
 include!("reserved_pause.rs");
 include!("admission.rs");
+include!("terminal_result.rs");
 include!("pool_commands.rs");
 include!("bans.rs");
 include!("http.rs");

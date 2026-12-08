@@ -297,6 +297,9 @@ pub enum SessionCommand {
         gid: String,
         options: BTreeMap<String, String>,
     },
+    GetTorrentResult {
+        gid: String,
+    },
     GetHttpOutput {
         gid: String,
     },
@@ -566,6 +569,11 @@ pub enum CommandReply {
     Options(BTreeMap<String, String>),
     HttpOutput(Box<super::view::HttpOutputView>),
     MagnetResolution(crate::magnet::ResolutionSnapshot),
+    TorrentResult {
+        gid: Gid,
+        status: Option<super::view::StatusKind>,
+        error_message: Option<String>,
+    },
     TorrentMetadata {
         data: Vec<u8>,
         awaiting_selection: bool,
@@ -786,6 +794,7 @@ mod tests {
         ("taiji.getTorrentManifest", true),
         ("taiji.getTorrentMetadata", true),
         ("taiji.confirmTorrentSelection", false),
+        ("taiji.getTorrentResult", true),
         ("taiji.getHttpOutput", true),
         ("taiji.finalizeHttp", false),
         ("taiji.listStartupTasks", true),

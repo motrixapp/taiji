@@ -703,6 +703,7 @@ pub(crate) async fn execute_session_method(
             "taiji.getMagnetResolution" => Ok(SessionCommand::GetMagnetResolution { gid: gid_param(&params, 0)? }),
             "taiji.getTorrentMetadata" | "taiji.getTorrentManifest" => Ok(SessionCommand::GetTorrentMetadata { gid: gid_param(&params, 0)? }),
             "taiji.confirmTorrentSelection" => Ok(SessionCommand::ConfirmTorrentSelection { gid: gid_param(&params, 0)?, options: opt_options(&params, 1)? }),
+            "taiji.getTorrentResult" => Ok(SessionCommand::GetTorrentResult { gid: gid_param(&params, 0)? }),
             "taiji.getHttpOutput" => Ok(SessionCommand::GetHttpOutput { gid: gid_param(&params, 0)? }),
             "taiji.finalizeHttp" => {
                 let gid = gid_param(&params, 0)?;

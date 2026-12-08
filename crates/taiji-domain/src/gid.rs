@@ -27,6 +27,17 @@ impl Gid {
         Gid(raw)
     }
 
+    /// Parse a complete persistent identity. Prefixes are resolved only against live tasks.
+    pub fn from_full_hex(value: &str) -> Option<Self> {
+        if value.len() != 16 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(value, 16)
+            .ok()
+            .filter(|n| *n != 0)
+            .map(Self)
+    }
+
     /// Raw value (for persistence serialization).
     pub fn as_u64(self) -> u64 {
         self.0

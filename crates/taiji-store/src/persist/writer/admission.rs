@@ -91,6 +91,12 @@ impl PersistHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
     pub async fn load_pending_media(&self) -> Result<Vec<MediaAdmission>, StoreError> {
+        self.recover_pending_media().await?.complete()
+    }
+
+    pub async fn recover_pending_media(
+        &self,
+    ) -> Result<super::StartupRows<MediaAdmission>, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.job_tx
             .send(PersistJob::LoadPendingMedia { reply })
@@ -143,22 +149,27 @@ pub(super) fn admit(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn load_pending(conn: &Connection) -> Result<Vec<MediaAdmission>, StoreError> {
+    recover_pending(conn)?.complete()
+}
+
+pub(super) fn recover_pending(
+    conn: &Connection,
+) -> Result<super::StartupRows<MediaAdmission>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT gid, request_hash, queue_pos, paused, pending_json FROM media_admission
          WHERE pending_json IS NOT NULL ORDER BY queue_pos, gid",
     )?;
-    Ok(stmt
-        .query_map([], |r| {
-            Ok(MediaAdmission {
-                gid: r.get(0)?,
-                request_hash: r.get(1)?,
-                queue_pos: r.get(2)?,
-                paused: r.get(3)?,
-                pending_json: r.get(4)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?)
+    super::StartupRows::read(stmt.query([])?, |r| {
+        Ok(MediaAdmission {
+            gid: r.get(0)?,
+            request_hash: r.get(1)?,
+            queue_pos: r.get(2)?,
+            paused: r.get(3)?,
+            pending_json: r.get(4)?,
+        })
+    })
 }
 
 pub(super) fn ensure_available(conn: &Connection, gid: &str) -> Result<(), StoreError> {

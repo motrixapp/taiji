@@ -294,3 +294,40 @@ fn media_admission_survives_kill_before_resolution_and_reconciles_one_session() 
     }
     assert!(native_call(port, "tellStatus", vec![json!(gid)])["error"].is_object());
 }
+
+#[test]
+fn bt_result_is_queryable_after_daemon_restart_until_removed() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let gid = "00000000000000e7";
+    let (first, port) = recovery_daemon(dir.path(), false);
+    let query = |port| native_call(port, "getTorrentResult", vec![json!(gid)]);
+    assert_eq!(query(port).get("result"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        native_call(
+            port,
+            "addUri",
+            vec![
+                json!(["magnet:?xt=urn:btih:1111111111111111111111111111111111111111"]),
+                json!({"gid":gid})
+            ]
+        )["result"],
+        gid
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let receipt = loop {
+        let res = query(port);
+        if res["result"]["status"] == "error" {
+            break res["result"].clone();
+        }
+        assert!(Instant::now() < deadline, "no committed result: {res}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(receipt["gid"], gid);
+    drop(first);
+    let (_second, port) = recovery_daemon(dir.path(), true);
+    assert_eq!(query(port)["result"], receipt);
+    let removed = native_call(port, "removeDownloadResult", vec![json!(gid)]);
+    assert!(removed.get("error").is_none(), "{removed}");
+    assert_eq!(query(port).get("result"), Some(&serde_json::Value::Null));
+}

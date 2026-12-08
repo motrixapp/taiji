@@ -480,6 +480,9 @@ impl QueueMan {
 
     /// Closed HTTP outputs require no payload budget, including after restart.
     pub(crate) fn fillup_finalizing(&mut self) -> Vec<Gid> {
+        if self.finalizing.is_empty() {
+            return Vec::new();
+        }
         let mut admitted = Vec::new();
         self.reserved.retain(|entry| {
             if !entry.paused
@@ -520,6 +523,9 @@ impl QueueMan {
     /// Metadata-only jobs cannot start payload, so their bounded queue is
     /// independent of download slots. Pause and startup holds still dominate.
     pub(crate) fn fillup_metadata(&mut self, limit: usize) -> Vec<Gid> {
+        if self.metadata_only.is_empty() {
+            return Vec::new();
+        }
         let running = self
             .active
             .keys()
@@ -555,6 +561,12 @@ impl QueueMan {
     /// finalization-state decisions: a user remove overrides natural
     /// completion — the aria2 ProcessStoppedRequestGroup DownloadResult
     /// REMOVED face).
+    pub(crate) fn removal_pending(&self, gid: Gid) -> bool {
+        self.active_intent(gid) == Some(StopIntent::Remove)
+            || self.seeding_intent(gid) == Some(StopIntent::Remove)
+            || self.synthesis_intent(gid) == Some(StopIntent::Remove)
+    }
+
     pub(crate) fn is_removing(&self, gid: Gid) -> bool {
         self.active_intent(gid) == Some(StopIntent::Remove)
     }

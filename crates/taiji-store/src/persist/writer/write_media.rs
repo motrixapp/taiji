@@ -592,27 +592,34 @@ pub(super) fn load_media_format(
 /// bind as parameters — no quoted state literal rides the SQL text),
 /// created_at order (the restore order anchor — media rows carry no
 /// queue_pos; the arrival order is the stable key).
+#[cfg(test)]
 pub(super) fn load_media_tasks_at_startup(
     conn: &Connection,
 ) -> Result<Vec<(Option<i64>, MediaTaskRow)>, StoreError> {
-    let active_states = TaskPhase::active_words(TaskFamily::Media);
-    let placeholders = active_states
+    recover_media(conn)?.complete()
+}
+
+pub(super) fn recover_media(
+    conn: &Connection,
+) -> Result<super::StartupRows<(Option<i64>, MediaTaskRow)>, StoreError> {
+    let terminal_states = TaskPhase::terminal_words();
+    let placeholders = terminal_states
         .iter()
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(", ");
     let mut stmt = conn.prepare(&format!(
-        "SELECT {MEDIA_TASK_READ_COLS},queue_pos FROM media_task WHERE state IN ({placeholders}) \
+        "SELECT {MEDIA_TASK_READ_COLS},queue_pos FROM media_task WHERE state NOT IN ({placeholders}) \
          ORDER BY created_at, gid"
     ))?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(active_states.iter()), |r| {
-        Ok((r.get(18)?, read_media_task_row(r)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    super::StartupRows::read(
+        stmt.query(rusqlite::params_from_iter(terminal_states))?,
+        |r| {
+            let row = read_media_task_row(r)?;
+            super::validate_task_state(&row.state, TaskFamily::Media, "media_task")?;
+            Ok((r.get(18)?, row))
+        },
+    )
 }
 
 /// Single-row read (any state; the Error→unpause re-resolve arm's

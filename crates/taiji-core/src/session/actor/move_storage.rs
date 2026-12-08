@@ -336,12 +336,7 @@ impl SessionActor {
                 if job.restore.is_some() {
                     job.restore = Some(row.clone());
                 }
-                if let Some(p) = &self.persist {
-                    if let Err(e) = p.upsert_http_task(row).await {
-                        warn!(target: "taiji::core::session", gid = %gid, %e,
-                            "move journal rollback persist failed (http)");
-                    }
-                }
+                self.persist_http_move(gid, row).await;
             }
         }
     }
@@ -394,12 +389,12 @@ impl SessionActor {
     ) -> Result<(), SessionError> {
         match self.jobs.get(&gid) {
             Some(Job::Http(job)) => {
-                let mut row = job
+                let Some(mut row) = job
                     .mirror
                     .as_ref()
                     .map(|m| crate::lock(m).clone())
-                    .or_else(|| job.restore.clone());
-                let Some(row) = row.as_mut() else {
+                    .or_else(|| job.restore.clone())
+                else {
                     return Err(SessionError::failed(format!(
                         "Cannot move storage for GID#{gid}: no task row"
                     )));
@@ -407,43 +402,35 @@ impl SessionActor {
                 let mut cfg = http_task::HttpPersistConfig::from_json(&row.config_json);
                 cfg.move_pending = Some(pending.clone());
                 row.config_json = cfg.to_json();
-                let row = row.clone();
-                // Live copies in step (mirror + restore), then the row
-                // upsert — the durable journal.
-                if let Some(Job::Http(job)) = self.jobs.get_mut(&gid) {
-                    if let Some(mirror) = job.mirror.as_ref() {
-                        *crate::lock(mirror) = row.clone();
-                    }
-                    if job.restore.is_some() {
-                        job.restore = Some(row.clone());
-                    }
+                // Live driver snapshots must carry the journal while the write is in flight.
+                let live = job.mirror.clone();
+                if let Some(mirror) = &live {
+                    *crate::lock(mirror) = row.clone();
                 }
-                if let Some(persist) = &self.persist {
-                    if let Err(e) = persist.upsert_http_task(row).await {
-                        return Err(SessionError::failed(format!(
-                            "move journal persist failed: {e}"
-                        )));
+                if let Err(error) = self.persist_http_candidate(&row).await {
+                    if live.is_some() {
+                        self.clear_move_journal(gid).await;
                     }
+                    return Err(error);
+                }
+                if let Some(Job::Http(job)) = self.jobs.get_mut(&gid)
+                    && job.restore.is_some()
+                {
+                    job.restore = Some(row);
                 }
             }
             _ => {
-                let key = gid.to_string();
-                let Some((row, files)) = self.rows.get_mut(&key) else {
+                let Some((row, _)) = self.rows.get(&gid.to_string()) else {
                     return Err(SessionError::failed(format!(
                         "Cannot move storage for GID#{gid}: no task row"
                     )));
                 };
                 let mut cfg = PersistedTaskConfig::from_json(&row.config_json);
                 cfg.move_pending = Some(pending.clone());
-                row.config_json = cfg.to_json();
-                let (row, files) = (row.clone(), files.clone());
-                if let Some(p) = &self.persist {
-                    if let Err(e) = p.upsert_torrent(row, files).await {
-                        return Err(SessionError::failed(format!(
-                            "move journal persist failed: {e}"
-                        )));
-                    }
-                }
+                let committed = self
+                    .persist_torrent_candidate(gid, &cfg, None, None)
+                    .await?;
+                self.commit_torrent_row_mirror(gid, committed);
             }
         }
         Ok(())
@@ -598,7 +585,7 @@ impl SessionActor {
                             job.restore = Some(row.clone());
                         }
                     }
-                    self.persist_http_row(&row).await;
+                    self.persist_http_move(gid, row).await;
                 }
             }
             // Dir-only families (magnet / .torrent URL) never
@@ -706,10 +693,10 @@ impl SessionActor {
         &self,
         gid_hex: &str,
         row: &mut taiji_store::persist::HttpTaskRow,
-    ) {
+    ) -> Result<(), taiji_store::error::StoreError> {
         let mut cfg = http_task::HttpPersistConfig::from_json(&row.config_json);
         let Some(pending) = cfg.move_pending.clone() else {
-            return;
+            return Ok(());
         };
         let mut committed = false;
         if !row.out.is_empty() {
@@ -747,12 +734,10 @@ impl SessionActor {
             row.dir = pending.to_dir.clone();
             row.config_json = cfg.to_json();
             if let Some(persist) = &self.persist {
-                if let Err(error) = persist.upsert_http_task(row.clone()).await {
-                    warn!(target: "taiji::core::session", gid = %gid_hex, %error,
-                        "startup move close-out http row persist failed");
-                }
+                persist.upsert_http_task(row.clone()).await?;
             }
         }
+        Ok(())
     }
 }
 

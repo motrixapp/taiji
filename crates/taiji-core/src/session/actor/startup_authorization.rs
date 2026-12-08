@@ -4,21 +4,51 @@ use super::{CommandReply, Gid, SessionActor, SessionError};
 use std::ops::Bound::{Excluded, Unbounded};
 
 fn exact_gid(raw: &str) -> Result<Gid, SessionError> {
-    if raw.len() == 16
-        && raw.bytes().all(|b| b.is_ascii_hexdigit())
-        && let Ok(n) = u64::from_str_radix(raw, 16)
-        && n != 0
-    {
-        return Ok(Gid::from_u64(n));
-    }
-    Err(SessionError::failed("expected a full nonzero startup GID"))
+    Gid::from_full_hex(raw)
+        .ok_or_else(|| SessionError::failed("expected a full nonzero startup GID"))
 }
 
 impl SessionActor {
+    pub(super) fn startup_problem(&mut self, context: &str, error: impl std::fmt::Display) {
+        tracing::warn!(%context, %error, "incomplete task recovery");
+        self.startup_error
+            .get_or_insert_with(|| format!("incomplete task recovery ({context}): {error}"));
+    }
+
+    pub(super) fn startup_rows<T>(
+        &mut self,
+        family: &str,
+        result: Result<
+            taiji_store::persist::writer::StartupRows<T>,
+            taiji_store::error::StoreError,
+        >,
+    ) -> Vec<T> {
+        match result {
+            Ok(batch) => {
+                for (gid, error) in batch.errors {
+                    self.startup_problem(&format!("{family} GID#{gid}"), error);
+                }
+                batch.rows
+            }
+            Err(error) => {
+                self.startup_problem(family, error);
+                Vec::new()
+            }
+        }
+    }
+
+    fn require_complete_inventory(&self) -> Result<(), SessionError> {
+        match &self.startup_error {
+            Some(message) => Err(SessionError::failed(message.clone())),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn list_startup_tasks(
         &self,
         after: Option<&str>,
     ) -> Result<CommandReply, SessionError> {
+        self.require_complete_inventory()?;
         let start = after
             .map(exact_gid)
             .transpose()?
@@ -41,6 +71,7 @@ impl SessionActor {
     }
 
     fn check_startup_session(&self, session_id: &str) -> Result<(), SessionError> {
+        self.require_complete_inventory()?;
         if session_id != self.session_id || !self.global.motrix_startup_hold {
             return Err(SessionError::failed(
                 "startup authorization belongs to a different or unguarded session",

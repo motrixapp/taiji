@@ -19,7 +19,7 @@ use super::rows::{
 pub type MediaTrackSet = Vec<(MediaTrackRow, Vec<MediaSegmentRow>)>;
 
 /// Media rows in recovery order with their optional cross-family queue positions.
-pub type RankedMediaTasks = Vec<(Option<i64>, MediaTaskRow)>;
+pub type RankedMediaTasks = super::StartupRows<(Option<i64>, MediaTaskRow)>;
 
 /// One persistence command.
 pub enum PersistJob {
@@ -51,7 +51,7 @@ pub enum PersistJob {
         reply: oneshot::Sender<Result<Option<Vec<u8>>, StoreError>>,
     },
     LoadPendingMedia {
-        reply: oneshot::Sender<Result<Vec<super::MediaAdmission>, StoreError>>,
+        reply: oneshot::Sender<Result<super::StartupRows<super::MediaAdmission>, StoreError>>,
     },
     SetQueueOrder {
         order: Vec<(String, i64)>,
@@ -165,7 +165,7 @@ pub enum PersistJob {
     /// not on this read face (persisted DownloadResults go through
     /// [`PersistJob::LoadDownloadResult`]).
     LoadTorrentsAtStartup {
-        reply: oneshot::Sender<Result<Vec<TorrentSnapshot>, StoreError>>,
+        reply: oneshot::Sender<Result<super::StartupRows<TorrentSnapshot>, StoreError>>,
     },
     /// Startup seeding read face: the global upper bound of stored
     /// `queue_pos` (MAX across all torrent rows + all http_task rows,
@@ -211,6 +211,10 @@ pub enum PersistJob {
     },
     /// Read back one persisted DownloadResult: located by gid with state
     /// in the terminal set, else `Ok(None)`.
+    LoadTorrentOutcome {
+        gid: String,
+        reply: oneshot::Sender<Result<Option<super::TorrentOutcome>, StoreError>>,
+    },
     LoadDownloadResult {
         gid: String,
         reply: oneshot::Sender<Result<Option<TorrentRow>, StoreError>>,
@@ -281,6 +285,11 @@ pub enum PersistJob {
     /// -> skip; changed state/bitmap/validator payload -> a
     /// single-transaction overwrite (created_at keeps its initial
     /// value).
+    SaveHttpRows {
+        batch: super::write_http::HttpSaveBatch,
+        checkpoint: bool,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     UpsertHttpTask {
         row: HttpTaskRow,
         reply: oneshot::Sender<Result<PersistOutcome, StoreError>>,
@@ -291,7 +300,7 @@ pub enum PersistJob {
     /// deterministic in primary-key order); queue_pos order; terminal
     /// rows (done/error) are not on this read face.
     LoadHttpTasksAtStartup {
-        reply: oneshot::Sender<Result<Vec<HttpTaskSnapshot>, StoreError>>,
+        reply: oneshot::Sender<Result<super::StartupRows<HttpTaskSnapshot>, StoreError>>,
     },
     /// Whole-set replacement of a task's cookie store (the
     /// unified table, http|media): a single-transaction DELETE of all

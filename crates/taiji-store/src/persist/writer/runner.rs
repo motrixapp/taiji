@@ -22,7 +22,7 @@ use super::write_cookie::{
 };
 use super::write_dht::{load_dht_state, upsert_dht_state};
 use super::write_http::{
-    delete_http_task, load_http_pending_rename_rows, load_http_task, load_http_tasks_at_startup,
+    delete_http_task, load_http_pending_rename_rows, load_http_task, recover_http,
     reopen_http_task, reopen_http_task_with, upsert_http_task,
 };
 use super::write_ipguard::{
@@ -32,7 +32,7 @@ use super::write_kv::{get_kv, put_kv, run_checkpoint};
 use super::write_media::{
     clear_media_archive, delete_media_task, fail_media_task, load_media_archive_by_manifest,
     load_media_archive_by_url, load_media_format, load_media_keys, load_media_task,
-    load_media_task_gc_refs, load_media_tasks_at_startup, load_media_tracks, reopen_media_task,
+    load_media_task_gc_refs, load_media_tracks, recover_media, reopen_media_task,
     replace_media_track, unpause_media_task, upsert_media_archive, upsert_media_format,
     upsert_media_keys, upsert_media_task,
 };
@@ -41,7 +41,7 @@ use super::write_progress::{load_torrent_progress, upsert_torrent_progress};
 use super::write_recovery::{load_recovered_layers, upsert_recovered_layer};
 use super::write_torrent::{
     delete_torrent, insert_download_result, load_download_result, load_max_queue_pos,
-    load_torrents_at_startup, purge_download_results, remove_download_result, upsert_torrent,
+    purge_download_results, recover_torrents, remove_download_result, upsert_torrent,
 };
 use super::write_tracker::{load_global_trackers, replace_global_trackers, upsert_tracker};
 
@@ -145,7 +145,7 @@ fn writer_loop(
                 let _ = reply.send(super::admission::request_hash(&conn, &gid));
             }
             PersistJob::LoadPendingMedia { reply } => {
-                let _ = reply.send(super::admission::load_pending(&conn));
+                let _ = reply.send(super::admission::recover_pending(&conn));
             }
             PersistJob::SetQueueOrder { order, reply } => {
                 let result = (|| {
@@ -251,7 +251,7 @@ fn writer_loop(
                 let _ = reply.send(outcome);
             }
             PersistJob::LoadTorrentsAtStartup { reply } => {
-                let _ = reply.send(load_torrents_at_startup(&conn));
+                let _ = reply.send(recover_torrents(&conn));
             }
             PersistJob::LoadTaskGids { reply } => {
                 let result = (|| -> Result<Vec<String>, StoreError> {
@@ -276,6 +276,9 @@ fn writer_loop(
             PersistJob::RemoveDownloadResult { gid, reply } => {
                 let outcome = remove_download_result(&mut conn, &gid);
                 let _ = reply.send(outcome);
+            }
+            PersistJob::LoadTorrentOutcome { gid, reply } => {
+                let _ = reply.send(super::write_torrent::load_torrent_outcome(&conn, &gid));
             }
             PersistJob::LoadDownloadResult { gid, reply } => {
                 let _ = reply.send(load_download_result(&conn, &gid));
@@ -326,6 +329,20 @@ fn writer_loop(
             PersistJob::LoadRecoveredLayers { gid, reply } => {
                 let _ = reply.send(load_recovered_layers(&conn, &gid));
             }
+            PersistJob::SaveHttpRows {
+                batch,
+                checkpoint,
+                reply,
+            } => {
+                let result = batch.flush(&mut conn).and_then(|()| {
+                    if checkpoint {
+                        run_checkpoint(&mut conn)
+                    } else {
+                        Ok(())
+                    }
+                });
+                let _ = reply.send(result);
+            }
             PersistJob::UpsertHttpTask { row, reply } => {
                 let outcome = upsert_http_task(&mut conn, &row);
                 if matches!(&outcome, Ok(PersistOutcome::Written)) {
@@ -335,7 +352,7 @@ fn writer_loop(
                 let _ = reply.send(outcome);
             }
             PersistJob::LoadHttpTasksAtStartup { reply } => {
-                let _ = reply.send(load_http_tasks_at_startup(&conn));
+                let _ = reply.send(recover_http(&conn));
             }
             PersistJob::UpsertTaskCookies {
                 gid,
@@ -464,12 +481,13 @@ fn writer_loop(
                 let _ = reply.send(load_media_format(&conn, &gid));
             }
             PersistJob::LoadMediaTasksAtStartup { reply } => {
-                let rows = load_media_tasks_at_startup(&conn)
+                let rows = recover_media(&conn)
+                    .and_then(super::StartupRows::complete)
                     .map(|ranked| ranked.into_iter().map(|(_, row)| row).collect());
                 let _ = reply.send(rows);
             }
             PersistJob::LoadRankedMediaTasks { reply } => {
-                let _ = reply.send(load_media_tasks_at_startup(&conn));
+                let _ = reply.send(recover_media(&conn));
             }
             PersistJob::LoadMediaTask { gid, reply } => {
                 let _ = reply.send(load_media_task(&conn, &gid));

@@ -217,6 +217,12 @@ impl PersistHandle {
     /// Recovery read face (startup bootstrap): all rows of the active set +
     /// their file sets.
     pub async fn load_torrents_at_startup(&self) -> Result<Vec<TorrentSnapshot>, StoreError> {
+        self.recover_torrents().await?.complete()
+    }
+
+    pub async fn recover_torrents(
+        &self,
+    ) -> Result<super::StartupRows<TorrentSnapshot>, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
             .send(PersistJob::LoadTorrentsAtStartup { reply: tx })
@@ -287,6 +293,20 @@ impl PersistHandle {
 
     /// Read back one persisted DownloadResult; no terminal row ->
     /// `Ok(None)`.
+    pub async fn load_torrent_outcome(
+        &self,
+        gid: &str,
+    ) -> Result<Option<super::TorrentOutcome>, StoreError> {
+        let (reply, result) = oneshot::channel();
+        self.job_tx
+            .send(PersistJob::LoadTorrentOutcome {
+                gid: gid.into(),
+                reply,
+            })
+            .await?;
+        result.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     pub async fn load_download_result(&self, gid: &str) -> Result<Option<TorrentRow>, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
@@ -394,6 +414,37 @@ impl PersistHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Flush live mirrors in bounded transactions. When requested, the writer
+    /// performs the WAL checkpoint immediately after committing the last batch.
+    pub async fn save_http_mirrors(
+        &self,
+        mirrors: &[std::sync::Arc<std::sync::Mutex<HttpTaskRow>>],
+        checkpoint: bool,
+    ) -> Result<(), StoreError> {
+        if mirrors.is_empty() && checkpoint {
+            return self.checkpoint().await;
+        }
+        // Bind every activation before the first send yields. A later batch must
+        // not pick up a replacement driver's scope while earlier batches commit.
+        let batches: Vec<_> = mirrors
+            .chunks(16)
+            .map(|mirrors| super::write_http::HttpSaveBatch::new(mirrors, &self.job_tx))
+            .collect();
+        let mut batches = batches.into_iter().peekable();
+        while let Some(batch) = batches.next() {
+            let (reply, result) = oneshot::channel();
+            self.job_tx
+                .send(PersistJob::SaveHttpRows {
+                    batch,
+                    checkpoint: checkpoint && batches.peek().is_none(),
+                    reply,
+                })
+                .await?;
+            result.await.map_err(|_| StoreError::WriterClosed)??;
+        }
+        Ok(())
+    }
+
     /// Upsert a single http_task row (the media data-model increment):
     /// unchanged row content (observability columns aside) -> skip the
     /// write.
@@ -410,6 +461,10 @@ impl PersistHandle {
     /// task cookie set (the unified table): queue_pos order; terminal states
     /// (done/error) are not in this read face.
     pub async fn load_http_tasks_at_startup(&self) -> Result<Vec<HttpTaskSnapshot>, StoreError> {
+        self.recover_http().await?.complete()
+    }
+
+    pub async fn recover_http(&self) -> Result<super::StartupRows<HttpTaskSnapshot>, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
             .send(PersistJob::LoadHttpTasksAtStartup { reply: tx })
@@ -686,6 +741,12 @@ impl PersistHandle {
     pub async fn load_ranked_media_tasks(
         &self,
     ) -> Result<Vec<(Option<i64>, MediaTaskRow)>, StoreError> {
+        self.recover_media().await?.complete()
+    }
+
+    pub async fn recover_media(
+        &self,
+    ) -> Result<super::StartupRows<(Option<i64>, MediaTaskRow)>, StoreError> {
         let (tx, rx) = oneshot::channel();
         self.job_tx
             .send(PersistJob::LoadRankedMediaTasks { reply: tx })

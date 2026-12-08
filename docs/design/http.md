@@ -156,6 +156,12 @@ with the full disk-write/rename pipeline. Module map:
   final-url jump self-healing) and the degraded single-connection
   full GET (disk writes injected via `SegmentSink`; DB/bitmap belong
   to core).
+- `coalesce`: per-extent contiguous HTTP write coalescing
+  (`CoalescingSink`) mounted at the top of the per-extent sink chain
+  above `ByteTally` and `ExtentHeartbeat`, batching small transport
+  chunks into 256 KiB / 50 ms flushes while passing the first chunk
+  through immediately, bypassing dynamically under active download rate
+  limits, and respecting endgame `ExtentLive` shrink bounds.
 - `worker`: the grid worker execution ring — source-bound worker loop
   body (claim extent → fetch → block-completion report), AIMD shrink
   claims and snapshot → spawn-directive conversion, heartbeat/sink
@@ -1132,13 +1138,59 @@ default 20).
   belongs to the extent-level consumer — the client never retries
   implicitly, avoiding double counting.
 - Connection pool `pool_idle_timeout = 90s`; h1/h2 both available (the
-  workspace reqwest `http2` feature is enabled): https negotiates h2
-  via rustls ALPN (http/1.1 fallback when the server lacks h2);
-  plaintext h2c prior knowledge is the `HttpProtocol::Http2`
-  experimental switch (`--http-protocol`, default Auto = status quo).
+  workspace reqwest `http2` feature is enabled): `--http-protocol`
+  defaults to `h1` (`HttpProtocol::Http1`, http/1.1 only with ALPN
+  narrowed to http/1.1); `auto` (`HttpProtocol::Auto`, opt-in)
+  negotiates h2 on https via rustls ALPN (http/1.1 fallback when the
+  server lacks h2); plaintext h2c prior knowledge is the
+  `HttpProtocol::Http2` opt-in experimental switch.
   3xx hop response bodies are drained to EOF (cap
   `MAX_REDIRECT_DRAIN_BYTES`) so the connection returns to the pool;
   past the cap reuse is abandoned.
+- Adaptive dual-stack address-family selection (`--http-address-family-balance`,
+  default `true`): `DnsAdapter` delegates to
+  `SharedDns::resolve_for_transport_balanced` when enabled (and
+  `SharedDns::resolve_for_transport` when `false`). On a dual-stack host, the
+  first two lookups (`FAMILY_PROBE_LOOKUPS = 2`) probe IPv6 then IPv4 once
+  each. Freshly established HTTP connections (detected via the per-client
+  `ConnTimingLayer` established counter so pooled keep-alive reuse is skipped)
+  report `(host, peer_ip, connect_elapsed)` into
+  `SharedDns::note_family_connect`, which maintains per-family EWMA connect RTT
+  (`α = 0.5`, clamped at 30s). Once both families have been sampled and one
+  family's smoothed RTT is at most `FAMILY_RTT_WIN_RATIO` (`0.9`) of the
+  other's, that family leads subsequent lookups while keeping all addresses of
+  the opposite family immediately after it (preserving intra-family order) for
+  Happy Eyeballs fallback. If only one family connects, that family leads;
+  within-10% ties alternate via `family_turn`. Preferences expire after
+  `FAMILY_PREFERENCE_TTL` (5 minutes) or on `SharedDns::network_changed()` so
+  path changes are re-probed. Single-family answers and literal IPs pass
+  through untouched without consuming probes or creating per-host stats.
+  `ClientConfig::address_family_balance` is part of the `SHARED_CLIENTS`
+  bucket key.
+- RTT-aware dynamic lease sizing (`--http-lease-rtt-factor`, default `24`,
+  domain `0..=60`): `ExtentHeartbeat` reports request-to-first-byte turnaround
+  latency (TTFB) on each extent's first non-empty write to `ExtentCoordinator`,
+  which maintains a per-source EWMA (α = 0.25, clamped to 30s). `GuidedPlan`
+  computes target lease duration `clamp(rtt * factor, 3s, 15s)` and raises the
+  lease floor from a sub-block granule to a whole block when `rtt >= 150ms`.
+  Setting `0` restores the legacy fixed 3s formula and sub-block floor.
+- Zero-lag endgame midpoint splitting (`--http-endgame-split`, default `true`):
+  when the unallocated pool is empty and a worker is idle, the coordinator
+  splits the slowest / longest-remaining same-source in-flight extent at its
+  midpoint, atomically shrinking the owner's `ExtentLive::end_byte` and handing
+  `[mid, old_end)` to the idle worker. The owner streams its existing
+  connection up to `mid` and finishes cleanly without reconnecting.
+- Per-extent HTTP write coalescing (`--http-write-coalesce`, default `true`):
+  `CoalescingSink` sits at the top of the per-extent sink chain above
+  `ByteTally` and `ExtentHeartbeat`, merging contiguous transport chunks up to
+  256 KiB (or 50 ms max age) before entering downstream accounting, rate
+  sampling, and `PartFile::write_all_at` blocking I/O. The first chunk of each
+  extent passes straight through for exact TTFB and progress attribution,
+  download rate limits bypass coalescing dynamically, and endgame shrink bounds
+  flush immediately. Because coalescing sits above `ExtentHeartbeat`, buffered
+  bytes never advance watermarks or complete blocks prior to disk writes, and
+  cancelled or failed extents discard buffered tail bytes without writing.
+  Setting `false` restores 1:1 per-chunk pass-through.
 
 ### Authentication boundary
 

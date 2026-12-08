@@ -445,7 +445,11 @@ Method face (not counted in the entry totals):
 | http-block-size | 2 的幂 256KiB..16MiB;默认 4MiB | taiji 扩展 | 任务内不可变(changeOption 显式拒) |
 | http-max-chunk | size≥block-size;默认 32MiB | taiji 扩展 | 引导 extent 帽;跨键校验 |
 | http-offline-wait | 秒≥0;默认 600 | taiji 扩展 | 无人应答多久才放弃,0=永不放弃 |
-| http-protocol | auto\|h1\|h2;默认 auto | taiji 扩展(实验窗) | h2=h2c 先验知识 |
+| http-protocol | auto\|h1\|h2;默认 h1 | taiji 扩展(实验窗) | h2=h2c 先验知识 |
+| http-address-family-balance | bool;默认 true | taiji 扩展 | 双栈前两次解析各探 IPv6/IPv4 一次,按实测建连 RTT 择优领衔并保留 Happy Eyeballs 回退(网络变更或空闲 5 分钟重探);false=系统顺序 |
+| http-lease-rtt-factor | 整数 0..=60;默认 24 | taiji 扩展 | 动态租约 RTT 倍数(clamp(rtt*factor,3s,15s),RTT≥150ms 升至整块下限);0=旧 3s 公式 |
+| http-endgame-split | bool;默认 true | taiji 扩展 | 池空时同源在途 extent 零停顿中点切分;false=关闭 |
+| http-write-coalesce | bool;默认 true | taiji 扩展 | 单 extent 256KiB/50ms 连续写入合并(首块直通,限速动态旁路);false=逐片直通 |
 | http2-adaptive-window | bool;默认 false | taiji 扩展(实验窗) | |
 | http2-stream-window | 字节 65535..=2^31-1;默认 8MiB | taiji 扩展(实验窗) | |
 | http2-connection-window | 同域;默认 16MiB | taiji 扩展(实验窗) | |

@@ -166,6 +166,11 @@ pub enum PersistJob {
         gid: String,
         reply: oneshot::Sender<Result<PersistOutcome, StoreError>>,
     },
+    /// Remove an accepted task and its associated data in one transaction.
+    RemoveTask {
+        gid: String,
+        reply: oneshot::Sender<Result<PersistOutcome, StoreError>>,
+    },
     /// Read back one persisted DownloadResult: located by gid with state
     /// in the terminal set, else `Ok(None)`.
     LoadDownloadResult {

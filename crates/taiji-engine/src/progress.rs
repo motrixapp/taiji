@@ -225,48 +225,41 @@ pub(super) fn restore_progress_bits(
     v1_bitfield: Option<&[u8]>,
     v2_file_bits: Option<&[u8]>,
 ) -> usize {
-    let mut restored: u64 = 0;
-    match v2_file_bits {
-        Some(bits) => {
-            let mut cur = bits;
-            while cur.len() >= 8 {
-                let file_index = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
-                let count = u32::from_be_bytes([cur[4], cur[5], cur[6], cur[7]]) as u64;
-                let bytes = count.div_ceil(8) as usize;
-                if cur.len() < 8 + bytes {
-                    break; // truncated tail segment: dropped defensively as a corrupt payload (the writer never produces this)
+    let mut restored = 0;
+    if let Some(blob) = v2_file_bits {
+        for (index, count, bits) in taiji_domain::progress::v2_progress_segments(blob) {
+            let Some(file) = progress.files.get_mut(index) else {
+                continue;
+            };
+            for piece in 0..file.piece_count.min(u64::from(count)) {
+                if bits[(piece / 8) as usize] & (0x80 >> (piece % 8)) != 0
+                    && !file.piece_done(piece)
+                {
+                    file.set_piece_done(piece);
+                    restored += 1;
                 }
-                let bf = &cur[8..8 + bytes];
-                // Out-of-range file_index (corrupt/alien payload): drop the
-                // whole segment - the model has no such file, sets are
-                // no-ops, the count cannot inflate.
-                if file_index < progress.files.len() {
-                    for i in 0..count {
-                        if bf[(i / 8) as usize] & (0x80 >> (i % 8)) != 0
-                            && !progress.piece_done(file_index, i)
-                        {
-                            progress.set_piece_done(file_index, i);
-                            restored += 1;
-                        }
-                    }
-                }
-                cur = &cur[8 + bytes..];
             }
         }
-        None => {
-            if let Some(bits) = v1_bitfield {
-                for k in 0..(bits.len() as u64 * 8) {
-                    if bits[(k / 8) as usize] & (0x80 >> (k % 8)) != 0
-                        && !progress.piece_done_global(k)
-                    {
-                        progress.set_piece_done_global(k);
-                        restored += 1;
-                    }
+    } else if let Some(bits) = v1_bitfield {
+        let mut offset = 0;
+        let available = bits.len() as u64 * 8;
+        for file in &mut progress.files {
+            if offset >= available {
+                break;
+            }
+            for piece in 0..file.piece_count.min(available - offset) {
+                let global = offset + piece;
+                if bits[(global / 8) as usize] & (0x80 >> (global % 8)) != 0
+                    && !file.piece_done(piece)
+                {
+                    file.set_piece_done(piece);
+                    restored += 1;
                 }
             }
+            offset += file.piece_count;
         }
     }
-    restored as usize
+    restored
 }
 
 /// Counter row persistence (digest dedup skip-write kept; failures only

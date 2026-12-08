@@ -7,6 +7,17 @@ use super::{
 use taiji_store::persist::PersistOutcome;
 
 impl SessionActor {
+    /// A cancelled driver may have committed its earlier pause after
+    /// unpauseAll. Reconcile before it can reclaim a slot or be restored.
+    pub(super) async fn resume_after_driver_pause(&mut self, gid: Gid) {
+        if let Err(error) = self.set_reserved_paused(gid, false).await {
+            if let Some(entry) = self.queue.reserved_entry_mut(gid) {
+                entry.paused = true;
+            }
+            tracing::warn!(%gid, %error, "could not resume stopped driver; task remains paused for retry");
+        }
+    }
+
     pub(super) async fn set_reserved_paused(
         &mut self,
         gid: Gid,

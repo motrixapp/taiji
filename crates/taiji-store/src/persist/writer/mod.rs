@@ -69,6 +69,7 @@ mod observer;
 mod rows;
 mod runner;
 mod task_phase;
+mod task_writes;
 mod write_cookie;
 mod write_dht;
 mod write_http;

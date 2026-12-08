@@ -349,6 +349,26 @@ pub(super) fn purge_download_results(conn: &mut Connection) -> Result<PersistOut
     })
 }
 
+/// The session already resolved this GID to a live task. All family rows and
+/// the receipt of a fork import share its lifetime, including row-less cookies.
+pub(super) fn remove_task(conn: &mut Connection, gid: &str) -> Result<PersistOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let mut affected = 0;
+    for table in ["torrent", "http_task", "media_task", "task_cookie"] {
+        affected += tx.execute(&format!("DELETE FROM {table} WHERE gid=?1"), [gid])?;
+    }
+    affected += tx.execute(
+        "DELETE FROM session_kv WHERE key LIKE 'imported_from:%' AND value=?1",
+        [gid],
+    )?;
+    tx.commit()?;
+    Ok(if affected == 0 {
+        PersistOutcome::SkippedUnchanged
+    } else {
+        PersistOutcome::Written
+    })
+}
+
 /// Remove one terminal task across all families in the same transaction.
 pub(super) fn remove_download_result(
     conn: &mut Connection,

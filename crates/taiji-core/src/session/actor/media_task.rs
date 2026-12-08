@@ -360,7 +360,7 @@ impl SessionActor {
         crate::session::media::SynthesisGatePermit,
     ) {
         cfg.gid = gid.to_string();
-        cfg.persist = self.persist.clone();
+        // Activation supplies the writer shared with this task and its callbacks.
         // The synthesis gate pair: the driver holds the
         // wait end; the caller stores the permit end in the actor's
         // gate map (returned alongside — the map insert needs &mut

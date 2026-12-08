@@ -1852,3 +1852,62 @@ async fn media_task_upsert_guard_refuses_stale_phase_overwrite_of_paused() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn removal_orders_driver_and_session_writes_across_gid_reuse() {
+    let path = tmp_db("remove-writes");
+    let (root, join) = ok(PersistWriter::spawn(path.clone()).await, "writer");
+    let gid = "000000000000000a";
+    let old = root.for_task(gid);
+    let row = media_task_row(gid, "downloading");
+    ok(old.upsert_media_task(row.clone()).await, "create");
+    ok(root.remove_task(gid).await, "retire");
+    assert!(matches!(
+        old.upsert_media_task(row.clone()).await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    assert!(matches!(
+        root.upsert_media_task(row.clone()).await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    assert!(matches!(
+        old.upsert_task_cookies(gid, TASK_KIND_MEDIA, vec![]).await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    // Dropping an old-generation handle must not retire the new generation.
+    let new = root.for_task(gid);
+    let mut next = row.clone();
+    next.total_done = 42;
+    ok(new.upsert_media_task(next).await, "new generation");
+    assert!(matches!(
+        old.upsert_media_task(row).await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    drop(old);
+    assert_eq!(
+        ok(root.load_media_task(gid).await, "read").map(|r| r.total_done),
+        Some(42)
+    );
+    let resumed = root.for_task(gid);
+    assert!(matches!(
+        new.upsert_media_task(media_task_row(gid, "processing"))
+            .await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    assert!(matches!(
+        new.remove_task(gid).await,
+        Err(StoreError::TaskWriterRetired)
+    ));
+    assert!(
+        ok(
+            resumed.load_media_task(gid).await,
+            "new row after stale delete"
+        )
+        .is_some()
+    );
+    drop(resumed);
+    drop(new);
+    drop(root);
+    ok(join.await, "writer exit");
+    let _ = std::fs::remove_file(path);
+}

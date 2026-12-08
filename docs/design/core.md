@@ -1500,7 +1500,7 @@ family.
   and digest (a FromZero reactivation would refetch block 0), and
   after a kill-style stop a 16-connection task re-parallelizes (Range
   peak >= min(split, cap), wall time below the serial lower bound).
-- Row lifecycle: forceRemove/reserved remove delete the http_task row
+- Row lifecycle: remove and forceRemove commit deletion of the http_task row
   (a restart never resurrects), the state value domain holds for the
   whole download (planning is runtime-only; probing is inside the
   recovery set), renamePending close-out is idempotent across
@@ -1607,11 +1607,17 @@ reply and never an interruption of the other hot-changeable keys.
   commands continue with the other tasks and report the first failure.
   New media jobs acquire their first row during resolution. A restored
   media job updates only its lifecycle columns, retaining its download facts.
-- The BT download and seed pools carry one stop intent per activation.
+- Download, seed and synthesis pools carry one stop intent per activation.
   Removal wins over restart. A pause carries the session's pause epoch,
   so an unpause-all followed by a new pause honors the newer request at
   teardown. Normal teardown and shutdown use the same requeue outcome
-  when persisting a stopped task.
+  when persisting a stopped task. Fully verified paused torrents resume through
+  the seed FIFO after restart. A completed HTTP publication or media product
+  remains terminal if its receipt arrives after a pause. Removal takes precedence.
+- A successful remove deletes the task and its cookies in a single writer
+  transaction. The session requests driver cancellation after that commit.
+  A rejected delete leaves the task available for retry. The writer refuses
+  stale checkpoints from retired activations, including during shutdown.
 - MoveStorage is the implemented storage-migration extension:
   resolve the GID, adjudicate the location (waiting/active/seeding
   accept; checking/synthesis/results reject), journal the intent in

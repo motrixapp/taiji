@@ -345,6 +345,8 @@ DHT nodes、IP guard、cookies 各有其行。周期保存
 （原子 `tmp`+rename，0600）。迁移导入器只读地读取遗留 fork 数据库与
 `.aria2` 文件，带 dry-run、去重，以及 purge-through-aria2 选项。
 
+删除已持久化的任务时，SQLite 在同一事务中清除任务记录、Cookie 和导入记录，随后 RPC 才返回成功。事务失败时可以重试，旧驱动迟到的写入也不会重建已删除的任务。
+
 ### 5.4 崩溃恢复
 
 WAL 重放 + 位图信任规则 + 对在途 piece 的复检。复检路径总是把任务重新

@@ -148,6 +148,24 @@ async fn write_response(
     true
 }
 
+/// A proxy can receive idle preconnected sockets. Sending a status before a
+/// GET arrives gives the HTTP client an unsolicited response, not a gateway failure.
+async fn outage_request_head(sock: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut head = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        let n = sock.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        head.extend_from_slice(&chunk[..n]);
+        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Some(String::from_utf8_lossy(&head[..end + 4]).into_owned());
+        }
+    }
+}
+
 /// Answers one request: requests come one per connection here
 /// (`Connection: close`). `true` = it was the probe, and it was
 /// answered.
@@ -160,19 +178,10 @@ async fn serve_outage_request(
     stretch: u64,
     alternate: Option<&std::sync::atomic::AtomicU64>,
 ) -> bool {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     let total = body.len() as u64;
-    let mut buf: Vec<u8> = Vec::new();
-    // One request head (GET has no body).
-    let head = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break String::from_utf8_lossy(&buf[..pos + 4]).into_owned();
-        }
-        let mut piece = [0u8; 4096];
-        match sock.read(&mut piece).await {
-            Ok(0) | Err(_) => return false,
-            Ok(n) => buf.extend_from_slice(&piece[..n]),
-        }
+    let Some(head) = outage_request_head(sock).await else {
+        return false;
     };
     let range = head
         .to_ascii_lowercase()
@@ -260,6 +269,9 @@ async fn serve_outage_connection(
 ) {
     use tokio::io::AsyncWriteExt as _;
     if form.gateway && !*is_up.borrow_and_update() {
+        if outage_request_head(&mut sock).await.is_none() {
+            return;
+        }
         let _ = sock
             .write_all(
                 b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

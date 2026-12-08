@@ -2,7 +2,7 @@
 //! async API face, one pair per job (bounded mpsc submit + oneshot reply);
 //! a full job channel backpressures the caller (unbounded is forbidden).
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::error::StoreError;
 
@@ -17,10 +17,31 @@ use super::rows::{
 /// Sender).
 #[derive(Clone)]
 pub struct PersistHandle {
-    pub(super) job_tx: mpsc::Sender<PersistJob>,
+    pub(super) job_tx: std::sync::Arc<super::task_writes::Sender>,
 }
 
 impl PersistHandle {
+    /// Begin a new activation. Clone the returned handle for its background writes.
+    pub fn for_task(&self, gid: &str) -> Self {
+        Self {
+            job_tx: std::sync::Arc::new(self.job_tx.for_task(gid)),
+        }
+    }
+
+    /// Commit removal before acknowledging the command. Later writes from the
+    /// retired activation are ignored by the same writer that commits deletion.
+    pub async fn remove_task(&self, gid: &str) -> Result<PersistOutcome, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.job_tx
+            .send(PersistJob::RemoveTask {
+                gid: gid.into(),
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::WriterClosed)?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Upsert the progress row and wait for the durable-write verdict
     /// (backpressure: awaits queue up when the job channel is full).
     pub async fn upsert_torrent_progress(

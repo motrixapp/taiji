@@ -375,6 +375,16 @@
         assert_eq!(n2, 0, "already-set pieces are not counted again");
     }
 
+    #[test]
+    fn stale_checkpoint_counts_only_pieces_in_the_current_geometry() {
+        let mut v1 = ProgressModel::from_lengths(&[30_000], 16_384);
+        assert_eq!(restore_progress_bits(&mut v1, Some(&[0xff]), None), 2);
+        let mut v2 = v2_progress(&[30_000], 16_384);
+        let old = [0, 0, 0, 0, 0, 0, 0, 8, 0xff];
+        assert_eq!(restore_progress_bits(&mut v2, None, Some(&old)), 2);
+        assert_eq!(restore_progress_bits(&mut v2, None, Some(&old)), 0);
+    }
+
     /// Restore-side defense: truncated or out-of-range payloads neither
     /// panic nor write out of bounds; when both are present the v2
     /// authoritative bitmap takes precedence over the v1 global bitmap.

@@ -190,7 +190,7 @@ the queue and exits.
   session save also does not persist removed tasks
   (`SessionSerializer.cc` writes a DownloadResult only for
   FINISHED/REMOVED and only with `--force-save`) -> remove =
-  DeleteTorrent (row-level FK cascade clears the subtables); persisted
+  a GID-scoped deletion transaction (foreign keys cascade to child rows); persisted
   DownloadResults are the terminal form of the torrent row
   (`done`/`error`, within the state set), stored via
   InsertDownloadResult.
@@ -871,3 +871,14 @@ the job is dropped. libtorrent's `on_piece_failed` rereads the disk
 because its data already landed; here the failed piece exists only in
 the job's memory cells, so the structural equivalent is recomputing
 inside the assembly buffer — equivalent evidence, one less disk IO.
+
+
+### Task removal and pending driver writes
+
+The session submits removal to the SQLite writer before acknowledging the
+command. The same transaction deletes the GID's task rows, dependent records,
+cookies and fork-import receipt. Failed deletion leaves the task writable.
+After commit the writer rejects attempts by that activation to recreate a
+task, result or cookie row. Scoped driver handles and queued writes own the
+scope until they finish. Its registry entry expires with the last owner.
+A new admission can acquire a fresh scope without enabling old callbacks.

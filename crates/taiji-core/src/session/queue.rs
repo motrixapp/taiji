@@ -112,73 +112,12 @@ pub(crate) struct CheckPendingEntry {
     pub paused: bool,
 }
 
-/// Synthesis-pool record (the
-/// synthesis pool's running registry entry — an in-flight media
-/// synthesis holding its `media-synthesis-concurrency` slot). The
-/// design table's `BTreeMap<Gid, ()>` sketch grows the two request
-/// flags — the same finalization-intent face [`SeedingRecord`] grew for
-/// the seed pool): a user pause/remove arriving while the
-/// synthesis runs sets the flag and cancels the driver token; the
-/// teardown's `Ended` consume reads the flags for the
-/// requeue-vs-result dispatch (remove overrides pause — halt
-/// semantics). Pure data; table-driven tests construct it directly.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ProcessingRecord {
-    /// Pause request sent (the driver teardown lands
-    /// `MediaEnd::Paused{memory: Processing}` — the §3.2 phase memory;
-    /// the consume requeues to the front paused).
-    pub pause_requested: bool,
-    /// Remove request sent (halt semantics: clears pause — the same
-    /// override order as [`StopIntent`]/[`SeedingRecord`]; the consume
-    /// records Removed + deletes the row).
-    pub remove_requested: bool,
-}
-
-impl ProcessingRecord {
-    /// The paused value after leaving the synthesis faces (pause -> true;
-    /// remove does not requeue — no restart face on the synthesis side,
-    /// the [`SeedingRecord`] shape).
-    fn requeue_paused(&self) -> Option<bool> {
-        if self.pause_requested && !self.remove_requested {
-            Some(true)
-        } else {
-            None
-        }
-    }
-}
-
-/// Synthesis-pool parked entry (the synthesis
-/// pool's waiting-FIFO member). The design table's `VecDeque<Gid>`
-/// sketch grows the two request flags (the [`CheckPendingEntry`]
-/// growth precedent): a gate-hung media task still has a **live
-/// driver** awaiting its permit — unlike a seed_wait member — so a
-/// pause/remove must both mark the intent (the promotion never grants
-/// a flagged head) and cancel the token; the teardown's `Ended`
-/// consume dispatches from the flags. The flags also carry over from
-/// the active record at the SynthesisGate transfer (`begin_synthesis_park`),
-/// so a pause/remove racing the gate arrival keeps its halt semantics.
-/// Pure data; table-driven tests construct it directly.
+/// A gate waiter has a live driver. Its stop intent follows the activation
+/// across the download, gate-wait and synthesis pools.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SynthesisPark {
-    pub gid: Gid,
-    /// Pause request sent (the gate await loses the token race -> the
-    /// driver teardown lands `Paused{memory: Processing}`; the consume
-    /// requeues to the front paused).
-    pub pause_requested: bool,
-    /// Remove request sent (halt semantics: clears pause).
-    pub remove_requested: bool,
-}
-
-impl SynthesisPark {
-    /// The paused value after leaving the FIFO (the [`ProcessingRecord`]
-    /// shape — one dispatch rule across both synthesis faces).
-    fn requeue_paused(&self) -> Option<bool> {
-        if self.pause_requested && !self.remove_requested {
-            Some(true)
-        } else {
-            None
-        }
-    }
+struct SynthesisPark {
+    gid: Gid,
+    intent: StopIntent,
 }
 
 /// One member of the unified waiting snapshot ([`QueueMan::
@@ -333,7 +272,7 @@ pub(crate) struct QueueMan {
     /// arrival released it; the permit admission parked→processing
     /// occupies the synthesis slot). Pure queue accounting: `running`
     /// keeps the driver live handle/token untouched.
-    processing: BTreeMap<Gid, ProcessingRecord>,
+    processing: BTreeMap<Gid, StopIntent>,
     /// Synthesis-pool waiting FIFO (the `media-synthesis-concurrency`
     /// budget's parked set): media tasks that reached the Downloading →
     /// Processing gate while the budget was full park here — **a live
@@ -750,6 +689,41 @@ impl QueueMan {
         self.reserved.iter().cloned().collect()
     }
 
+    /// Snapshot targets before pause can move seed waiters into the reserved
+    /// queue. Each active driver or parked task is visited at most once.
+    pub(crate) fn pause_targets(&self) -> Vec<Gid> {
+        let mut targets: Vec<_> = self
+            .active
+            .keys()
+            .chain(self.seeding.keys())
+            .copied()
+            .filter(|&gid| self.can_request_user_pause(gid))
+            .collect();
+        targets.extend(self.checking.keys().copied());
+        targets.extend(self.check_pending.iter().map(|entry| entry.gid));
+        targets.extend(
+            self.processing
+                .iter()
+                .filter(|(_, intent)| intent.accepts_user_pause(self.pause_intent_epoch))
+                .map(|(&gid, _)| gid),
+        );
+        targets.extend(
+            self.proc_wait
+                .iter()
+                .filter(|entry| entry.intent.accepts_user_pause(self.pause_intent_epoch))
+                .map(|entry| entry.gid),
+        );
+        targets.extend(
+            self.reserved
+                .iter()
+                .filter(|entry| !entry.paused)
+                .map(|entry| entry.gid),
+        );
+        // Each paused seed waiter is pushed to the front. Preserve FIFO order.
+        targets.extend(self.seed_wait.iter().rev().copied());
+        targets
+    }
+
     /// The unified waiting snapshot — **the single point** of the
     /// tellWaiting segment order and the segment status projection
     /// (the final segment order): `reserved ++ check_pending ++
@@ -1116,11 +1090,7 @@ impl QueueMan {
             return false;
         };
         if !self.proc_wait.iter().any(|p| p.gid == gid) {
-            self.proc_wait.push_back(SynthesisPark {
-                gid,
-                pause_requested: matches!(rec, StopIntent::Pause { .. } | StopIntent::Restart),
-                remove_requested: rec == StopIntent::Remove,
-            });
+            self.proc_wait.push_back(SynthesisPark { gid, intent: rec });
         }
         true
     }
@@ -1151,10 +1121,7 @@ impl QueueMan {
     /// trailing pump_all).
     pub(crate) fn proc_wait_front(&self) -> Option<Gid> {
         let head = self.proc_wait.front()?;
-        if head.pause_requested
-            || head.remove_requested
-            || self.startup_held.contains_key(&head.gid)
-        {
+        if head.intent != StopIntent::Running || self.startup_held.contains_key(&head.gid) {
             return None;
         }
         Some(head.gid)
@@ -1168,9 +1135,9 @@ impl QueueMan {
     /// caller's peek and this pop — structurally impossible in the
     /// single-threaded actor, defensive).
     pub(crate) fn promote_synthesis_head(&mut self) -> Option<Gid> {
+        self.proc_wait_front()?;
         let park = self.proc_wait.pop_front()?;
-        self.processing
-            .insert(park.gid, ProcessingRecord::default());
+        self.processing.insert(park.gid, park.intent);
         Some(park.gid)
     }
 
@@ -1192,85 +1159,71 @@ impl QueueMan {
         self.processing.contains_key(&gid) || self.proc_wait.iter().any(|p| p.gid == gid)
     }
 
-    /// Pause and remove requests across both synthesis queues.
-    pub(crate) fn synthesis_flags(&self, gid: Gid) -> Option<(bool, bool)> {
-        if let Some(rec) = self.processing.get(&gid) {
-            return Some((rec.pause_requested, rec.remove_requested));
-        }
-        self.proc_wait
-            .iter()
-            .find(|p| p.gid == gid)
-            .map(|p| (p.pause_requested, p.remove_requested))
+    pub(crate) fn synthesis_intent(&self, gid: Gid) -> Option<StopIntent> {
+        self.processing.get(&gid).copied().or_else(|| {
+            self.proc_wait
+                .iter()
+                .find(|p| p.gid == gid)
+                .map(|p| p.intent)
+        })
     }
 
-    /// Pause request across both synthesis faces (failure = already in
-    /// the pause/remove flow — the same decision source as
-    /// `request_pause`/`request_seed_pause`).
+    fn synthesis_intent_mut(&mut self, gid: Gid) -> Option<&mut StopIntent> {
+        self.processing.get_mut(&gid).or_else(|| {
+            self.proc_wait
+                .iter_mut()
+                .find(|p| p.gid == gid)
+                .map(|p| &mut p.intent)
+        })
+    }
+
     pub(crate) fn request_synthesis_pause(&mut self, gid: Gid) -> bool {
-        if let Some(rec) = self.processing.get_mut(&gid) {
-            if !rec.pause_requested && !rec.remove_requested {
-                rec.pause_requested = true;
-                return true;
-            }
+        let epoch = self.pause_intent_epoch;
+        let Some(intent) = self.synthesis_intent_mut(gid) else {
+            return false;
+        };
+        if !intent.accepts_user_pause(epoch) {
             return false;
         }
-        match self.proc_wait.iter_mut().find(|p| p.gid == gid) {
-            Some(park) if !park.pause_requested && !park.remove_requested => {
-                park.pause_requested = true;
-                true
-            }
-            _ => false,
-        }
+        *intent = StopIntent::Pause { epoch };
+        true
     }
 
-    /// Remove request across both synthesis faces (halt semantics:
-    /// clears pause — the same override order as the active/seed
-    /// domains).
     pub(crate) fn request_synthesis_remove(&mut self, gid: Gid) -> bool {
-        if let Some(rec) = self.processing.get_mut(&gid) {
-            rec.remove_requested = true;
-            rec.pause_requested = false;
-            return true;
-        }
-        match self.proc_wait.iter_mut().find(|p| p.gid == gid) {
-            Some(park) => {
-                park.remove_requested = true;
-                park.pause_requested = false;
-                true
-            }
-            None => false,
+        let Some(intent) = self.synthesis_intent_mut(gid) else {
+            return false;
+        };
+        *intent = StopIntent::Remove;
+        true
+    }
+
+    /// A driver that has already completed or failed cannot pause. Preserve
+    /// an explicit removal so teardown still performs its cleanup.
+    pub(crate) fn finish_driver_terminal(&mut self, gid: Gid) {
+        let intent = if let Some(intent) = self.active.get_mut(&gid) {
+            Some(intent)
+        } else {
+            self.synthesis_intent_mut(gid)
+        };
+        if let Some(intent) = intent
+            && *intent != StopIntent::Remove
+        {
+            *intent = StopIntent::Running;
         }
     }
 
-    /// Detach from the synthesis faces and dispatch per the flags:
-    /// pause -> requeue to front paused (Some(true)); otherwise ->
-    /// DownloadResult. Works from either face (the consume knows the
-    /// Ended arrived — a processing member or a still-parked member
-    /// whose gate await lost the token race). The synthesis-domain twin
-    /// of [`Self::retire_active`]/[`Self::retire_seeding`].
     pub(crate) fn retire_synthesis(
         &mut self,
         gid: Gid,
         result: DownloadResultEntry,
-    ) -> Option<bool> {
-        // The registry face first, then the parked FIFO (a gid lives in
-        // exactly one of them). Flags are read before the removal.
-        let requeue = if let Some(rec) = self.processing.remove(&gid) {
-            rec.requeue_paused()
-        } else {
+    ) -> RetireOutcome {
+        let intent = self.processing.remove(&gid).or_else(|| {
             let idx = self.proc_wait.iter().position(|p| p.gid == gid)?;
-            let park = self.proc_wait.remove(idx)?;
-            park.requeue_paused()
-        };
-        match requeue {
-            Some(paused) => {
-                self.reserved.push_front(ReservedEntry { gid, paused });
-                Some(paused)
-            }
-            None => {
-                self.record_result(result);
-                None
-            }
+            self.proc_wait.remove(idx).map(|park| park.intent)
+        });
+        match intent {
+            Some(intent) => self.retire_intent(gid, intent, result),
+            None => RetireOutcome::Result,
         }
     }
 
@@ -2425,7 +2378,7 @@ mod tests {
         assert_unique(&q);
         // The synthesis retire moves processing → results (or, with a
         // pause flag, processing → reserved front) — one membership.
-        assert_eq!(q.retire_synthesis(g(3), done(g(3))), None);
+        assert_eq!(q.retire_synthesis(g(3), done(g(3))), RetireOutcome::Result);
         assert_unique(&q);
         assert_eq!(q.seeding_len(), 1);
         assert_eq!(
@@ -2501,7 +2454,7 @@ mod tests {
         // In-flight synthesis ends (the Ended consume): the registry
         // entry leaves with a result; the freed slot admits the parked
         // member in the same round.
-        assert_eq!(q.retire_synthesis(g(1), done(g(1))), None);
+        assert_eq!(q.retire_synthesis(g(1), done(g(1))), RetireOutcome::Result);
         assert_eq!(q.processing_len(), 0);
         assert_eq!(
             q.promote_synthesis_head(),
@@ -2521,7 +2474,10 @@ mod tests {
         );
         // The teardown consume dispatches from the flags: pause (no
         // remove) → requeue to the front paused.
-        assert_eq!(q.retire_synthesis(g(2), done(g(2))), Some(true));
+        assert_eq!(
+            q.retire_synthesis(g(2), done(g(2))),
+            RetireOutcome::Requeued { paused: true }
+        );
         let snap = q.reserved_snapshot();
         assert_eq!(
             (snap[0].gid, snap[0].paused),
@@ -2547,11 +2503,11 @@ mod tests {
         assert!(q.request_remove(g(1)));
         assert!(q.begin_synthesis_park(g(1)));
         assert_eq!(
-            q.synthesis_flags(g(1)),
-            Some((false, true)),
+            q.synthesis_intent(g(1)),
+            Some(StopIntent::Remove),
             "the remove flag rides the transfer"
         );
-        assert_eq!(q.retire_synthesis(g(1), done(g(1))), None);
+        assert_eq!(q.retire_synthesis(g(1), done(g(1))), RetireOutcome::Result);
         assert_eq!(
             q.results().next().map(|r| r.status),
             Some(StatusKind::Complete),
@@ -2560,16 +2516,21 @@ mod tests {
         // Pause-then-remove on a parked member: remove overrides pause.
         assert!(q.begin_synthesis_park(g(2)));
         assert!(q.request_synthesis_pause(g(2)));
-        assert_eq!(q.synthesis_flags(g(2)), Some((true, false)));
+        assert_eq!(
+            q.synthesis_intent(g(2)),
+            Some(StopIntent::Pause {
+                epoch: q.pause_intent_epoch
+            })
+        );
         assert!(q.request_synthesis_remove(g(2)));
         assert_eq!(
-            q.synthesis_flags(g(2)),
-            Some((false, true)),
+            q.synthesis_intent(g(2)),
+            Some(StopIntent::Remove),
             "halt semantics: remove clears pause"
         );
         assert_eq!(
             q.retire_synthesis(g(2), done(g(2))),
-            None,
+            RetireOutcome::Result,
             "remove does not requeue"
         );
         assert_eq!(q.results().count(), 2);

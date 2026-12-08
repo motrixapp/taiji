@@ -267,7 +267,8 @@ Hosts starting Taiji with `MOTRIX_TAIJI_STARTUP_HOLD=1` can discover these metho
 
 | Method | Result and behavior |
 |---|---|
-| `taiji.listStartupTasks(afterGid?)` | Returns `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`. A page contains at most 256 held tasks in ascending GID order. Pass the returned exclusive cursor until it is null. |
+| `taiji.getTorrentResult(gid)` | Reads a committed BT terminal result by full GID, including after restart. Returns `{gid, status, errorMessage}` with status `complete` or `error`, or `null` when no committed result exists. Removing or purging the result retires it. Requires session storage. |
+| `taiji.listStartupTasks(afterGid?)` | Returns `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`. A page contains at most 256 held tasks in ascending GID order. Pass the returned exclusive cursor until it is null. An incomplete recovery makes listing, releasing and discarding startup tasks return an RPC error. Healthy tasks are still available for inspection. Repair the reported storage problem and restart before reconciling the host inventory. |
 | `taiji.releaseStartupTasks(sessionId, gids)` | Validates up to 1,000 full GIDs before releasing eligible tasks. Paused tasks and torrents awaiting file selection stay held. Returns `"OK"` on success, including a repeated release. |
 | `taiji.discardStartupTask(sessionId, gid)` | Removes the still-held task and its persisted input. An absent or previously released task yields `"OK"`. |
 

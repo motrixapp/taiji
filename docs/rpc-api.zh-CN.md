@@ -219,7 +219,8 @@ tellStatus 轮询语义），会话数据库与任务行和 RPC 面完全同构 
 
 | 方法 | 应答与行为 |
 |---|---|
-| `taiji.listStartupTasks(afterGid?)` | 返回 `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`。每页最多 256 项，按 GID 升序排列。将返回的游标传给下一页，直到收到 null。 |
+| `taiji.getTorrentResult(gid)` | 按完整 GID 查询已提交的 BT 终态，重启后也可读取。返回 `{gid, status, errorMessage}`，状态值为 `complete` 或 `error`。尚无已提交结果时返回 `null`。删除或清理结果后记录失效。需要启用会话存储。 |
+| `taiji.listStartupTasks(afterGid?)` | 返回 `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`。每页最多 256 项，按 GID 升序排列。将返回的游标传给下一页，直到收到 null。 恢复不完整时，列出、放行和丢弃启动任务均返回 RPC 错误。健康任务仍可查询。修复报告的存储问题并重启后，再进行宿主对账。 |
 | `taiji.releaseStartupTasks(sessionId, gids)` | 先校验整批最多 1,000 个完整 GID，再放行可运行的任务。暂停和等待文件选择的任务继续挂起。成功及重复放行均返回 `"OK"`。 |
 | `taiji.discardStartupTask(sessionId, gid)` | 移除仍在启动清单中的任务及其持久化输入。任务已移除或已放行时返回 `"OK"`。 |
 

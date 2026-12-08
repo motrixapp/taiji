@@ -15,6 +15,10 @@ here.
 
 These commits happen in separate processes. A host may die after publication, after recording completion, or before notification. Reconciliation can repeat each step using the same GID and the committed evidence. A notification prompts a read of that evidence. It cannot establish completion by itself.
 
+A failed task decode leaves its GID reserved and its row intact. Healthy siblings and other protocols still recover. The host's startup inventory and authorization commands report an error while recovery is incomplete. An unreadable identity or ordering index prevents session startup.
+
+A BT completion or error reaches the stopped queue and its terminal hook and notification after the store commits the result. A failed commit releases the execution slot and retains the result for retry in the running session. A process exit before a successful commit restores the last durable state. After reconnecting, a host can query a committed result by full GID with `taiji.getTorrentResult`.
+
 ## session/events.rs
 
 Sources: aria2 `RequestGroupMan.cc`, `WebSocketSessionMan.cc`,
@@ -81,9 +85,14 @@ envelope, params[0] = `{gid, files[, status]}`).
 
 ## session/persist/mod.rs — saveSession shape
 
-The primary store is `taiji.sqlite3`; a single-writer transaction makes
-each save atomic (WAL semantics:
-`store::persist::PersistJob::Checkpoint`). The text export is the aria2
+The primary store is `taiji.sqlite3`. Each row update is transactional. A session save
+flushes BT mirrors, live HTTP mirrors and outstanding HTTP move checkpoints. An
+unactivated HTTP task is already durable from admission. Its unchanged row needs
+no write on save. The single writer reads live HTTP mirrors in groups of up to
+16 and commits each group in one transaction. A rejected group rolls back, and
+a retry reads the mirrors again. The last group and the WAL checkpoint share
+one writer request unless a text export must complete between them. A failure
+can leave earlier rows committed, and the save reports the error. The text export is the aria2
 input-file compatible format, triggered by the `--save-session` path;
 with no path set, only the store is written.
 
@@ -378,6 +387,12 @@ subscribers lag and are then disconnected by the rpc face (upstream has
 no backlog; aria2 pushes unbounded).
 
 ### Queue semantics (reference: aria2 RequestGroupMan.cc, read-only)
+
+`python3 scripts/bench_session_mixed.py BASELINE CANDIDATE` compares two release
+builds while a session with 512 paused tasks downloads 32 local files, serves two
+polling clients and saves four times. It alternates build order, verifies each
+payload and reports the RPC latencies and batch completion time in milliseconds.
+
 
 - add enqueue (position-clamped insert) → fillup activates up to
   max-concurrent-downloads (`fillRequestGroupFromReserver`); paused

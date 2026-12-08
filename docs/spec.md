@@ -385,6 +385,8 @@ text session format (atomic `tmp`+rename, 0600). Migration importer reads the
 legacy fork database and `.aria2` files read-only, with dry-run, dedup, and a
 purge-through-aria2 option.
 
+For a persisted task, a successful removal commits its task rows, cookies and import receipt in one deletion transaction before replying. A rejected transaction leaves the task available for retry. Writes submitted by a retired driver cannot recreate its checkpoint.
+
 ### 5.4 Crash recovery
 
 WAL replay + bitmap-trust rules + recheck of pieces that were in flight.

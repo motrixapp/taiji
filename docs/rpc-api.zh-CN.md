@@ -31,7 +31,7 @@ aria2 面 —— 专供外部 aria2 前端直接替换使用与差分交叉验�
 | `taiji.addUri` | 添加下载（HTTP（S）/FTP（S）/magnet/torrent URL；多 URI 数组 = 同一文件的多源镜像） |
 | `taiji.addTorrent` | 添加 .torrent（base64）。外部完整 payload（目录中文件与种子逐文件长度吻合）= 添加时安排一次初始全量校验（`status=active`,`completedLength` 投影校验进度）；校验完成后按实测位图转入做种（`seed_after_complete` 语义）；payload 部分缺失则照常从零下载 |
 | `taiji.remove` / `forceRemove` | 移除任务 |
-| `taiji.pause` / `unpause` / `pauseAll` / `unpauseAll` / `forcePause` / `forcePauseAll` | 暂停/恢复（`forcePauseAll` = 强制暂停全部任务，恒答 `OK`;force 收尾差异遵循单任务 pause/forcePause 等价声明，参考锚 `RpcMethodImpl.cc`） |
+| `taiji.pause` / `unpause` / `pauseAll` / `unpauseAll` / `forcePause` / `forcePauseAll` | 暂停或恢复下载、校验、做种和合成池中的相应任务。批量暂停遇到写入失败会继续处理其余任务，并返回首个错误。批量恢复后，尚待确认文件选择的任务仍保持暂停。 |
 | `taiji.forceRecheck` | 安排一次盘上复检（**taiji 能力扩展 —— 上游 aria2/fork 的注册面没有此方法**；双命名：规范 `taiji.forceRecheck` + 兼容 `aria2.forceRecheck`，同名同义接受）。仅限 torrent 任务：活动 = 优雅停机 → 全量校验 → 重新入队激活；等待/暂停 = 出队校验后队头重新入队。校验期间 `status` 保持 `active` 且 `completedLength` 投影已校验字节数（与 aria2 校验期 TellStatus 语义交叉验证）；完成后按实测位图恢复（损坏 piece 清零重下；完整 payload 转做种）。返回 gid；重复校验 / 非 torrent / 已完结任务 = 显式错误 |
 | `taiji.tellStatus` | 任务状态（含 v2 合成位图与 `http` 子字典） |
 | `taiji.getUris` / `getFiles` / `getPeers` / `getServers` | 任务详情 |

@@ -418,25 +418,36 @@ impl Drop for HandlesClosed {
 /// warn and give up — liveness of claim release wins (a permanent
 /// path_conflict hurts more than a narrow race).
 const WRITE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+const WRITER_QUEUE_CAPACITY: usize = 64;
+
+struct WriteJob {
+    file: Arc<File>,
+    off: u64,
+    bytes: Bytes,
+    _ticket: WriteTicket,
+    #[cfg(test)]
+    gate_key: PathBuf,
+    reply: tokio::sync::oneshot::Sender<Result<(), HttpError>>,
+}
 
 #[derive(Debug)]
 struct PartInner {
     file: Mutex<Option<Arc<File>>>,
+    /// Dedicated serialized positional writer channel (spawned lazily on first
+    /// write; dropped on `close()` or `PartInner::drop` so the blocking thread
+    /// exits promptly). Holds no `Arc<File>` or `Arc<PartInner>` while idle.
+    writer: Mutex<Option<tokio::sync::mpsc::Sender<WriteJob>>>,
     /// Claim-table ownership ([`part_claims`]): `Some(path)` = this
     /// handle family holds the claim; whoever of close vs last-handle
     /// drop gets there first takes and releases it.
     claim: Mutex<Option<PathBuf>>,
     /// In-flight positional-write count: incremented synchronously
-    /// before `spawn_blocking`, decremented by the [`WriteTicket`]
-    /// guard's Drop inside the blocking body (panics included). The
-    /// guard also holds `Arc<PartInner>` — the handle family cannot be
-    /// destroyed while writes are in flight, so claim release
+    /// before enqueuing to the dedicated writer, decremented by the
+    /// [`WriteTicket`] guard's Drop after `pwrite_all` completes (panics
+    /// included). The guard also holds `Arc<PartInner>` — the handle family
+    /// cannot be destroyed while writes are in flight, so claim release
     /// ([`PartInner::drop`]) is structurally ordered after all in-flight
     /// writes by the Arc lifetime (no synchronous wait inside drop).
-    /// Known boundary: a runtime shutdown discarding unstarted blocking
-    /// tasks leaves the count nonzero (PartInner lives until process
-    /// exit) — shutdown carries no claim semantics, so this is not a
-    /// leak.
     inflight_writes: AtomicUsize,
 }
 
@@ -606,6 +617,7 @@ impl PartFile {
             path: path.clone(),
             inner: Arc::new(PartInner {
                 file: Mutex::new(Some(Arc::new(file))),
+                writer: Mutex::new(None),
                 claim: Mutex::new(claim),
                 inflight_writes: AtomicUsize::new(0),
             }),
@@ -695,31 +707,74 @@ impl PartFile {
     }
 
     /// Positional write (`off` = absolute byte offset in the file;
-    /// loops over short writes/EINTR until fully written). Blocking
-    /// work runs in `spawn_blocking`; closed -> `taiji.http.disk`.
+    /// loops over short writes/EINTR until fully written). Runs on this
+    /// file's lazily-spawned dedicated blocking writer so concurrent workers
+    /// do not expand the blocking thread pool or contend on the OS vnode
+    /// write lock; closed -> `taiji.http.disk`.
     pub async fn write_all_at(&self, off: u64, bytes: Bytes) -> Result<(), HttpError> {
         let file = self.handle()?;
-        // The in-flight registration precedes spawn_blocking
+        let tx = self.writer();
+        // The in-flight registration precedes channel enqueue
         // (synchronously, no await gap): if the write future is
-        // abandoned at the join await (forceRemove abort/cancel), the
+        // abandoned at the await (forceRemove abort/cancel), the
         // count is already up and the guard holds PartInner inside the
-        // closure — claim release is ordered after the pwrite completes
+        // job — claim release is ordered after the pwrite completes
         // (closing the truncate-after-release revival window).
         let inner = Arc::clone(&self.inner);
         inner.inflight_writes.fetch_add(1, Ordering::Release);
-        #[cfg(test)]
-        let gate_key = self.path.clone();
+        let ticket = WriteTicket { inner };
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let job = WriteJob {
+            file,
+            off,
+            bytes,
+            _ticket: ticket,
+            #[cfg(test)]
+            gate_key: self.path.clone(),
+            reply,
+        };
+        tx.send(job).await.map_err(|_| {
+            HttpError::Disk(format!("part file writer closed: {}", self.path.display()))
+        })?;
+        rx.await
+            .map_err(|e| HttpError::Disk(format!("join write: {e}")))?
+    }
+
+    fn writer(&self) -> tokio::sync::mpsc::Sender<WriteJob> {
+        let mut slot = crate::lock(&self.inner.writer);
+        if let Some(tx) = slot.as_ref()
+            && !tx.is_closed()
+        {
+            return tx.clone();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WriteJob>(WRITER_QUEUE_CAPACITY);
         tokio::task::spawn_blocking(move || {
-            let _ticket = WriteTicket { inner };
-            #[cfg(test)]
-            io_gate::enter(&gate_key);
-            let r = pwrite_all(&file, &bytes, off);
-            #[cfg(test)]
-            io_gate::note(&gate_key);
-            r
-        })
-        .await
-        .map_err(|e| HttpError::Disk(format!("join write: {e}")))?
+            while let Some(job) = rx.blocking_recv() {
+                let WriteJob {
+                    file,
+                    off,
+                    bytes,
+                    _ticket,
+                    #[cfg(test)]
+                    gate_key,
+                    reply,
+                } = job;
+                #[cfg(test)]
+                io_gate::enter(&gate_key);
+                let r = pwrite_all(&file, &bytes, off);
+                // Drop buffer and file handle before signaling completion so
+                // freed buffers stay on this single writer thread's allocator
+                // magazine and no FD outlives the write barrier.
+                drop(bytes);
+                drop(file);
+                #[cfg(test)]
+                io_gate::note(&gate_key);
+                drop(_ticket);
+                let _ = reply.send(r);
+            }
+        });
+        *slot = Some(tx.clone());
+        tx
     }
 
     /// File fsync (data lands before the completion intent — the
@@ -759,8 +814,11 @@ impl PartFile {
     /// [`HandlesClosed`]).
     pub fn close(&self) -> HandlesClosed {
         // Take and drop: an unclosed write handle blocks rename on
-        // Windows/SMB (where the close-handle constraint lands).
+        // Windows/SMB (where the close-handle constraint lands). Dropping the
+        // writer sender also lets the dedicated writer thread exit once any
+        // in-flight job finishes.
         let _ = crate::lock(&self.inner.file).take();
+        let _ = crate::lock(&self.inner.writer).take();
         // Take and transfer the claim (no release): PartInner's drop
         // face will not double-dispose (first one wins); the credential
         // Drop and the close-out disposition are the only release

@@ -30,7 +30,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::future::BoxFuture;
 
 use crate::coordinator::ExtentLive;
@@ -48,7 +48,7 @@ pub const DEFAULT_WRITE_COALESCE_MAX_AGE: Duration = Duration::from_millis(50);
 
 struct BufferState {
     first_flushed: bool,
-    buf: BytesMut,
+    buf: Vec<u8>,
     seg: SegId,
     start_off: u64,
     first_at: Option<Instant>,
@@ -58,7 +58,7 @@ impl BufferState {
     fn new() -> Self {
         BufferState {
             first_flushed: false,
-            buf: BytesMut::new(),
+            buf: Vec::new(),
             seg: SegId {
                 source: 0,
                 extent: 0,
@@ -75,7 +75,9 @@ impl BufferState {
         }
         let seg = self.seg;
         let off = self.start_off;
-        let data = self.buf.split().freeze();
+        // Transfer unique Vec ownership into Bytes (no BytesMut shared-tail
+        // pinning and no capacity doubling past `batch_bytes`).
+        let data = Bytes::from(std::mem::take(&mut self.buf));
         self.first_at = None;
         Some((seg, off, data))
     }
@@ -160,7 +162,7 @@ impl<'a> CoalescingSink<'a> {
     /// or stolen tail bytes are never flushed to disk.
     pub fn discard(&self) {
         let mut state = crate::lock(&self.state);
-        state.buf = BytesMut::new();
+        state.buf = Vec::new();
         state.first_at = None;
     }
 }
@@ -194,7 +196,9 @@ impl SegmentSink for CoalescingSink<'_> {
                 let non_contiguous = !state.buf.is_empty()
                     && (state.seg != seg
                         || state.start_off.saturating_add(state.buf.len() as u64) != off);
-                let prior = if non_contiguous {
+                let would_overflow = !state.buf.is_empty()
+                    && state.buf.len().saturating_add(bytes.len()) > self.batch_bytes;
+                let prior = if non_contiguous || would_overflow {
                     state.take_pending()
                 } else {
                     None
@@ -210,7 +214,7 @@ impl SegmentSink for CoalescingSink<'_> {
                         state.seg = seg;
                         state.start_off = off;
                         state.first_at = Some(Instant::now());
-                        state.buf.reserve(self.batch_bytes.max(bytes.len()));
+                        state.buf = Vec::with_capacity(self.batch_bytes);
                     }
                     state.buf.extend_from_slice(&bytes);
 

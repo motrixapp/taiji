@@ -105,58 +105,67 @@ pub struct RecheckOutcome {
 /// nothing is suspended — the bitmap branch above is the single
 /// source).
 pub fn recheck_outcome_complete(meta: &crate::metainfo::TorrentMeta, o: &RecheckOutcome) -> bool {
-    if !o.suspended_files.is_empty() {
-        return false;
+    o.suspended_files.is_empty()
+        && bitmap_complete(meta, o.v1_bitfield.as_deref(), o.v2_file_bits.as_deref())
+}
+
+/// Classify the measured bitmap consistently at recheck and startup. Index
+/// v2 segments in one pass, including checkpoints written out of file order.
+pub(super) fn bitmap_complete(
+    meta: &crate::metainfo::TorrentMeta,
+    v1: Option<&[u8]>,
+    v2: Option<&[u8]>,
+) -> bool {
+    fn full_prefix(bits: &[u8], count: u64) -> bool {
+        if count > bits.len() as u64 * 8 {
+            return false;
+        }
+        let bytes = (count / 8) as usize;
+        let tail = count % 8;
+        bits[..bytes].iter().all(|&b| b == 0xff)
+            && (tail == 0 || bits[bytes] >> (8 - tail) == 0xff >> (8 - tail))
     }
+
     let piece_len = u64::from(meta.piece_length);
     if piece_len == 0 {
         return false;
     }
-    let bit_set = |bytes: &[u8], i: u64| {
-        bytes
-            .get((i / 8) as usize)
-            .is_some_and(|b| b & (0x80 >> (i % 8)) != 0)
-    };
-    if let Some(bits) = o.v2_file_bits.as_deref() {
-        for (fi, f) in meta.files.iter().enumerate() {
-            if f.padding {
+    if let Some(blob) = v2 {
+        let mut complete = vec![false; meta.files.len()];
+        for (index, count, bits) in crate::progress::v2_progress_segments(blob) {
+            let Some(file) = meta.files.get(index) else {
                 continue;
-            }
-            let expected = f.length.div_ceil(piece_len);
-            if expected == 0 {
-                continue;
-            }
-            let mut cur = bits;
-            let mut file_ok = false;
-            while cur.len() >= 8 {
-                let file_index = u32::from_be_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
-                let count = u32::from_be_bytes([cur[4], cur[5], cur[6], cur[7]]) as u64;
-                let bytes = count.div_ceil(8) as usize;
-                if cur.len() < 8 + bytes {
-                    break;
+            };
+            let expected = file.length.div_ceil(piece_len);
+            if !file.padding && expected > 0 {
+                if u64::from(count) < expected || !full_prefix(bits, expected) {
+                    return false;
                 }
-                if file_index == fi {
-                    file_ok =
-                        count >= expected && (0..expected).all(|i| bit_set(&cur[8..8 + bytes], i));
-                    break;
-                }
-                cur = &cur[8 + bytes..];
+                complete[index] = true;
             }
-            if !file_ok {
+        }
+        return meta
+            .files
+            .iter()
+            .enumerate()
+            .all(|(i, f)| f.padding || f.length == 0 || complete[i]);
+    }
+    // The v1 bitmap of a hybrid includes the gaps between v2 files.
+    let total_len = match meta.kind {
+        taiji_bt::filetree::SwarmKind::Hybrid => {
+            let Some(end) = meta
+                .files
+                .last()
+                .and_then(|f| f.v1_offset?.checked_add(f.length))
+            else {
                 return false;
-            }
+            };
+            end
         }
-        return true;
-    }
-    if let Some(bits) = o.v1_bitfield.as_deref() {
-        let total_len: u64 = meta.files.iter().map(|f| f.length).sum();
-        let total_pieces = total_len.div_ceil(piece_len);
-        if total_pieces == 0 {
-            return false;
-        }
-        return (0..total_pieces).all(|i| bit_set(bits, i));
-    }
-    false
+        _ => meta.total_len(),
+    };
+    let count = total_len.div_ceil(piece_len);
+    count != 0 && v1.is_some_and(|bits| full_prefix(bits, count))
 }
 
 /// On-disk recheck (blocking: per-piece pread + hashing; the caller

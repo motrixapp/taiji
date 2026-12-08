@@ -171,6 +171,18 @@ fn progress_row_complete_matrix() {
         &meta,
         &row(16 * 1024, None, Some(alien_only))
     ));
+    // Two small hybrid files occupy distinct v1 pieces across a padding gap.
+    let mut hybrid = mk_meta(&[(3, false), (3, false)]);
+    hybrid.kind = taiji_bt::filetree::SwarmKind::Hybrid;
+    hybrid.files[1].v1_offset = Some(16 * 1024);
+    assert!(!progress_row_complete(
+        &hybrid,
+        &row(16 * 1024, Some(vec![0x80]), None)
+    ));
+    assert!(progress_row_complete(
+        &hybrid,
+        &row(16 * 1024, Some(vec![0xc0]), None)
+    ));
     // A zero-length file never blocks completeness.
     let meta_z = mk_meta(&[(2 * 16 * 1024, false), (0, false)]);
     assert!(progress_row_complete(

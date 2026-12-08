@@ -24,6 +24,19 @@
 
 use taiji_store::merkle::BLOCK_SIZE;
 
+/// Borrow each complete v2 checkpoint segment in wire order. As in engine
+/// recovery, a trailing partial header or payload ends the valid prefix.
+pub fn v2_progress_segments(mut blob: &[u8]) -> impl Iterator<Item = (usize, u32, &[u8])> {
+    std::iter::from_fn(move || {
+        let (index, rest) = blob.split_first_chunk::<4>()?;
+        let (count, rest) = rest.split_first_chunk::<4>()?;
+        let count = u32::from_be_bytes(*count);
+        let (bits, next) = rest.split_at_checked((count as usize).div_ceil(8))?;
+        blob = next;
+        Some((u32::from_be_bytes(*index) as usize, count, bits))
+    })
+}
+
 /// Per-file progress: piece bitmap (this file's piece count) plus in-flight
 /// block bitmap (16 KiB per piece).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

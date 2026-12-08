@@ -934,6 +934,22 @@ impl HttpClient {
                 identity_encoding,
                 pending_auth.take().as_deref(),
             );
+            // Warm the shared DNS cache before starting the connect stopwatch
+            // during the initial probe window so a cold DNS lookup never
+            // inflates the first probed address family's connect-RTT sample.
+            if self.cfg.address_family_balance
+                && self.cfg.proxy.is_none()
+                && self.cfg.proxy_https.is_none()
+                && let Some(host) = current.domain()
+                && self.dns.family_preference(host).is_none()
+                && !self
+                    .cfg
+                    .pinned_resolve
+                    .iter()
+                    .any(|(h, _)| h.eq_ignore_ascii_case(host))
+            {
+                let _ = self.dns.resolve_for_transport(host, 0).await;
+            }
             let conn_before = self.conn_established.load(Ordering::Acquire);
             let send_started = Instant::now();
             let mut resp = rb
@@ -3056,6 +3072,52 @@ mod tests {
         assert!(
             dns_off.family_stats("family-sample.example").is_none(),
             "address_family_balance=false must not record connect samples"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_dns_lookup_does_not_inflate_connect_rtt_sample() {
+        struct SlowDnsResolver;
+        impl taiji_io::dns::HostResolver for SlowDnsResolver {
+            fn resolve(&self, _host: String) -> taiji_io::dns::ResolverFuture {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                })
+            }
+            fn resolve_list_classified(
+                &self,
+                _host: String,
+            ) -> taiji_io::dns::ClassifiedListFuture {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                })
+            }
+        }
+
+        let port = marker_server("cold-dns-ok").await;
+        let dns = Arc::new(SharedDns::with_resolver(Arc::new(SlowDnsResolver)));
+        let client = HttpClient::with_dns(ClientConfig::default(), Arc::clone(&dns))
+            .unwrap_or_else(|e| panic!("client: {e}"));
+        let url = format!("http://slow-dns.example:{port}/item");
+        let body = client
+            .get(&url, &RequestCtx::default())
+            .await
+            .unwrap_or_else(|e| panic!("get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("body: {e}"));
+        assert_eq!(body, "cold-dns-ok");
+        let stats = dns
+            .family_stats("slow-dns.example")
+            .unwrap_or_else(|| panic!("expected family sample"));
+        assert_eq!(stats.v4.samples, 1);
+        assert!(
+            stats.v4.ewma_ms < 120.0,
+            "cold 180ms DNS delay must not be folded into connect RTT sample: {}ms",
+            stats.v4.ewma_ms
         );
     }
 

@@ -3881,6 +3881,7 @@ pub(super) fn http_runtime_option_echo(o: &http_task::HttpTaskOpts) -> BTreeMap<
         o.lease_rtt_factor.to_string(),
     );
     m.insert("http-endgame-split".into(), o.endgame_split.to_string());
+    m.insert("http-write-coalesce".into(), o.write_coalesce.to_string());
     m.insert(
         "http2-adaptive-window".into(),
         o.http2_adaptive_window.to_string(),

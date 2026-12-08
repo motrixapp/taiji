@@ -1353,6 +1353,13 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
          its midpoint without reconnecting the owner; false = disabled). No aria2 counterpart — dynamic-scheduling extension",
     ),
     (
+        "http-write-coalesce",
+        "extension: per-extent HTTP write coalescing, default true (buffers contiguous chunks up \
+         to 256 KiB or 50 ms above ByteTally and ExtentHeartbeat while passing the first chunk \
+         through immediately and bypassing dynamically when a download rate limit is active; \
+         false = 1:1 per-chunk pass-through). No aria2 counterpart — data-plane extension",
+    ),
+    (
         "http2-adaptive-window",
         "extension + experimental window: h2 adaptive flow-control window, default false = the static\
          engine default windows (8MiB per stream / 16MiB per connection) — the hyper crate defaults\
@@ -2830,9 +2837,11 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     "http-protocol",
     // Dual-stack address-family alternation for HTTP transport DNS lookups.
     "http-address-family-balance",
-    // RTT-aware dynamic lease sizing multiplier and zero-lag endgame splitting.
+    // RTT-aware dynamic lease sizing multiplier, zero-lag endgame splitting,
+    // and per-extent HTTP write coalescing.
     "http-lease-rtt-factor",
     "http-endgame-split",
+    "http-write-coalesce",
     // h2 flow-control windows (experimental: adaptive windows +
     // per-stream/per-connection initial windows).
     "http2-adaptive-window",

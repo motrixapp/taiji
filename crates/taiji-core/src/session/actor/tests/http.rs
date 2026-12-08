@@ -4907,6 +4907,7 @@ fn http_task_option_tables_match_parsers() {
                     "http-address-family-balance" => "false",
                     "http-lease-rtt-factor" => "30",
                     "http-endgame-split" => "false",
+                    "http-write-coalesce" => "false",
                     // h2 flow-control windows: legal in-domain values
                     // that differ from the 8MiB/16MiB defaults so the
                     // slot assertions are distinguishable.
@@ -5249,6 +5250,28 @@ fn http_task_option_tables_match_parsers() {
                         &http_task::HttpTaskOpts::default(),
                     )
                     .map(|o| o.endgame_split)
+                    .unwrap_or(false)
+            }
+            "http-write-coalesce" => {
+                let net = || Arc::new(taiji_http::network::NetworkWait::default());
+                !opts.write_coalesce
+                    && !opts.worker_opts(net(), None).write_coalesce
+                    && http_task::HttpTaskOpts::default().write_coalesce
+                    && http_task::HttpTaskOpts::default()
+                        .worker_opts(net(), None)
+                        .write_coalesce
+                    && ["maybe", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-write-coalesce", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-write-coalesce", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.write_coalesce && o.worker_opts(net(), None).write_coalesce)
                     .unwrap_or(false)
             }
             // h2 flow-control windows (taiji extension): all three keys

@@ -424,6 +424,10 @@ pub struct HttpArgs {
     /// (taiji extension `--http-endgame-split=true|false`; default true).
     #[arg(long = "http-endgame-split")]
     pub http_endgame_split: Option<String>,
+    /// Per-extent HTTP write coalescing into 256 KiB batches
+    /// (taiji extension `--http-write-coalesce=true|false`; default true).
+    #[arg(long = "http-write-coalesce")]
+    pub http_write_coalesce: Option<String>,
     /// h2 adaptive flow-control window (taiji extension; default false =
     /// static engine defaults (stream 8MiB / connection 16MiB) — hyper's
     /// library defaults of 2MiB/5MiB are reachable only via the
@@ -1054,6 +1058,13 @@ impl HttpArgs {
             .filter(|v| !v.trim().is_empty())
         {
             options.insert("http-endgame-split".to_string(), v.to_string());
+        }
+        if let Some(v) = self
+            .http_write_coalesce
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-write-coalesce".to_string(), v.to_string());
         }
         // h2 flow-control windows: the CLI only forwards; domain validation
         // belongs to the session-side `http_task_runtime_options` single
@@ -2794,6 +2805,7 @@ mod tests {
             "--http-address-family-balance=false",
             "--http-lease-rtt-factor=12",
             "--http-endgame-split=false",
+            "--http-write-coalesce=false",
             "--http2-adaptive-window=true",
             "--http2-stream-window=8388608",
             "--http2-connection-window=16777216",
@@ -2834,6 +2846,10 @@ mod tests {
         );
         assert_eq!(
             opts.get("http-endgame-split").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            opts.get("http-write-coalesce").map(String::as_str),
             Some("false")
         );
         // h2 flow-control windows: forwarded into the payload (domain

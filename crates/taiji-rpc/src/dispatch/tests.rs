@@ -706,9 +706,10 @@ const DECLARED_DIFFERENCE_REGISTRY: &[(&str, &[&str])] = &[
             "--http-address-family-balance capability extension (default true = alternate leading \
              IPv6/IPv4 across successive dual-stack HTTP DNS lookups while preserving Happy \
              Eyeballs fallback; false = preserve system resolver order)",
-            "--http-lease-rtt-factor/--http-endgame-split capability extensions (RTT-aware \
-             dynamic lease sizing multiplier 0..=60 default 24; zero-lag endgame midpoint \
-             splitting default true)",
+            "--http-lease-rtt-factor/--http-endgame-split/--http-write-coalesce capability \
+             extensions (RTT-aware dynamic lease sizing multiplier 0..=60 default 24; zero-lag \
+             endgame midpoint splitting default true; per-extent 256 KiB write coalescing default \
+             true)",
             "--http2-adaptive-window/--http2-stream-window/--http2-connection-window \
              capability extension + experimental window (the h2 flow-control window tuning face; \
              engine defaults: static window, stream 8MiB / connection 16MiB, adaptive off by default)",

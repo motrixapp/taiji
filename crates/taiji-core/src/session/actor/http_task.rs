@@ -773,6 +773,11 @@ pub(super) struct HttpTaskOpts {
     /// endgame midpoint splitting of same-source in-flight extents when the
     /// unallocated pool is empty. `false` disables endgame splitting.
     pub endgame_split: bool,
+    /// `--http-write-coalesce` (default true; taiji extension): coalesce
+    /// contiguous per-extent HTTP writes into 256 KiB batches above
+    /// `ByteTally` and `ExtentHeartbeat`. `false` restores 1:1 per-chunk
+    /// pass-through.
+    pub write_coalesce: bool,
     /// Egress bind address (`--interface`, the aria2-compatible
     /// startup option): projected onto
     /// [`taiji_http::client::ClientConfig::local_address`] (every HTTP
@@ -828,6 +833,7 @@ impl Default for HttpTaskOpts {
             address_family_balance: true,
             lease_rtt_factor: taiji_http::scheduler::DEFAULT_LEASE_RTT_FACTOR,
             endgame_split: true,
+            write_coalesce: true,
             local_address: None,
         }
     }
@@ -916,16 +922,22 @@ impl HttpTaskOpts {
 
     /// -> the worker loop parameter carrier (taiji-http `worker::WorkerOpts`,
     /// the injection face since the loop moved into the protocol crate): slotted
-    /// request-identity projection plus the failure-arm `Retry-After` clamp
-    /// parameters. Scheduling/timeout domains are not projected (they belong to
-    /// assembly/drive); built once per drive attempt (from the values folded
-    /// after import).
-    pub(super) fn worker_opts(&self, net: Arc<NetworkWait>) -> WorkerOpts {
+    /// request-identity projection, the failure-arm `Retry-After` clamp
+    /// parameters, and per-extent write-coalescing controls. Scheduling/timeout
+    /// domains are not projected (they belong to assembly/drive); built once per
+    /// drive attempt (from the values folded after import).
+    pub(super) fn worker_opts(
+        &self,
+        net: Arc<NetworkWait>,
+        limiter: Option<HttpLimiter>,
+    ) -> WorkerOpts {
         WorkerOpts {
             http_auth: self.auth.clone(),
             ftp_auth: self.ftp_auth.clone(),
             retry: self.retry.clone(),
             net,
+            write_coalesce: self.write_coalesce,
+            limiter,
         }
     }
 }
@@ -3587,7 +3599,9 @@ async fn drive_segmented(
     // constant within the attempt): slotted credentials + the Retry-After
     // clamp face, injected into the protocol loop via the WorkerOpts
     // carrier.
-    let worker_opts = run.opts.worker_opts(Arc::clone(net));
+    let worker_opts = run
+        .opts
+        .worker_opts(Arc::clone(net), Some(HttpLimiter::new(run.limiter.clone())));
     let rig = WorkerRig {
         gid: gid_hex.clone(),
         http_metrics: run.metrics.io_registry().clone(),
@@ -7962,7 +7976,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let pool = Arc::new(taiji_http::pool::WorkerPool::new(2, 1));
         let fatal = Arc::new(StdMutex::new(None));
         let rig = WorkerRig {
@@ -8088,7 +8102,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let client =
             HttpClient::new(opts.to_client_config()).unwrap_or_else(|e| panic!("client: {e}"));
         let sources = vec![taiji_segment::traits::PlanSource {
@@ -8577,7 +8591,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003501".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9020,7 +9034,10 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::new(Duration::from_secs(2), false)));
+        let wopts = opts.worker_opts(
+            Arc::new(NetworkWait::new(Duration::from_secs(2), false)),
+            None,
+        );
         let rig = WorkerRig {
             gid: "8000000000003503".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9128,7 +9145,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003502".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9304,7 +9321,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003503".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9489,7 +9506,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003504".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),

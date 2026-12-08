@@ -921,6 +921,14 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
             Ok(())
         }),
     ),
+    OptionDecl::table_row(
+        "http-write-coalesce",
+        OptionFace::http_runtime(),
+        HttpTaskApply::Runtime(|o, v| {
+            o.write_coalesce = parse_bool_strict(v, "http-write-coalesce")?;
+            Ok(())
+        }),
+    ),
     // taiji extension (aria2 has no window option — a capability extension
     // + experiment window, declared difference): h2 flow-control adaptive
     // window growth (ping/BDP estimation). Default false = the static

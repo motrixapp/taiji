@@ -4,6 +4,17 @@ Per-module upstream anchors and reference essays for taiji-core.
 Code headers in the source files keep only a mechanism summary and point
 here.
 
+## Ownership across restart
+
+| Decision | Owner | Evidence used on restart |
+|---|---|---|
+| Has the engine accepted this GID? | The session actor admits the command through the store writer. | The pending media input or its protocol row, plus the retained request digest for media retries. |
+| May a restored driver run? | The actor enforces the persisted task intent and the current daemon's startup hold. | A host lists held GIDs, reconciles its own records, then authorizes eligible tasks with that session ID. |
+| Has an HTTP file been published? | The HTTP output owner records the filesystem transition. | The host reads `getHttpOutput` after reconnecting, including when it missed the notification. |
+| Has the user-visible completion happened? | The host commits the file references and completion occurrence together. | A completed host row absorbs a matching published receipt. Pending notifications are dispatched from the host's outbox. |
+
+These commits happen in separate processes. A host may die after publication, after recording completion, or before notification. Reconciliation can repeat each step using the same GID and the committed evidence. A notification prompts a read of that evidence. It cannot establish completion by itself.
+
 ## session/events.rs
 
 Sources: aria2 `RequestGroupMan.cc`, `WebSocketSessionMan.cc`,
@@ -1605,8 +1616,9 @@ reply and never an interruption of the other hot-changeable keys.
   resume commit the row before updating the queue or acknowledging the
   command. A failed write preserves the previous intent for retry. Bulk
   commands continue with the other tasks and report the first failure.
-  New media jobs acquire their first row during resolution. A restored
-  media job updates only its lifecycle columns, retaining its download facts.
+  New media jobs commit their input before resolution. A pause received before the first
+  media checkpoint is carried into that checkpoint. A restored media job updates only
+  its lifecycle columns, retaining its download facts.
 - Download, seed and synthesis pools carry one stop intent per activation.
   Removal wins over restart. A pause carries the session's pause epoch,
   so an unpause-all followed by a new pause honors the newer request at

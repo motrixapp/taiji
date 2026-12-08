@@ -257,6 +257,22 @@ HTTP tasks created via the CLI likewise appear in `tellActive`/`tellStatus`
 surface. See the `taiji http` section of user-manual (resume / concurrency
 guard / attach comparison semantics).
 
+## Durable admission and startup recovery
+
+With session storage enabled, a successful `taiji.addMedia(url, options, position?)` commits the input, initial task cookies, queue position and pause intent before returning its GID. A paused task can be recovered before its first network request. The first protocol checkpoint transfers ownership to HLS, DASH or HTTP. A direct file keeps its GID and cookies.
+
+To retry an ambiguous response, supply the same full 16-digit hexadecimal `options.gid` and repeat the same URL, options, cookies and position. While the receipt exists, an exact replay returns the original GID, including after restart or probe-token expiry. Different input for that GID fails. Removing the task or purging its terminal result retires the receipt. Omitting the GID creates a new task.
+
+Hosts starting Taiji with `MOTRIX_TAIJI_STARTUP_HOLD=1` can discover these methods in `taiji.getCapabilities().rpcExtensions`.
+
+| Method | Result and behavior |
+|---|---|
+| `taiji.listStartupTasks(afterGid?)` | Returns `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`. A page contains at most 256 held tasks in ascending GID order. Pass the returned exclusive cursor until it is null. |
+| `taiji.releaseStartupTasks(sessionId, gids)` | Validates up to 1,000 full GIDs before releasing eligible tasks. Paused tasks and torrents awaiting file selection stay held. Returns `"OK"` on success, including a repeated release. |
+| `taiji.discardStartupTask(sessionId, gid)` | Removes the still-held task and its persisted input. An absent or previously released task yields `"OK"`. |
+
+Both writes require an authenticated, held session. A session ID from an earlier daemon is rejected. A host should finish reading one session before issuing writes. Older builds expose the startup list and release operation through the `motrix-startup-tasks` and `motrix-release-startup` global options.
+
 ## taiji Extension Methods
 
 | Method | Description |

@@ -104,6 +104,7 @@ pub const RPC_METHODS: &[&str] = &[
     "taiji.getTorrentManifest",
     "taiji.getTorrentMetadata",
     "taiji.confirmTorrentSelection",
+    "taiji.getTorrentResult",
     "taiji.getHttpOutput",
     "taiji.finalizeHttp",
     "taiji.listStartupTasks",
@@ -513,6 +514,11 @@ pub const RPC_METHOD_INFO: &[RpcMethodDescriptor] = &[
     RpcMethodDescriptor {
         name: "taiji.confirmTorrentSelection",
         read_only: false,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.getTorrentResult",
+        read_only: true,
         kind: RpcMethodKind::Control,
     },
     RpcMethodDescriptor {

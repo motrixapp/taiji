@@ -89,21 +89,20 @@ impl SessionActor {
     /// loop of `pump_all` that admitted the task.
     async fn fail_activation(&mut self, gid: Gid, total_len: u64, note: Option<String>) {
         let entry = self.build_result_entry(gid, StatusKind::Error, total_len, 0, note.clone());
-        let (outcome, intent) = if let Some(intent) = self.queue.seeding_intent(gid) {
-            let outcome = self.queue.retire_seeding(gid, entry);
-            if matches!(outcome, RetireOutcome::Requeued { paused: true }) {
-                self.seed_parked.insert(gid);
-            }
-            (outcome, Some(intent))
-        } else {
-            let intent = self.queue.active_intent(gid);
-            (self.queue.retire_active(gid, entry), intent)
-        };
+        let seed = self.queue.contains_seeding(gid);
+        let intent = self
+            .queue
+            .seeding_intent(gid)
+            .or_else(|| self.queue.active_intent(gid));
+        let outcome = self.retire_entry(entry, false, false).await;
+        if seed && matches!(outcome, RetireOutcome::Requeued { paused: true }) {
+            self.seed_parked.insert(gid);
+        }
         if matches!(outcome, RetireOutcome::Result) {
             self.jobs.remove(&gid);
             self.seed_parked.remove(&gid);
         }
-        self.persist_after_end(gid, StatusKind::Error, note, intent, outcome, None)
+        self.persist_after_end(gid, StatusKind::Error, intent, outcome)
             .await;
         if !matches!(outcome, RetireOutcome::Result) {
             self.persist_queue_renumber().await;
@@ -1350,14 +1349,6 @@ impl SessionActor {
         // The magnet in-place upgrade event carries the upgrade product —
         // the row upgrades to a full torrent row (metadata BLOB / file rows
         // / identity); terminal dispatch rewrites on top.
-        let upgraded = match &outcome {
-            TaskOutcome::Magnet(MagnetEnd::Upgraded { meta, torrent, .. }) => {
-                Some((Arc::clone(meta), torrent.clone()))
-            }
-            // (The media DirectLink arm below matches by reference;
-            // the partial-move fix keeps `outcome` borrowable.)
-            _ => None,
-        };
         // Media DirectLink conversion (§4: a direct media file routes
         // to the existing HTTP family — zero new surface): rebuild a
         // Job::Http from the original addMedia payload (the cookies
@@ -1429,8 +1420,35 @@ impl SessionActor {
         if is_media && intent == Some(StopIntent::Remove) {
             self.remove_media_staging(gid).await;
         }
-        let outcome =
-            self.retire_and_fire(gid, status, total_len, completed, note.clone(), engine_code);
+        let upgraded = if let TaskOutcome::Magnet(MagnetEnd::Upgraded { meta, torrent, .. }) =
+            outcome
+            && intent != Some(StopIntent::Remove)
+        {
+            let (row, files) = self.upgraded_row(gid, meta, torrent);
+            if intent == Some(StopIntent::Running)
+                && matches!(status, StatusKind::Complete | StatusKind::Error)
+            {
+                self.rows.insert(gid.to_string(), (row, files));
+                true
+            } else {
+                self.persist_row(row, files).await;
+                false
+            }
+        } else {
+            false
+        };
+        let mut entry = self.build_result_entry(gid, status, total_len, completed, note.clone());
+        entry.error_engine = engine_code;
+        let outcome = self.retire_and_fire(entry, upgraded).await;
+        if outcome != RetireOutcome::Result
+            && http_mirror.as_ref().is_some_and(|mirror| {
+                http_task::HttpPersistConfig::from_json(&crate::lock(mirror).config_json)
+                    .publication
+                    .is_some()
+            })
+        {
+            self.queue.finalizing.insert(gid);
+        }
         if (is_http || is_media)
             && matches!(
                 outcome,
@@ -1441,8 +1459,7 @@ impl SessionActor {
             self.resume_after_driver_pause(gid).await;
         }
         if !is_http {
-            self.persist_after_end(gid, status, note, intent, outcome, upgraded)
-                .await;
+            self.persist_after_end(gid, status, intent, outcome).await;
         }
         // Terminal cookie close-out: the full
         // terminal set clears the task's unified-table cookie rows —
@@ -1714,7 +1731,7 @@ impl SessionActor {
             entry.status = StatusKind::Removed;
         }
         let retired_status = entry.status;
-        let requeued = self.queue.retire_seeding(gid, entry);
+        let requeued = self.retire_entry(entry, true, false).await;
         self.running.remove(&gid);
         match requeued {
             // Requeued to the front paused: payload retained; the
@@ -1733,13 +1750,6 @@ impl SessionActor {
             // reactivation is the correct next step).
             RetireOutcome::RequeuedUnpauseSuperseded => {}
             RetireOutcome::Result => {
-                if retired_status == StatusKind::Complete {
-                    self.metrics.note_task_completed();
-                }
-                fire_stop_family(hook.as_ref(), retired_status);
-                if let Some(kind) = stop_family_kind(retired_status) {
-                    self.publish(gid, kind);
-                }
                 self.jobs.remove(&gid);
                 self.seed_parked.remove(&gid);
             }
@@ -1748,7 +1758,7 @@ impl SessionActor {
         // → paused row; natural terminal → done/error result row). A
         // superseded pause lands the queued state instead (the restart
         // row face — never resurrect 'paused').
-        self.persist_after_end(gid, retired_status, note, intent, requeued, None)
+        self.persist_after_end(gid, retired_status, intent, requeued)
             .await;
         if !matches!(requeued, RetireOutcome::Result) {
             self.persist_queue_renumber().await;
@@ -1811,7 +1821,7 @@ impl SessionActor {
         }
         self.queue.insert_seeding(gid);
         self.activate(gid, None).await;
-        if !self.running.contains_key(&gid) && self.queue.remove_seeding(gid) {
+        if !self.running.contains_key(&gid) && self.queue.contains_seeding(gid) {
             // Defensive residual: the shared pipeline returned without a
             // running task and left the registry entry behind (every
             // failure arm of the torrent path lands through
@@ -1820,16 +1830,7 @@ impl SessionActor {
             // there). Record the error from the seed face so the task
             // neither leaks the registry nor vanishes silently.
             let entry = self.build_result_entry(gid, StatusKind::Error, 0, 0, None);
-            self.queue.record_result(entry);
-            self.persist_after_end(
-                gid,
-                StatusKind::Error,
-                None,
-                Some(StopIntent::Running),
-                RetireOutcome::Result,
-                None,
-            )
-            .await;
+            self.retire_entry(entry, false, false).await;
             self.jobs.remove(&gid);
             self.seed_parked.remove(&gid);
             warn!(target: "taiji::core::session", gid = %gid,
@@ -2066,39 +2067,17 @@ impl SessionActor {
     /// reads by `ORDER BY queue_pos`; without the rewrite the restore order
     /// would differ from the shutdown run order); `None` = terminal
     /// teardown, the row leaves the queue and key order is unchanged.
-    pub(super) fn retire_and_fire(
+    pub(super) async fn retire_and_fire(
         &mut self,
-        gid: Gid,
-        status: StatusKind,
-        total_len: u64,
-        completed: u64,
-        note: Option<String>,
-        error_engine: Option<super::super::view::EngineFailure>,
+        mut entry: DownloadResultEntry,
+        upgraded: bool,
     ) -> RetireOutcome {
-        self.queue.finalizing.remove(&gid);
+        let gid = entry.gid;
         let hook = self.running.get(&gid).and_then(|t| t.hook.clone());
-        let was_active = self.queue.contains_active(gid);
-        // Terminal display snapshot (files/bitfield/piece faces/bt dict)
-        // into the entry.
-        let mut entry = self.build_result_entry(gid, status, total_len, completed, note);
-        entry.error_engine = error_engine;
-        // Halt semantics (aria2 ProcessStoppedRequestGroup): a user-remove
-        // teardown always records Removed — natural terminal states
-        // (complete/seeding) are overridden by the removal (errorCode=31).
-        let entry = if self.queue.is_removing(gid) {
-            let mut e = entry;
-            e.status = StatusKind::Removed;
-            e
-        } else {
-            entry
-        };
-        // Terminal completion counting (only real terminals enter the
-        // DownloadResult table; the pause-requeue Some(_) branch does not —
-        // the same decision face as num_stopped_total).
-        let retired_status = entry.status;
-        // The requeue flag is handed to the caller (the stored-key renumber
-        // trigger; see the function docs).
-        let requeued = self.queue.retire_active(gid, entry);
+        if self.queue.is_removing(gid) {
+            entry.status = StatusKind::Removed;
+        }
+        let requeued = self.retire_entry(entry, true, upgraded).await;
         match requeued {
             // Requeued to the front: payload retained (pause/restart tasks
             // are not final).
@@ -2115,18 +2094,6 @@ impl SessionActor {
             // caller's flags face — see the call site).
             RetireOutcome::RequeuedUnpauseSuperseded => {}
             RetireOutcome::Result => {
-                if was_active {
-                    if retired_status == StatusKind::Complete {
-                        self.metrics.note_task_completed();
-                    }
-                    fire_stop_family(hook.as_ref(), retired_status);
-                    // Stop-family notices (the notice half of the
-                    // executeStopHook three branches, same mapping as the
-                    // hooks).
-                    if let Some(kind) = stop_family_kind(retired_status) {
-                        self.publish(gid, kind);
-                    }
-                }
                 self.jobs.remove(&gid);
             }
         }
@@ -2140,9 +2107,9 @@ impl SessionActor {
         warn!(target: "taiji::core::session", %gid, %message, "metadata upgrade failed");
         let intent = self.queue.active_intent(gid);
         let status = StatusKind::Error;
-        let landing = self.retire_and_fire(gid, status, total, 0, Some(message.clone()), None);
-        self.persist_after_end(gid, status, Some(message), intent, landing, None)
-            .await;
+        let entry = self.build_result_entry(gid, status, total, 0, Some(message));
+        let landing = self.retire_and_fire(entry, false).await;
+        self.persist_after_end(gid, status, intent, landing).await;
         self.pump_all().await;
     }
 
@@ -2885,6 +2852,7 @@ impl SessionActor {
                 hooks,
                 opts: http_opts,
                 restore: Some(row),
+                restore_needs_save: false,
                 mirror: None,
                 cookies: Vec::new(),
                 // Cookie injection seeds: structured direct pass /
@@ -3857,6 +3825,12 @@ impl SessionActor {
         // claims transferred at the previous finalize yield (an error row
         // has no claims; an idempotent no-op).
         http_task::release_output_claims(&gid.to_string(), &row.config_json);
+        if http_task::HttpPersistConfig::from_json(&row.config_json)
+            .publication
+            .is_some()
+        {
+            self.queue.finalizing.insert(gid);
+        }
         self.jobs.insert(
             gid,
             // The same sources the task was added with: the row's url
@@ -3871,6 +3845,7 @@ impl SessionActor {
                 opts: http_task::HttpTaskOpts::default()
                     .with_session_interface(self.global.interface),
                 restore: Some(row),
+                restore_needs_save: false,
                 mirror: None,
                 cookies: snap.cookies,
                 // Bootstrap rebuild = empty seeds: file sources are not
@@ -3917,7 +3892,8 @@ impl SessionActor {
                 Err(error) => {
                     warn!(target:"taiji::core::session",%gid,%error,"direct-link handoff failed; retaining media admission for retry");
                     self.queue.request_user_pause(gid);
-                    let _ = self.retire_and_fire(gid, StatusKind::Removed, 0, 0, None, None);
+                    let entry = self.build_result_entry(gid, StatusKind::Removed, 0, 0, None);
+                    self.retire_and_fire(entry, false).await;
                     if let Err(error) = self.set_reserved_paused(gid, true).await {
                         warn!(%gid,%error,"could not checkpoint paused handoff");
                     }
@@ -3940,6 +3916,7 @@ impl SessionActor {
                 hooks,
                 opts,
                 restore: Some(row),
+                restore_needs_save: false,
                 mirror: None,
                 cookies,
                 cookie_seed,
@@ -4098,14 +4075,8 @@ impl SessionActor {
         let Some(persist) = self.persist.clone() else {
             return Vec::new();
         };
-        let rows = match persist.load_ranked_media_tasks().await {
-            Ok(rows) => rows,
-            Err(e) => {
-                warn!(target: "taiji::core::session", %e,
-                    "startup media task load failed (treated as fresh set)");
-                return Vec::new();
-            }
-        };
+        let loaded = persist.recover_media().await;
+        let rows = self.startup_rows("media", loaded);
         // Staging GC: the liveness set = **every** row, any
         // state (a true orphan = a gid directory with no media_task
         // row at all). Terminal rows are not re-enqueued, but their
@@ -4226,6 +4197,17 @@ impl SessionActor {
     /// public entries are [`Self::remove`] (graceful) and
     /// [`Self::force_remove`] (immediate abort).
     async fn remove_inner(&mut self, gid: Gid, force: bool) -> Result<CommandReply, SessionError> {
+        if let Some(index) = self.pending_results.iter().position(|r| r.gid() == gid) {
+            if let Some(writer) = &self.persist {
+                writer
+                    .remove_task(&gid.to_string())
+                    .await
+                    .map_err(|e| SessionError::failed(e.to_string()))?;
+            }
+            self.pending_results.remove(index);
+            self.queue.startup_held.remove(&gid);
+            return Ok(CommandReply::Gid(gid));
+        }
         let location = self.queue.find(gid);
         if matches!(location, None | Some(Location::Result)) {
             return Err(SessionError::failed(format!(
@@ -4234,7 +4216,7 @@ impl SessionActor {
         }
         // The session owns admission and the writer owns ordering against
         // queued driver checkpoints. On failure the task can still be retried.
-        if !self.removal_pending(gid)
+        if !self.queue.removal_pending(gid)
             && let Some(writer) = &self.persist
         {
             writer

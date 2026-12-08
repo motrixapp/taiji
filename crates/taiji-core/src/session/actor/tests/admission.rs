@@ -199,3 +199,91 @@ async fn startup_authorization_pages_and_validates_a_batch_before_releasing() {
     drop(writer);
     ok(join.await, "close writer");
 }
+
+#[tokio::test]
+async fn partial_startup_recovers_siblings_and_refuses_host_reconciliation() {
+    let dir = ok(tempfile::tempdir(), "tempdir");
+    let db = dir.path().join("session.db");
+    let (writer, writer_join) = ok(PersistWriter::spawn(db.clone()).await, "writer");
+    let options = SessionOptions {
+        global: GlobalOptions {
+            dir: dir.path().into(),
+            motrix_startup_hold: true,
+            max_concurrent_downloads: 0,
+            ..Default::default()
+        },
+    };
+    let (session, actor) = SessionActor::spawn_with_persist(options.clone(), Some(writer.clone()));
+    let mut gids = Vec::new();
+    for uri in [
+        "http://127.0.0.1:1/example",
+        "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+        "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+    ] {
+        gids.push(gid_of(
+            &call(
+                &session,
+                SessionCommand::AddUri {
+                    uris: vec![uri.into()],
+                    options: BTreeMap::from([("pause".into(), "true".into())]),
+                    position: None,
+                },
+            )
+            .await,
+        ));
+    }
+    session.shutdown().await;
+    ok(actor.await, "first stop");
+    let conn = ok(rusqlite::Connection::open(&db), "inspect");
+    let damaged = gids[2].to_string();
+    ok(
+        conn.execute("UPDATE torrent SET name=x'ff' WHERE gid=?1", [&damaged]),
+        "damage one row",
+    );
+    assert!(writer.load_torrents_at_startup().await.is_err());
+    let (session, actor) = SessionActor::spawn_with_persist(options.clone(), Some(writer.clone()));
+    let restored: Vec<_> = waiting_views(&session)
+        .await
+        .into_iter()
+        .map(|t| t.gid)
+        .collect();
+    assert_eq!(restored, gids[..2]);
+    let CommandReply::SessionInfo { session_id } =
+        ok(call(&session, SessionCommand::GetSessionInfo).await, "info")
+    else {
+        panic!("session info")
+    };
+    for cmd in [
+        SessionCommand::ListStartupTasks { after: None },
+        SessionCommand::DiscardStartupTask {
+            session_id: session_id.clone(),
+            gid: gids[0].to_string(),
+        },
+        SessionCommand::ReleaseStartupTasks {
+            session_id,
+            gids: vec![gids[0].to_string()],
+        },
+    ] {
+        assert!(
+            matches!(call(&session,cmd).await, Err(SessionError::Failed{message}) if message.contains(&damaged))
+        );
+    }
+    session.shutdown().await;
+    ok(actor.await, "stop degraded");
+    ok(
+        conn.execute("UPDATE torrent SET name='repaired' WHERE gid=?1", [damaged]),
+        "repair",
+    );
+    let (session, actor) = SessionActor::spawn_with_persist(options, Some(writer.clone()));
+    let CommandReply::StartupTasks { tasks, .. } = ok(
+        call(&session, SessionCommand::ListStartupTasks { after: None }).await,
+        "restored",
+    ) else {
+        panic!("inventory")
+    };
+    assert_eq!(tasks.len(), 3);
+    session.shutdown().await;
+    ok(actor.await, "shutdown");
+    drop(writer);
+    ok(writer_join.await, "writer shutdown");
+}

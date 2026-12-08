@@ -12,56 +12,54 @@ use super::*;
 use crate::session::queue::RetireOutcome;
 
 impl SessionActor {
-    /// Persist the final queue disposition or terminal result. An explicit
-    /// removal has already committed and takes precedence over late metadata.
+    pub(super) fn upgraded_row(
+        &mut self,
+        gid: Gid,
+        meta: Arc<Metainfo>,
+        torrent: Vec<u8>,
+    ) -> (TorrentRow, Vec<TorrentFileRow>) {
+        let gid_hex = gid.to_string();
+        let cfg = self.job_config(&gid);
+        let mut row = super::super::persist::torrent_row(
+            &gid_hex,
+            TaskPhase::Queued,
+            self.row_seq(),
+            &derive_name(&meta.meta),
+            &cfg,
+        );
+        super::super::persist::fill_torrent_identity(&mut row, &meta, torrent);
+        let files = super::super::persist::file_rows_with_face(
+            &gid_hex,
+            &meta.meta.files,
+            cfg.selected_files.as_deref(),
+            cfg.file_priorities.as_deref(),
+        );
+        // Keep the mirror's existing row state (a pre-upgrade
+        // paused/queued state does not drift because of the upgrade).
+        if let Some((prev, _)) = self.rows.get(&gid_hex) {
+            row.state = prev.state.clone();
+        }
+        (row, files)
+    }
+
+    /// Terminal results have their own commit and delivery path. Remaining
+    /// transitions preserve the restart disposition on the existing row.
     pub(super) async fn persist_after_end(
         &mut self,
         gid: Gid,
         status: StatusKind,
-        note: Option<String>,
         intent: Option<StopIntent>,
         landing: RetireOutcome,
-        upgraded: Option<(Arc<Metainfo>, Vec<u8>)>,
     ) {
-        if intent == Some(StopIntent::Remove) {
-            // The remove command has already committed deletion.
+        if matches!(intent, None | Some(StopIntent::Remove)) {
             return;
         }
-        let gid_hex = gid.to_string();
-        if let Some((meta, torrent)) = upgraded {
-            let cfg = self.job_config(&gid);
-            let mut row = super::super::persist::torrent_row(
-                &gid_hex,
-                TaskPhase::Queued,
-                self.row_seq(),
-                &derive_name(&meta.meta),
-                &cfg,
-            );
-            super::super::persist::fill_torrent_identity(&mut row, &meta, torrent);
-            let files = super::super::persist::file_rows_with_face(
-                &gid_hex,
-                &meta.meta.files,
-                cfg.selected_files.as_deref(),
-                cfg.file_priorities.as_deref(),
-            );
-            // Keep the mirror's existing row state (a pre-upgrade
-            // paused/queued state does not drift because of the upgrade).
-            if let Some((prev, _)) = self.rows.get(&gid_hex) {
-                row.state = prev.state.clone();
-            }
-            self.persist_row(row, files).await;
-        }
-        if intent.is_none() {
-            return;
-        }
-
         let state = match landing {
             RetireOutcome::Requeued { paused: true } => TaskPhase::Paused,
             RetireOutcome::Requeued { paused: false }
             | RetireOutcome::RequeuedUnpauseSuperseded => TaskPhase::Queued,
             RetireOutcome::Result => match status {
-                StatusKind::Complete => TaskPhase::Done,
-                StatusKind::Error => TaskPhase::Error,
+                StatusKind::Complete | StatusKind::Error => return,
                 // Shutdown interruption (flagless Cancelled->Removed
                 // classification): unfinished task.
                 StatusKind::Removed | StatusKind::Active => TaskPhase::Queued,
@@ -80,29 +78,7 @@ impl SessionActor {
                 StatusKind::Checking => TaskPhase::Checking,
             },
         };
-        let Some((row, files)) = self.rows.get_mut(&gid_hex) else {
-            return;
-        };
-        row.state = state.as_v1_str().to_string();
-        if state == TaskPhase::Error {
-            row.error_msg = note;
-        }
-        let (row, files) = (row.clone(), files.clone());
-        if state.is_terminal() {
-            // Persist the DownloadResult = the torrent row's terminal
-            // form (the file set is not part of the result write face).
-            // Drop the mirror (task is terminal; restart does not
-            // rebuild it).
-            self.rows.remove(&gid_hex);
-            if let Some(p) = &self.persist {
-                if let Err(e) = p.insert_download_result(row).await {
-                    warn!(target: "taiji::core::session", gid = %gid_hex, %e,
-                        "download result persist failed");
-                }
-            }
-        } else {
-            self.persist_row(row, files).await;
-        }
+        self.persist_transition(gid, state).await;
     }
 
     // ---- persistence assembly / bootstrap / saveSession ----
@@ -412,15 +388,20 @@ impl SessionActor {
         }
     }
 
-    /// Persist an http_task row (single PersistWriter; failure only
-    /// warns — a lost row write converges on the driver's next
-    /// transition/snapshot rewrite).
-    pub(super) async fn persist_http_row(&self, row: &taiji_store::persist::HttpTaskRow) {
-        if let Some(p) = &self.persist {
-            if let Err(e) = p.upsert_http_task(row.clone()).await {
-                warn!(target: "taiji::core::session", gid = %row.gid, %e,
-                    "http task row persist failed");
-            }
+    /// A move may already have changed the filesystem when SQLite rejects the
+    /// matching row. Keep the current mirror eligible for an explicit save.
+    pub(super) async fn persist_http_move(
+        &mut self,
+        gid: Gid,
+        row: taiji_store::persist::HttpTaskRow,
+    ) {
+        let Some(writer) = &self.persist else { return };
+        let result = writer.upsert_http_task(row).await;
+        if let Some(Job::Http(job)) = self.jobs.get_mut(&gid) {
+            job.restore_needs_save = result.is_err();
+        }
+        if let Err(error) = result {
+            warn!(%gid, %error, "HTTP storage move checkpoint needs retry");
         }
     }
 

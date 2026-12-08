@@ -38,12 +38,6 @@ use super::task_phase::TaskPhase;
 pub(super) const TASK_COOKIE_COLS: &str =
     "gid, task_kind, name, domain, path, value, expires_utc, secure, host_only, creation_utc";
 
-/// The unified table's column list (shared by the sibling read faces
-/// that ride the http row reads).
-pub(super) fn task_cookie_cols() -> &'static str {
-    TASK_COOKIE_COLS
-}
-
 /// One swept terminal-residue group (the bootstrap alert face: one
 /// event per (gid, kind); `count` = cookie rows cleared — never the
 /// values).

@@ -7,6 +7,7 @@
 //! cookie **reads** that ride them, plus the paired delete.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::{Arc, Mutex};
 use tracing::warn;
 
 use crate::error::StoreError;
@@ -86,53 +87,114 @@ pub(super) fn upsert_http_task(
     conn: &mut Connection,
     row: &HttpTaskRow,
 ) -> Result<PersistOutcome, StoreError> {
-    let phase = super::validate_task_state(&row.state, TaskFamily::Http, "http_task")?;
-    let existing: Option<HttpTaskRow> = conn
-        .query_row(
-            &format!("SELECT {HTTP_TASK_READ_COLS} FROM http_task WHERE gid = ?1"),
-            params![row.gid],
-            read_http_task_row,
-        )
-        .optional()?;
-    // The stored value comes from a single-row SELECT with no word-set
-    // filter, so a hand-poisoned row is reachable here. Parse it: Ok ->
-    // classify by variant; Err -> warn (gid + the raw value) and keep
-    // the old contains=false reading — non-terminal, guard passes, the
-    // overwrite repairs the row. No silent else.
-    if let Some(cur) = existing.as_ref() {
-        let cur_terminal = match TaskPhase::parse_v1(&cur.state) {
-            Ok(p) => p.is_terminal(),
-            Err(_) => {
-                warn!(
-                    gid = %row.gid,
-                    raw_state = %cur.state,
-                    "http_task stored state is outside the unified vocabulary; the terminal \
-                     guard reads it as non-terminal and lets the upsert overwrite (poisoned-row \
-                     repair)"
-                );
-                false
-            }
-        };
-        if cur_terminal && !phase.is_terminal() {
-            return Ok(PersistOutcome::SkippedUnchanged);
-        }
-    }
-    let same = match existing.as_ref() {
-        Some(cur) => {
-            let mut next = row.clone();
-            next.created_at = cur.created_at;
-            next.updated_at = cur.updated_at;
-            cur == &next
-        }
-        None => false,
-    };
-    if same {
+    if matches!(http_row_change(conn, row)?, RowChange::Unchanged) {
         return Ok(PersistOutcome::SkippedUnchanged);
     }
     let tx = conn.transaction()?;
     write_http_row(&tx, row)?;
     tx.commit()?;
     Ok(PersistOutcome::Written)
+}
+
+enum RowChange {
+    Missing,
+    Changed,
+    Unchanged,
+}
+
+fn http_row_change(conn: &Connection, row: &HttpTaskRow) -> Result<RowChange, StoreError> {
+    let phase = super::validate_task_state(&row.state, TaskFamily::Http, "http_task")?;
+    let existing: Option<HttpTaskRow> = conn
+        .prepare_cached(&format!(
+            "SELECT {HTTP_TASK_READ_COLS} FROM http_task WHERE gid = ?1"
+        ))?
+        .query_row(params![row.gid], read_http_task_row)
+        .optional()?;
+    // The stored value comes from a single-row SELECT with no word-set
+    // filter, so a hand-poisoned row is reachable here. Parse it: Ok ->
+    // classify by variant; Err -> warn (gid + the raw value) and keep
+    // the old contains=false reading — non-terminal, guard passes, the
+    // overwrite repairs the row. No silent else.
+    let Some(mut stored) = existing else {
+        return Ok(RowChange::Missing);
+    };
+    let cur_terminal = match TaskPhase::parse_v1(&stored.state) {
+        Ok(p) => p.is_terminal(),
+        Err(_) => {
+            warn!(target: "taiji::store::persist", gid = %row.gid, raw_state = %stored.state,
+                "replacing an invalid HTTP task phase");
+            false
+        }
+    };
+    stored.created_at = row.created_at;
+    stored.updated_at = row.updated_at;
+    if (cur_terminal && !phase.is_terminal()) || stored == *row {
+        Ok(RowChange::Unchanged)
+    } else {
+        Ok(RowChange::Changed)
+    }
+}
+
+/// A bounded set of session snapshots. Retiring a task invalidates previously
+/// submitted writes for that activation, including writes in a save batch.
+pub struct HttpSaveBatch(Vec<ScopedMirror>);
+
+struct ScopedMirror {
+    gid: String,
+    mirror: Arc<Mutex<HttpTaskRow>>,
+    scope: Option<Arc<super::task_writes::TaskWrites>>,
+}
+
+impl HttpSaveBatch {
+    pub(super) fn new(
+        mirrors: &[Arc<Mutex<HttpTaskRow>>],
+        sender: &super::task_writes::Sender,
+    ) -> Self {
+        Self(
+            mirrors
+                .iter()
+                .map(|mirror| {
+                    let gid = crate::lock(mirror).gid.clone();
+                    ScopedMirror {
+                        scope: sender.scope(&gid),
+                        gid,
+                        mirror: mirror.clone(),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn flush(self, conn: &mut Connection) -> Result<(), StoreError> {
+        let tx = conn.transaction()?;
+        for saved in self.0 {
+            if saved.scope.as_ref().is_some_and(|task| task.retired()) {
+                return Err(StoreError::TaskWriterRetired);
+            }
+            // A queued save must not freeze the row at enqueue time and later
+            // overwrite progress that the driver already published to its mirror.
+            // Release the lock before doing any SQLite I/O.
+            let row = crate::lock(&saved.mirror).clone();
+            if row.gid != saved.gid {
+                return Err(StoreError::Internal(
+                    "HTTP mirror GID changed during save".into(),
+                ));
+            }
+            match http_row_change(&tx, &row)? {
+                RowChange::Changed => write_http_row(&tx, &row)?,
+                RowChange::Unchanged => {}
+                // A delayed checkpoint never admits a task removed in the meantime.
+                RowChange::Missing => {
+                    return Err(StoreError::Internal(format!(
+                        "cannot checkpoint missing HTTP task {}",
+                        row.gid
+                    )));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 pub(super) fn write_http_row(conn: &Connection, row: &HttpTaskRow) -> Result<(), StoreError> {
@@ -196,64 +258,65 @@ pub(super) fn write_http_row(conn: &Connection, row: &HttpTaskRow) -> Result<(),
 /// purged/removed (matching the torrent recovery policy); their
 /// cookies were already cleared at the terminal
 /// ([`super::write_cookie::clear_task_cookies`]).
+#[cfg(test)]
 pub(super) fn load_http_tasks_at_startup(
     conn: &Connection,
 ) -> Result<Vec<HttpTaskSnapshot>, StoreError> {
-    let active_states = TaskPhase::active_words(TaskFamily::Http);
-    let placeholders = active_states
+    recover_http(conn)?.complete()
+}
+
+pub(super) fn recover_http(
+    conn: &Connection,
+) -> Result<super::StartupRows<HttpTaskSnapshot>, StoreError> {
+    let terminal_states = TaskPhase::terminal_words();
+    let placeholders = terminal_states
         .iter()
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "SELECT {HTTP_TASK_READ_COLS} FROM http_task
-         WHERE state IN ({placeholders})
+         WHERE state NOT IN ({placeholders})
          ORDER BY queue_pos, created_at, gid"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(active_states.iter()),
-        read_http_task_row,
+    let tasks = super::StartupRows::read(
+        stmt.query(rusqlite::params_from_iter(&terminal_states))?,
+        |r| {
+            let row = read_http_task_row(r)?;
+            super::validate_task_state(&row.state, TaskFamily::Http, "http_task")?;
+            Ok(row)
+        },
     )?;
-    let rows: Vec<HttpTaskRow> = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(StoreError::from)?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
+    let mut errors = tasks.errors;
+    let mut by_gid = std::collections::HashMap::<String, Vec<_>>::new();
+    if !tasks.rows.is_empty() {
+        // The subquery keeps the number of SQL parameters independent of the queue length.
+        let sql = format!(
+            "SELECT {cols} FROM task_cookie WHERE gid IN
+             (SELECT gid FROM http_task WHERE state NOT IN ({placeholders})) ORDER BY gid, name, domain, path",
+            cols = super::write_cookie::TASK_COOKIE_COLS,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let cookies = super::StartupRows::read(
+            stmt.query(rusqlite::params_from_iter(&terminal_states))?,
+            |r| Ok(super::write_cookie::read_cookie_row_of(r)?),
+        )?;
+        errors.extend(cookies.errors);
+        for cookie in cookies.rows {
+            by_gid.entry(cookie.gid.clone()).or_default().push(cookie);
+        }
     }
-    // Cookie sets fetched in one query and grouped by gid (IN arity =
-    // active row count, bounded at startup); the sort key matches the
-    // primary-key order (name, domain, path) — replay determinism.
-    let gids: Vec<&str> = rows.iter().map(|r| r.gid.as_str()).collect();
-    let in_clause = gids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-    let cookie_sql = format!(
-        "SELECT {cols} FROM task_cookie WHERE gid IN ({in_clause})
-         ORDER BY gid, name, domain, path",
-        cols = super::write_cookie::task_cookie_cols()
-    );
-    let mut stmt = conn.prepare(&cookie_sql)?;
-    let mut by_gid: std::collections::HashMap<String, Vec<super::rows::TaskCookieRow>> =
-        std::collections::HashMap::new();
-    let mapped = stmt.query_map(rusqlite::params_from_iter(gids.iter()), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            super::write_cookie::read_cookie_row_of(r)?,
-        ))
-    })?;
-    for row in mapped {
-        let (gid, cookie) = row.map_err(StoreError::from)?;
-        by_gid.entry(gid).or_default().push(cookie);
-    }
-    Ok(rows
+    let rows = tasks
+        .rows
         .into_iter()
+        .filter(|r| !errors.contains_key(&r.gid))
         .map(|row| {
-            let gid = row.gid.clone();
-            let mut cookies = by_gid.remove(&gid).unwrap_or_default();
-            cookies
-                .sort_by(|a, b| (&a.name, &a.domain, &a.path).cmp(&(&b.name, &b.domain, &b.path)));
+            let cookies = by_gid.remove(&row.gid).unwrap_or_default();
             HttpTaskSnapshot { row, cookies }
         })
-        .collect())
+        .collect();
+    Ok(super::StartupRows { rows, errors })
 }
 
 /// Delete one http_task row (remove face): the **paired delete**

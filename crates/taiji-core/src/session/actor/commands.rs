@@ -477,16 +477,9 @@ impl SessionActor {
                 let _ = reply.send(Ok(CommandReply::Accepted));
             }
             C::RemoveDownloadResult { gid: raw } => {
-                let resolved = self.resolve_gid(&raw).or_else(|error| {
-                    if raw.len() == 16 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                        if let Ok(value) = u64::from_str_radix(&raw, 16) {
-                            if value != 0 {
-                                return Ok(Gid::from_u64(value));
-                            }
-                        }
-                    }
-                    Err(error)
-                });
+                let resolved = self
+                    .resolve_gid(&raw)
+                    .or_else(|error| Gid::from_full_hex(&raw).ok_or(error));
                 let result = match resolved {
                     Ok(gid) => self.remove_durable_result(gid).await,
                     Err(error) => Err(error),
@@ -537,6 +530,9 @@ impl SessionActor {
                 };
                 let _ = reply.send(r);
                 self.pump_all().await;
+            }
+            C::GetTorrentResult { gid } => {
+                let _ = reply.send(self.torrent_result(&gid).await);
             }
             C::GetHttpOutput { gid } => {
                 let _ = reply.send(self.get_http_output(&gid).await);
@@ -1836,7 +1832,12 @@ impl SessionActor {
     /// uniquely expanded over active ∪ waiting ∪ results; error texts
     /// are direct translations quoting the original input string.
     pub(super) fn resolve_gid(&self, raw: &str) -> Result<Gid, SessionError> {
-        let known = self.queue.known_gids();
+        let mut known = self.queue.known_gids();
+        known.extend(
+            self.pending_results
+                .iter()
+                .map(terminal::PendingResult::gid),
+        );
         match expand_unique(raw, &known) {
             Ok(gid) => Ok(gid),
             Err(GidResolveError::Invalid) => {
@@ -1858,6 +1859,11 @@ impl SessionActor {
     /// missing).
     pub(super) async fn tell_status(&mut self, raw: &str) -> Result<CommandReply, SessionError> {
         let gid = self.resolve_gid(raw)?;
+        if self.pending_results.iter().any(|r| r.gid() == gid) {
+            return Err(SessionError::failed(format!(
+                "GID#{gid} terminal result is awaiting storage"
+            )));
+        }
         let view = match self.queue.find(gid) {
             Some(Location::Active) => self.live_status_view(gid).await,
             // In-recheck: active-semantics projection + check progress

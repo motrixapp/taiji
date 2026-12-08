@@ -58,6 +58,7 @@ pub use runner::PersistWriter;
 // write/read faces consume; see the task_phase module doc for the
 // landing rationale.
 pub use task_phase::{TaskFamily, TaskPhase, TaskPhaseError};
+pub type TorrentOutcome = (TaskPhase, Option<String>);
 // The unified task_cookie faces: the sweep report
 // types ride the public face (the bootstrap alert/log consumers).
 pub use write_cookie::{TaskCookieSweepEntry, TaskCookieSweepReport};
@@ -70,8 +71,10 @@ mod job;
 mod observer;
 mod rows;
 mod runner;
+mod startup;
 mod task_phase;
 mod task_writes;
+pub use startup::StartupRows;
 mod write_cookie;
 mod write_dht;
 mod write_http;

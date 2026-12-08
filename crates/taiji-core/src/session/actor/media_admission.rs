@@ -142,13 +142,8 @@ impl SessionActor {
         let Some(writer) = &self.persist else {
             return vec![];
         };
-        let rows = match writer.load_pending_media().await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error,"cannot load pending media admissions");
-                return vec![];
-            }
-        };
+        let loaded = writer.recover_pending_media().await;
+        let rows = self.startup_rows("pending media", loaded);
         let mut reserved = Vec::with_capacity(rows.len());
         for row in rows {
             let Ok(raw) = u64::from_str_radix(&row.gid, 16) else {
@@ -159,7 +154,7 @@ impl SessionActor {
             let input: PendingInput = match serde_json::from_str(&row.pending_json) {
                 Ok(input) => input,
                 Err(error) => {
-                    tracing::warn!(%gid,%error,"invalid pending media input");
+                    self.startup_problem(&format!("pending media GID#{gid}"), error);
                     continue;
                 }
             };

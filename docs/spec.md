@@ -393,6 +393,8 @@ WAL replay + bitmap-trust rules + recheck of pieces that were in flight.
 The recheck path always requeues the task, even when the progress row
 cannot be read (the write-back is skipped, the row state advances).
 
+A startup inventory is authoritative only after all task families are read. A row decoding failure isolates the affected GID and prevents host reconciliation. BT terminal events follow the commit of the terminal row, which remains queryable by full GID until removed or purged.
+
 ### 5.5 Migration import
 
 `taiji import` reads the legacy fork database and `.aria2` control files

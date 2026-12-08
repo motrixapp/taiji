@@ -14,6 +14,8 @@ Reordering a waiting queue commits just the affected position columns through th
 
 `python3 scripts/bench_queue_reorder.py BASELINE_BINARY CANDIDATE_BINARY` measures end-to-end RPC latency on freshly created SQLite queues of 64 and 256 paused HTTP tasks. Each sample moves the last task to the front. The comparison alternates binaries, excludes warmup calls and verifies the resulting order.
 
+Startup scans report task decoding errors by GID. A failed scan is distinct from an empty table. The strict bulk readers used for import still return an error when a row is unreadable. The session recovers healthy rows and refuses host reconciliation on an incomplete inventory.
+
 ## merkle.rs
 
 Rules quoted from BEP52 (bittorrent.org `beps/bep_0052.rst`) and its

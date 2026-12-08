@@ -372,6 +372,7 @@ const PROMISED_TAIJI_EXTENSION_METHODS: &[&str] = &[
     "taiji.getTorrentManifest",
     "taiji.getTorrentMetadata",
     "taiji.confirmTorrentSelection",
+    "taiji.getTorrentResult",
     "taiji.getHttpOutput",
     "taiji.finalizeHttp",
     "taiji.listStartupTasks",

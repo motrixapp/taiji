@@ -119,18 +119,14 @@ pub(super) async fn store(
 pub(super) async fn adopt_pending_renames(
     persist: &PersistHandle,
     active: &[HttpTaskSnapshot],
-) -> Vec<String> {
-    let rows = match persist.load_http_pending_rename_rows().await {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(target: "taiji::core::session", %error,
-                "startup read of pending-rename rows failed (rows left as they are)");
-            return Vec::new();
-        }
+) -> Result<taiji_store::persist::writer::StartupRows<String>, taiji_store::error::StoreError> {
+    let rows = persist.load_http_pending_rename_rows().await?;
+    let mut adopted = taiji_store::persist::writer::StartupRows {
+        rows: Vec::new(),
+        errors: Default::default(),
     };
-    // Nothing to adopt: no path is resolved, no file is looked at.
     if rows.is_empty() {
-        return Vec::new();
+        return Ok(adopted);
     }
     let mut taken: Vec<OutputPaths> = Vec::new();
     for snap in active {
@@ -152,7 +148,6 @@ pub(super) async fn adopt_pending_renames(
             }
         }
     }
-    let mut adopted = Vec::new();
     for row in rows {
         let Some(record) = legacy_record(&row, &taken).await else {
             continue;
@@ -176,19 +171,18 @@ pub(super) async fn adopt_pending_renames(
                 tracing::info!(target: "taiji::core::session", gid = %gid,
                     "pre-publication pending-rename row adopted (finalizing)");
                 taken.push(adopted_paths);
-                adopted.push(gid);
+                adopted.rows.push(gid);
             }
             Ok(_) => {
                 tracing::warn!(target: "taiji::core::session", gid = %gid,
                     "pending-rename row is no longer terminal; left as it is");
             }
             Err(error) => {
-                tracing::warn!(target: "taiji::core::session", gid = %gid, %error,
-                    "pending-rename row adoption write failed; retried at the next start");
+                adopted.errors.insert(gid, error);
             }
         }
     }
-    adopted
+    Ok(adopted)
 }
 
 /// The two paths a publication touches, each next to the key it is

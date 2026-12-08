@@ -85,6 +85,13 @@ impl Sender {
         }
     }
 
+    pub(super) fn scope(&self, gid: &str) -> Option<Arc<TaskWrites>> {
+        match &self.task {
+            Some(task) if task.gid == gid => Some(Arc::clone(task)),
+            _ => crate::lock(&self.registry).get(gid).and_then(Weak::upgrade),
+        }
+    }
+
     pub(super) fn send(
         &self,
         job: PersistJob,
@@ -101,10 +108,7 @@ impl Sender {
             }
             _ => None,
         };
-        let task = gid.and_then(|gid| match &self.task {
-            Some(task) if task.gid == *gid => Some(Arc::clone(task)),
-            _ => crate::lock(&self.registry).get(gid).and_then(Weak::upgrade),
-        });
+        let task = gid.and_then(|gid| self.scope(gid));
         async move {
             let slot = self
                 .tx

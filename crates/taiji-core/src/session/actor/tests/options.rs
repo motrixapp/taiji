@@ -908,6 +908,7 @@ fn get_option_echo_keys_are_fully_declared() {
         hooks: Arc::new(hooks()),
         opts: http_task::HttpTaskOpts::default(),
         restore: None,
+        restore_needs_save: false,
         mirror: None,
         cookies: Vec::new(),
         cookie_seed: Vec::new(),

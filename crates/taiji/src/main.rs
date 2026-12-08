@@ -2581,15 +2581,15 @@ async fn run(cli: Cli) -> i32 {
                 // faces that are absent in this form — disclosed
                 // explicitly.
                 warn_bare_run_only_flags(&cli, "URL positional");
-                http::delegate_positional(
+                let args = http::args_from_positional(
                     url,
                     cli.dir.clone(),
                     cli.summary_interval,
                     cli.ca_certificate.clone(),
                     cli.load_cookies.as_ref().map(|p| p.display().to_string()),
-                    interface,
-                )
-                .await
+                    cli.sqlite3_db_path.clone(),
+                );
+                http::run(args, interface).await
             }
             PositionalInput::MagnetUri(uri) => {
                 warn_bare_run_only_flags(&cli, "magnet one-shot");

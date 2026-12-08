@@ -13,6 +13,10 @@
 use super::*;
 use crate::session::queue::RetireOutcome;
 
+fn save_error(error: taiji_store::error::StoreError) -> SessionError {
+    SessionError::failed(format!("saveSession persist failed: {error}"))
+}
+
 fn requeued_paused(outcome: RetireOutcome) -> Option<bool> {
     match outcome {
         RetireOutcome::Requeued { paused } => Some(paused),
@@ -83,33 +87,8 @@ impl SessionActor {
                      startup retries — idempotent)");
             }
         }
-        // row_seq seeding (one monotonic key across restarts): continue
-        // from the global upper bound of in-store `queue_pos` (MAX over
-        // the torrent table in all states + the http_task table;
-        // final-state row keys are counted). Without this seed, row_seq
-        // restarts at 1 each process: changePosition renumbering ->
-        // restart -> a newly added task's key is always smaller than
-        // every renumbered recovery key, so on the second restart the
-        // new task deterministically sorts to the queue head (recovery
-        // order != last run's queue order, which breaks the stable-key
-        // premise of the key-ordered reserved sequencing below). On
-        // read failure, skip the seed (same as the old per-process
-        // recount — an honest degradation, not a fake monotonicity).
-        match persist.load_max_queue_pos().await {
-            Ok(seed) => self.row_seq = self.row_seq.max(seed),
-            Err(e) => {
-                warn!(target: "taiji::core::session", %e,
-                    "startup queue_pos seed read failed (row_seq continues unseeded)");
-            }
-        }
-        let snaps = match persist.load_torrents_at_startup().await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "taiji::core::session", %e,
-                    "startup torrent load failed (treated as fresh session)");
-                return;
-            }
-        };
+        let loaded = persist.recover_torrents().await;
+        let snaps = self.startup_rows("torrent", loaded);
         // Enqueue bookkeeping merged across task families (recovery
         // queue order stays ordered across families): the torrent/http
         // read faces each order by queue_pos, cross-family keys come
@@ -510,8 +489,9 @@ impl SessionActor {
                     err_row.state = TaskPhase::Error.as_v1_str().to_string();
                     err_row.error_msg = Some(reason);
                     if let Err(e) = persist.insert_download_result(err_row).await {
-                        warn!(target: "taiji::core::session", gid = %gid_hex, %e,
-                            "error result persist failed");
+                        self.startup_problem(&gid_hex, e);
+                    } else {
+                        self.queue.startup_held.remove(&gid);
                     }
                     continue;
                 }
@@ -566,26 +546,22 @@ impl SessionActor {
         let Some(persist) = self.persist.clone() else {
             return Vec::new();
         };
-        let mut snaps = match persist.load_http_tasks_at_startup().await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(target: "taiji::core::session", %e,
-                    "startup http task load failed (treated as fresh set)");
-                return Vec::new();
-            }
-        };
+        let loaded = persist.recover_http().await;
+        let paths_complete = loaded.as_ref().is_ok_and(|batch| batch.errors.is_empty());
+        let mut snaps = self.startup_rows("HTTP", loaded);
         // A pending rename stored in the pre-publication shape is a
         // `done` row, outside the active set. Such rows are adopted after
         // the read (the adoption checks its output paths against the
         // active tasks it just loaded) and read back one by one: from
         // here on they are pending publications like any other.
-        for gid in super::http_publication::adopt_pending_renames(&persist, &snaps).await {
-            match persist.load_http_task(&gid).await {
-                Ok(Some(snap)) => snaps.push(snap),
-                Ok(None) => warn!(target: "taiji::core::session", %gid,
-                    "adopted pending-rename row is gone before its restore read"),
-                Err(e) => warn!(target: "taiji::core::session", %gid, %e,
-                    "adopted pending-rename row could not be read back; retried at the next start"),
+        if paths_complete {
+            let adopted = super::http_publication::adopt_pending_renames(&persist, &snaps).await;
+            for gid in self.startup_rows("pending HTTP publication", adopted) {
+                match persist.load_http_task(&gid).await {
+                    Ok(Some(snap)) => snaps.push(snap),
+                    Ok(None) => self.startup_problem(&gid, "adopted HTTP publication is missing"),
+                    Err(error) => self.startup_problem(&gid, error),
+                }
             }
         }
         // The startup read order (queue_pos, created_at, gid), kept whole
@@ -630,7 +606,13 @@ impl SessionActor {
             // moveStorage crash close-out (the torrent face's
             // twin): redo the journaled move idempotently and commit
             // the corrected dir before the Job rebuild reads it.
-            self.close_out_http_move(&gid_hex, &mut row).await;
+            let restore_needs_save =
+                if let Err(error) = self.close_out_http_move(&gid_hex, &mut row).await {
+                    self.startup_problem(&gid_hex, error);
+                    true
+                } else {
+                    false
+                };
             let queue_pos = row.queue_pos;
             // Concurrency-intent face replay: the split/cap effective
             // values frozen into the row at creation override the
@@ -643,9 +625,11 @@ impl SessionActor {
             // not recorded is not fabricated — honest degradation).
             let mut opts =
                 http_task::HttpTaskOpts::default().with_session_interface(self.global.interface);
-            if let Some(face) =
-                http_task::HttpPersistConfig::from_json(&row.config_json).concurrency
-            {
+            let config = http_task::HttpPersistConfig::from_json(&row.config_json);
+            if config.publication.is_some() {
+                self.queue.finalizing.insert(gid);
+            }
+            if let Some(face) = config.concurrency {
                 face.apply_to(&mut opts);
             }
             self.jobs.insert(
@@ -669,6 +653,7 @@ impl SessionActor {
                     // row above.
                     opts,
                     restore: Some(row),
+                    restore_needs_save,
                     mirror: None,
                     // Restore replay: the task's cookie set rides with
                     // the snapshot into the Job.
@@ -768,36 +753,40 @@ impl SessionActor {
                 "saveSession: session storage is not enabled",
             ));
         };
+        // A successful explicit save also commits outstanding BT results.
+        for _ in 0..self.pending_results.len() {
+            self.retry_bt_result().await;
+        }
         // 1) Full task-row flush.
         let rows: Vec<(TorrentRow, Vec<TorrentFileRow>)> = self.rows.values().cloned().collect();
         for (row, files) in rows {
             persist
                 .upsert_torrent(row, files)
                 .await
-                .map_err(|e| SessionError::failed(format!("saveSession persist failed: {e}")))?;
+                .map_err(save_error)?;
         }
-        // 1b) HTTP task-row mirror flush (active/waiting task mirrors =
-        // the current row truth; the driver may still advance after the
-        // snapshot — its debounced write then overwrites, losslessly).
-        for (gid, job) in &self.jobs {
-            if self.removal_pending(*gid) {
+        let mut mirrors = Vec::new();
+        for (gid, job) in &mut self.jobs {
+            let Job::Http(job) = job else { continue };
+            if self.queue.removal_pending(*gid) {
                 continue;
             }
-            if let Job::Http(hj) = job {
-                let row = match &hj.mirror {
-                    Some(m) => crate::lock(m).clone(),
-                    // Not-yet-activated task = the row registered at
-                    // add time (held by restore).
-                    None => match &hj.restore {
-                        Some(r) => r.clone(),
-                        None => continue,
-                    },
-                };
-                persist.upsert_http_task(row).await.map_err(|e| {
-                    SessionError::failed(format!("saveSession persist failed: {e}"))
-                })?;
+            if let Some(mirror) = &job.mirror {
+                mirrors.push(Arc::clone(mirror));
+            } else if job.restore_needs_save
+                && let Some(row) = &job.restore
+            {
+                persist
+                    .upsert_http_task(row.clone())
+                    .await
+                    .map_err(save_error)?;
+                job.restore_needs_save = false;
             }
         }
+        persist
+            .save_http_mirrors(&mirrors, self.global.save_session.is_none())
+            .await
+            .map_err(save_error)?;
         // 2) Text export (--save-session).
         if let Some(path) = self.global.save_session.clone() {
             let text = serialize_export(&self.export_entries());
@@ -837,12 +826,17 @@ impl SessionActor {
                     )));
                 }
             }
+            // Text export must complete before its final WAL checkpoint.
+            persist
+                .checkpoint()
+                .await
+                .map_err(|e| SessionError::failed(format!("saveSession checkpoint failed: {e}")))?;
         }
-        // 3) Disk barrier + WAL checkpoint.
-        persist
-            .checkpoint()
-            .await
-            .map_err(|e| SessionError::failed(format!("saveSession checkpoint failed: {e}")))?;
+        if !self.pending_results.is_empty() {
+            return Err(SessionError::failed(
+                "saveSession: BT terminal results still await storage",
+            ));
+        }
         Ok(())
     }
 
@@ -853,7 +847,7 @@ impl SessionActor {
     pub(super) fn export_entries(&self) -> Vec<SessionExportEntry> {
         let mut out = Vec::new();
         for (gid, job) in &self.jobs {
-            if self.removal_pending(*gid) {
+            if self.queue.removal_pending(*gid) {
                 continue;
             }
             let (uri, metadata_style) = match job {
@@ -938,7 +932,7 @@ impl SessionActor {
             }
             match tokio::time::timeout_at(deadline, self.event_rx.recv()).await {
                 Ok(Some(TaskNotice::Ended { gid, mut outcome })) => {
-                    if self.removal_pending(gid)
+                    if self.queue.removal_pending(gid)
                         || (matches!(self.jobs.get(&gid), Some(Job::Http(_) | Job::Media(_)))
                             && !matches!(
                                 outcome,
@@ -989,9 +983,9 @@ impl SessionActor {
                     // shutdown sweep no longer exists, and the startup
                     // GC is only the crash backstop.
                     self.shutdown_cookie_closeout(gid, status).await;
-                    let requeued = self.retire_and_fire(gid, status, total, completed, None, None);
-                    self.persist_after_end(gid, status, None, intent, requeued, None)
-                        .await;
+                    let entry = self.build_result_entry(gid, status, total, completed, None);
+                    let requeued = self.retire_and_fire(entry, false).await;
+                    self.persist_after_end(gid, status, intent, requeued).await;
                     // Finalizations with a pause/restart suspended
                     // inside the shutdown window also re-enter at the
                     // queue head — the key rewrite shares the same
@@ -1023,7 +1017,7 @@ impl SessionActor {
         // event_rx (the actor main loop has exited).
         let remaining: Vec<Gid> = self.running.keys().copied().collect();
         for gid in remaining {
-            if self.removal_pending(gid) {
+            if self.queue.removal_pending(gid) {
                 // A driver may still own the output at the deadline. Use the
                 // normal forced removal, including its publication barrier.
                 if let Err(error) = self.force_remove(gid).await {
@@ -1052,9 +1046,9 @@ impl SessionActor {
             let outcome = TaskOutcome::Engine(EngineEnd::Cancelled);
             let (status, completed, _) = ended_classification(&outcome, total);
             let intent = self.queue.active_intent(gid);
-            let requeued = self.retire_and_fire(gid, status, total, completed, None, None);
-            self.persist_after_end(gid, status, None, intent, requeued, None)
-                .await;
+            let entry = self.build_result_entry(gid, status, total, completed, None);
+            let requeued = self.retire_and_fire(entry, false).await;
+            self.persist_after_end(gid, status, intent, requeued).await;
             // The shutdown fallback arm ties in on the same face; see
             // the Ended branch above.
             self.begin_deferred_recheck(gid, requeued_paused(requeued))
@@ -1102,12 +1096,6 @@ impl SessionActor {
             num_stopped_total = self.queue.num_stopped_total(),
             total_ms = shutdown_started.elapsed().as_millis() as u64,
             "session actor exited");
-    }
-
-    pub(super) fn removal_pending(&self, gid: Gid) -> bool {
-        self.queue.active_intent(gid) == Some(StopIntent::Remove)
-            || self.queue.seeding_intent(gid) == Some(StopIntent::Remove)
-            || self.queue.synthesis_intent(gid) == Some(StopIntent::Remove)
     }
 
     /// Seed-pool shutdown bookkeeping (§4.1.4 — the

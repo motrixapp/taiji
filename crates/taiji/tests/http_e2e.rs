@@ -1659,11 +1659,12 @@ fn positional_url_downloads_via_http_pipeline() {
     // Top-level form: positional URL + --dir (no http subcommand).
     let out = ok(
         Command::new(env!("CARGO_BIN_EXE_taiji"))
+            .current_dir(&root)
             .arg(&url)
             .arg("--dir")
             .arg(dl.display().to_string())
             .arg("--sqlite3-db-path")
-            .arg(root.join("taiji.sqlite3").display().to_string())
+            .arg(root.join("requested.sqlite3").display().to_string())
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1675,6 +1676,11 @@ fn positional_url_downloads_via_http_pipeline() {
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(root.join("requested.sqlite3").is_file(), "{combined}");
+    assert!(
+        !root.join("taiji.sqlite3").exists(),
+        "unexpected default database"
     );
     assert_eq!(
         code, 0,

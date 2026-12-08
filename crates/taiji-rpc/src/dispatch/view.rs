@@ -101,6 +101,10 @@ pub(crate) fn encode_reply(reply: CommandReply) -> Result<Value, CommandReply> {
         } => Ok(
             json!({ "data": crate::base64::encode(&data), "awaitingSelection": awaiting_selection, "manifest": super::manifest::encode(*manifest) }),
         ),
+        CommandReply::TorrentResult { gid, status, error_message } => Ok(status.map_or(
+            serde_json::Value::Null, |status| json!({ "gid": gid.to_string(),
+                "status": crate::aria2::status::status_word(status), "errorMessage": error_message })
+        )),
         CommandReply::HttpOutput(output) => {
             let state = crate::aria2::status::http_output_phase_word(output.phase);
             let mut value = json!({ "state": state, "hostControlled": output.host_controlled.to_string(), "paused": output.paused.to_string() });

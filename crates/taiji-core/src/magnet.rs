@@ -801,12 +801,12 @@ impl MagnetEngine {
                 return None;
             }
         };
-        let parsed = {
-            let raw = bytes.clone();
-            tokio::task::spawn_blocking(move || Metainfo::parse(&raw)).await
-        };
+        let parsed = tokio::task::spawn_blocking(move || {
+            Metainfo::parse(&bytes).map(|metainfo| (metainfo, bytes))
+        })
+        .await;
         let (parsed, raw) = match parsed {
-            Ok(Ok(m)) => (m, bytes),
+            Ok(Ok(result)) => result,
             Ok(Err(e)) => {
                 warn!(target: "taiji::core::magnet", path = %path.display(), %e,
                     "saved metadata unparseable; continuing magnet path");

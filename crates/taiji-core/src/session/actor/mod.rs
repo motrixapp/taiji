@@ -23,7 +23,7 @@
 //! Queue semantics and known boundary divergences vs upstream, plus the
 //! upstream anchor mapping: docs/design/core.md
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -405,6 +405,8 @@ struct HttpJob {
     /// activation the row mirror takes over and restore is no longer
     /// consumed).
     restore: Option<taiji_store::persist::HttpTaskRow>,
+    /// A filesystem move changed the dormant row and its SQLite write must be retried.
+    restore_needs_save: bool,
     /// Row mirror (backfilled by the driver at first activation; shared by
     /// reactivation/teardown faces — pause/remove tombstone reads and
     /// writes share the source).
@@ -1965,6 +1967,8 @@ pub struct SessionActor {
     /// and hot reload applies immediately (§7.3).
     limits: SpeedLimits,
     session_id: String,
+    startup_error: Option<String>,
+    pending_results: VecDeque<terminal::PendingResult>,
     queue: QueueMan,
     jobs: HashMap<Gid, Job>,
     /// `taiji.moveStorage` in-flight table: the runtime
@@ -2339,6 +2343,8 @@ impl SessionActor {
             rng,
             token: CancellationToken::new(),
             session_id,
+            startup_error: None,
+            pending_results: VecDeque::new(),
             queue: QueueMan::new(),
             jobs: HashMap::new(),
             moving: HashMap::new(),
@@ -2515,11 +2521,18 @@ impl SessionActor {
         // incremental persistence) — before task bootstrap, so rebuilt
         // tasks get the three-layer merge injected at first activation.
         if let Some(persist) = &self.persist {
+            match persist.load_max_queue_pos().await {
+                Ok(max) => self.row_seq = max,
+                Err(error) => {
+                    tracing::error!(%error, "cannot restore queue ordering; refusing startup");
+                    return;
+                }
+            }
             match persist.load_task_gids().await {
                 Ok(gids) => {
                     for gid in gids {
-                        match u64::from_str_radix(&gid, 16) {
-                            Ok(raw) if gid.len() == 16 && raw != 0 => self.gid.reserve(raw),
+                        match Gid::from_full_hex(&gid) {
+                            Some(gid) => self.gid.reserve(gid.as_u64()),
                             _ => {
                                 tracing::error!(
                                     "invalid persisted task identity; refusing startup"
@@ -2616,10 +2629,18 @@ impl SessionActor {
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             t
         });
+        let mut result_retry = tokio::time::interval(Duration::from_secs(1));
+        result_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if self.token.is_cancelled() {
+                break;
+            }
+            // Give ready driver notices and timers a turn under sustained RPC load.
             tokio::select! {
-                           biased;
                            _ = self.token.cancelled() => break,
+                           _ = result_retry.tick(), if !self.pending_results.is_empty() => {
+                               self.retry_bt_result().await;
+                           }
                            env = self.cmd_rx.recv() => match env {
                                None => break, // senders dropped: SessionHandle released → graceful shutdown
                                Some((env, received_at)) => {
@@ -2960,21 +2981,6 @@ impl SessionActor {
         }
         // (4) download fillup + spawn backfill (the former pump body).
         let max = self.global.max_concurrent_downloads;
-        for (gid, job) in &self.jobs {
-            if let Job::Http(job) = job {
-                let row = job
-                    .mirror
-                    .as_ref()
-                    .map(|m| crate::lock(m).clone())
-                    .or_else(|| job.restore.clone());
-                if row.is_some_and(|r| {
-                    let cfg = http_task::HttpPersistConfig::from_json(&r.config_json);
-                    cfg.publication.is_some()
-                }) {
-                    self.queue.finalizing.insert(*gid);
-                }
-            }
-        }
         // The round repeats while it admits anything: an activation that
         // fails retires its task inside the round and frees the slot it
         // had just taken, and nothing pumps an idle session — without
@@ -3103,6 +3109,7 @@ mod startup_authorization;
 /// module).
 pub(crate) mod summary;
 mod tasks;
+mod terminal;
 mod torrent_selection;
 mod views;
 

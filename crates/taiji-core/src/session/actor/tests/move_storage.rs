@@ -851,3 +851,57 @@ async fn move_storage_http_journal_closeout_commits_dir() {
     );
     assert!(dir_b.join("h.bin.part").exists(), "part stays at B");
 }
+
+#[tokio::test]
+async fn save_retries_an_uncommitted_dormant_http_move() {
+    let dir = ok(tempfile::tempdir(), "tempdir");
+    let db = dir.path().join("session.db");
+    let dest = dir.path().join("new");
+    let dest = dest
+        .to_str()
+        .unwrap_or_else(|| panic!("tempdir must be UTF-8"));
+    let (writer, join) = ok(PersistWriter::spawn(db.clone()).await, "writer");
+    let options = SessionOptions {
+        global: GlobalOptions {
+            dir: dir.path().into(),
+            max_concurrent_downloads: 0,
+            ..Default::default()
+        },
+    };
+    let (session, actor) = SessionActor::spawn_with_persist(options.clone(), Some(writer.clone()));
+    let gid = gid_of(
+        &call(
+            &session,
+            SessionCommand::AddUri {
+                uris: vec!["http://127.0.0.1:1/move".into()],
+                options: BTreeMap::from([("pause".into(), "true".into())]),
+                position: None,
+            },
+        )
+        .await,
+    )
+    .to_string();
+    session.shutdown().await;
+    ok(actor.await, "stop");
+    let conn = ok(rusqlite::Connection::open(&db), "inspect");
+    ok(conn.execute("UPDATE http_task SET out='', config_json=json_set(config_json,'$.move_pending',json_object('from_dir',dir,'to_dir',?2)) WHERE gid=?1",params![gid,dest]),"seed interrupted move");
+    ok(conn.execute_batch("CREATE TRIGGER reject_move BEFORE UPDATE ON http_task BEGIN SELECT RAISE(ABORT,'move checkpoint rejected'); END;"),"block checkpoint");
+    let (session, actor) = SessionActor::spawn_with_persist(options, Some(writer.clone()));
+    assert_eq!(waiting_views(&session).await.len(), 1);
+    assert!(call(&session, SessionCommand::SaveSession).await.is_err());
+    ok(
+        conn.execute_batch("DROP TRIGGER reject_move"),
+        "allow retry",
+    );
+    ok(
+        call(&session, SessionCommand::SaveSession).await,
+        "flush recovered move",
+    );
+    let (actual,pending):(String,bool)=ok(conn.query_row("SELECT dir, json_extract(config_json,'$.move_pending') IS NOT NULL FROM http_task WHERE gid=?1",[gid],|r|Ok((r.get(0)?,r.get(1)?))),"row");
+    assert_eq!(actual, dest);
+    assert!(!pending);
+    session.shutdown().await;
+    ok(actor.await, "shutdown");
+    drop(writer);
+    ok(join.await, "writer stop");
+}

@@ -2055,3 +2055,100 @@ async fn removal_orders_driver_and_session_writes_across_gid_reuse() {
     ok(join.await, "writer exit");
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn http_save_batches_preserve_terminal_rows_and_retry_failed_changes() {
+    use std::sync::{Arc, Mutex};
+
+    let db = tmp_db("save-batch");
+    let (handle, join) = ok(PersistWriter::spawn(db.clone()).await, "writer");
+    let mut mirrors = Vec::new();
+    for i in 1..=18 {
+        let gid = format!("{i:016x}");
+        let state = if i == 1 { "done" } else { "downloading" };
+        ok(
+            handle.upsert_http_task(http_task_row(&gid, state, 0)).await,
+            "admit",
+        );
+        mirrors.push(Arc::new(Mutex::new(http_task_row(&gid, "downloading", 8))));
+    }
+    let conn = ok(Connection::open(&db), "inspection");
+    let progress = |i: usize| -> i64 {
+        ok(
+            conn.query_row(
+                "SELECT total_done FROM http_task WHERE gid=?1",
+                [format!("{i:016x}")],
+                |row| row.get(0),
+            ),
+            "progress",
+        )
+    };
+    ok(
+        conn.execute_batch(
+            "CREATE TRIGGER deny_last BEFORE UPDATE ON http_task
+        WHEN NEW.gid='0000000000000012' BEGIN SELECT RAISE(ABORT,'rejected'); END;",
+        ),
+        "inject",
+    );
+    assert!(handle.save_http_mirrors(&mirrors, true).await.is_err());
+    assert_eq!(progress(1), 0, "terminal row is protected");
+    assert_eq!(progress(2), 8, "earlier batch committed");
+    assert_eq!(progress(17), 0, "failing batch rolled back");
+    ok(conn.execute_batch("DROP TRIGGER deny_last"), "clear fault");
+    ok(
+        handle.save_http_mirrors(&mirrors, true).await,
+        "retry and checkpoint",
+    );
+    assert_eq!(progress(18), 8);
+    assert_eq!(progress(17), 8);
+    assert_eq!(
+        ok(std::fs::metadata(db.with_extension("sqlite3-wal")), "WAL").len(),
+        0
+    );
+    drop(conn);
+    drop(handle);
+    ok(join.await, "close");
+    let _ = std::fs::remove_file(db);
+}
+
+#[tokio::test]
+async fn queued_http_save_reads_latest_mirror_and_respects_removal() {
+    use std::sync::{Arc, Mutex};
+    let db = tmp_db("queued-save");
+    let (handle, join) = ok(PersistWriter::spawn(db.clone()).await, "writer");
+    let gid = "0000000000000123";
+    let initial = http_task_row(gid, "downloading", 0);
+    ok(handle.upsert_http_task(initial.clone()).await, "admit");
+    let mirrors = [Arc::new(Mutex::new(initial))];
+    let queued = || write_http::HttpSaveBatch::new(&mirrors, &handle.job_tx);
+    let mut conn = ok(Connection::open(&db), "inspection");
+    let batch = queued();
+    crate::lock(&mirrors[0]).total_done = 42;
+    ok(batch.flush(&mut conn), "flush latest");
+    assert_eq!(
+        ok(
+            conn.query_row(
+                "SELECT total_done FROM http_task WHERE gid=?1",
+                [gid],
+                |r| r.get::<_, i64>(0)
+            ),
+            "read progress"
+        ),
+        42
+    );
+    let scoped = handle.for_task(gid);
+    let batch = queued();
+    ok(scoped.remove_task(gid).await, "retire");
+    assert!(matches!(
+        batch.flush(&mut conn),
+        Err(StoreError::TaskWriterRetired)
+    ));
+    drop(scoped);
+    // An unscoped checkpoint also cannot recreate an absent admission.
+    assert!(queued().flush(&mut conn).is_err());
+    assert!(ok(handle.load_http_task(gid).await, "still deleted").is_none());
+    drop(conn);
+    drop(handle);
+    ok(join.await, "close");
+    let _ = std::fs::remove_file(db);
+}

@@ -262,32 +262,30 @@ fn load_torrent_files(conn: &Connection, gid: &str) -> Result<Vec<TorrentFileRow
 /// torrent-family derivation [`TaskPhase::active_words`] — every
 /// non-terminal member of the declared domain; queue_pos, created_at
 /// order) + their file sets.
-pub(super) fn load_torrents_at_startup(
+pub(super) fn recover_torrents(
     conn: &Connection,
-) -> Result<Vec<TorrentSnapshot>, StoreError> {
-    let active_states = TaskPhase::active_words(TaskFamily::Torrent);
-    let placeholders = active_states
+) -> Result<super::StartupRows<TorrentSnapshot>, StoreError> {
+    let terminal_states = TaskPhase::terminal_words();
+    let placeholders = terminal_states
         .iter()
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
         "SELECT {TORRENT_READ_COLS} FROM torrent
-         WHERE state IN ({placeholders})
+         WHERE state NOT IN ({placeholders})
          ORDER BY queue_pos, created_at, gid"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(active_states.iter()),
-        read_torrent_row,
-    )?;
-    let mut out = Vec::new();
-    for row in rows {
-        let row = row.map_err(StoreError::from)?;
-        let files = load_torrent_files(conn, &row.gid)?;
-        out.push(TorrentSnapshot { row, files });
-    }
-    Ok(out)
+    super::StartupRows::read(
+        stmt.query(rusqlite::params_from_iter(terminal_states))?,
+        |r| {
+            let row = read_torrent_row(r)?;
+            super::validate_task_state(&row.state, TaskFamily::Torrent, "torrent")?;
+            let files = load_torrent_files(conn, &row.gid)?;
+            Ok(TorrentSnapshot { row, files })
+        },
+    )
 }
 
 /// Startup seeding read: the global upper bound of in-db `queue_pos` — the
@@ -300,11 +298,11 @@ pub(super) fn load_torrents_at_startup(
 pub(super) fn load_max_queue_pos(conn: &Connection) -> Result<i64, StoreError> {
     conn.query_row(
         "SELECT COALESCE(MAX(q), 0) FROM (
-             SELECT MAX(queue_pos) AS q FROM torrent
+             SELECT MAX(queue_pos) AS q FROM torrent WHERE typeof(queue_pos)='integer'
              UNION ALL
-             SELECT MAX(queue_pos) AS q FROM http_task
-             UNION ALL SELECT MAX(queue_pos) FROM media_admission
-             UNION ALL SELECT MAX(queue_pos) FROM media_task
+             SELECT MAX(queue_pos) AS q FROM http_task WHERE typeof(queue_pos)='integer'
+             UNION ALL SELECT MAX(queue_pos) FROM media_admission WHERE typeof(queue_pos)='integer'
+             UNION ALL SELECT MAX(queue_pos) FROM media_task WHERE typeof(queue_pos)='integer'
          )",
         [],
         |r| r.get(0),
@@ -448,6 +446,31 @@ pub(super) fn load_download_result(
     conn: &Connection,
     gid: &str,
 ) -> Result<Option<TorrentRow>, StoreError> {
+    read_terminal(conn, gid, TORRENT_READ_COLS, read_torrent_row)
+}
+
+pub(super) fn load_torrent_outcome(
+    conn: &Connection,
+    gid: &str,
+) -> Result<Option<(TaskPhase, Option<String>)>, StoreError> {
+    read_terminal(conn, gid, "state,error_msg", |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?))
+    })?
+    .map(|(state, message)| {
+        Ok((
+            super::validate_task_state(&state, TaskFamily::Torrent, "torrent")?,
+            message,
+        ))
+    })
+    .transpose()
+}
+
+fn read_terminal<T>(
+    conn: &Connection,
+    gid: &str,
+    cols: &str,
+    decode: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>, StoreError> {
     let terminal_states = TaskPhase::terminal_words();
     let placeholders = terminal_states
         .iter()
@@ -461,11 +484,11 @@ pub(super) fn load_download_result(
         .collect();
     conn.query_row(
         &format!(
-            "SELECT {TORRENT_READ_COLS} FROM torrent
+            "SELECT {cols} FROM torrent
              WHERE gid = ?1 AND state IN ({placeholders})"
         ),
         rusqlite::params_from_iter(sql_params),
-        read_torrent_row,
+        decode,
     )
     .optional()
     .map_err(StoreError::from)

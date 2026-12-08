@@ -179,6 +179,21 @@ pub enum CoordinatorMsg {
         /// Write-ownership state reply.
         reply: oneshot::Sender<HeartbeatAck>,
     },
+    /// Idempotent absolute written-end watermark flush (called on extent
+    /// fetch closeout): advances `covered_bytes` up to
+    /// `min(written_end - start_byte, end_byte - start_byte)` regardless of
+    /// whether an earlier ticker heartbeat was aborted in flight after
+    /// consuming its local delta cursor.
+    FlushWatermark {
+        /// Reporting source index (ownership check domain).
+        source: u32,
+        /// In-flight extent number (`SegId.extent` echoed from allocation).
+        extent: u64,
+        /// Absolute exclusive byte offset written by this extent owner.
+        written_end: u64,
+        /// Write-ownership state reply.
+        reply: oneshot::Sender<HeartbeatAck>,
+    },
     /// Steal decision request (worker -> coordinator): every steal passes
     /// this actor's single decision point — the same serial point as block
     /// completion (message FIFO). The requester does not name a target (it
@@ -636,6 +651,28 @@ impl CoordinatorHandle {
             .send(CoordinatorMsg::SetEndgameSplit { enabled })
             .await
             .map_err(|_| HttpError::CoordinatorStopped)
+    }
+
+    /// Idempotently advance an in-flight extent's watermark to the absolute
+    /// exclusive byte offset `written_end` (see
+    /// [`CoordinatorMsg::FlushWatermark`]).
+    pub async fn flush_watermark(
+        &self,
+        source: u32,
+        extent: u64,
+        written_end: u64,
+    ) -> Result<HeartbeatAck, HttpError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(CoordinatorMsg::FlushWatermark {
+                source,
+                extent,
+                written_end,
+                reply,
+            })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)?;
+        rx.await.map_err(|_| HttpError::CoordinatorStopped)
     }
 }
 
@@ -1502,6 +1539,15 @@ impl ExtentCoordinator {
                     // exited: nobody consumes the cancel, dropping is fine.
                     let _ = reply.send(ack);
                 }
+                CoordinatorMsg::FlushWatermark {
+                    source,
+                    extent,
+                    written_end,
+                    reply,
+                } => {
+                    let ack = self.flush_watermark(source, extent, written_end).await?;
+                    let _ = reply.send(ack);
+                }
                 CoordinatorMsg::StealRequest { source, reply } => {
                     // Single-point decision (the same serial point as block completion):
                     // always denied in endgame; otherwise re-verify byte-level heartbeat
@@ -1690,6 +1736,37 @@ impl ExtentCoordinator {
         // The watermark advance may trigger a block decision (a
         // persistence failure = a task-level fault, propagated).
         self.advance_watermark(extent_seq, delta).await?;
+        Ok(HeartbeatAck::Continue)
+    }
+
+    /// Idempotent absolute written-end watermark flush: closes any gap left
+    /// when a ticker heartbeat was aborted in flight after consuming its
+    /// local delta cursor, without ever double-counting already-booked bytes.
+    async fn flush_watermark(
+        &mut self,
+        source: u32,
+        extent_seq: u64,
+        written_end: u64,
+    ) -> Result<HeartbeatAck, HttpError> {
+        let delta = {
+            let Some(entry) = self.checked.get_mut(&extent_seq) else {
+                return Ok(HeartbeatAck::Cancelled);
+            };
+            if entry.owner_source != source {
+                return Ok(HeartbeatAck::Cancelled);
+            }
+            let max_len = entry.end_byte - entry.start_byte;
+            let target = written_end.saturating_sub(entry.start_byte).min(max_len);
+            let delta = target.saturating_sub(entry.covered_bytes);
+            if delta > 0 {
+                entry.stall_bytes = entry.stall_bytes.saturating_add(delta);
+                let _ = entry.stall_watch.stalled(entry.stall_bytes, Instant::now());
+            }
+            delta
+        };
+        if delta > 0 {
+            self.advance_watermark(extent_seq, delta).await?;
+        }
         Ok(HeartbeatAck::Continue)
     }
 

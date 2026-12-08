@@ -3873,6 +3873,10 @@ pub(super) fn http_runtime_option_echo(o: &http_task::HttpTaskOpts) -> BTreeMap<
         },
     );
     m.insert(
+        "http-address-family-balance".into(),
+        o.address_family_balance.to_string(),
+    );
+    m.insert(
         "http2-adaptive-window".into(),
         o.http2_adaptive_window.to_string(),
     );

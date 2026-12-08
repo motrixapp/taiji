@@ -880,6 +880,19 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
             Ok(())
         }),
     ),
+    // taiji extension: HTTP dual-stack address-family alternation (default
+    // true = alternate leading IPv6/IPv4 across successive dual-stack lookups
+    // while keeping the opposite family for Happy Eyeballs fallback; false =
+    // preserve system resolver order). Transport-level switch, effective per
+    // task via the to_client_config projection.
+    OptionDecl::table_row(
+        "http-address-family-balance",
+        OptionFace::http_runtime(),
+        HttpTaskApply::Runtime(|o, v| {
+            o.address_family_balance = parse_bool_strict(v, "http-address-family-balance")?;
+            Ok(())
+        }),
+    ),
     // taiji extension (aria2 has no window option — a capability extension
     // + experiment window, declared difference): h2 flow-control adaptive
     // window growth (ping/BDP estimation). Default false = the static

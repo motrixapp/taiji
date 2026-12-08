@@ -757,6 +757,13 @@ pub(super) struct HttpTaskOpts {
     /// session defaults after a restart (not part of the concurrency-intent
     /// persistence).
     pub batch_budget: u32,
+    /// `--http-address-family-balance` (default true; taiji extension,
+    /// declared in the diff doc): alternate the leading address family
+    /// (IPv6 vs IPv4) across successive dual-stack HTTP DNS lookups while
+    /// keeping the opposite family immediately after it for Happy Eyeballs
+    /// fallback. Set to false to preserve system resolver ordering. Runtime
+    /// face: projected via [`HttpTaskOpts::to_client_config`].
+    pub address_family_balance: bool,
     /// Egress bind address (`--interface`, the aria2-compatible
     /// startup option): projected onto
     /// [`taiji_http::client::ClientConfig::local_address`] (every HTTP
@@ -809,6 +816,7 @@ impl Default for HttpTaskOpts {
             http2_max_connections: 1,
             http2_keep_alive_interval: None,
             batch_budget: taiji_http::batch::DEFAULT_BATCH_BUDGET,
+            address_family_balance: true,
             local_address: None,
         }
     }
@@ -856,6 +864,7 @@ impl HttpTaskOpts {
             http2_max_connections: self.http2_max_connections,
             http2_keep_alive_interval: self.http2_keep_alive_interval,
             local_address: self.local_address,
+            address_family_balance: self.address_family_balance,
             ..ClientConfig::default()
         }
     }

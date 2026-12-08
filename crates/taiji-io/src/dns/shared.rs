@@ -47,6 +47,7 @@ struct Inner {
     metrics: Arc<MetricsRegistry>,
     generation: AtomicU64,
     network_changes: watch::Sender<u64>,
+    family_turn: AtomicU64,
 }
 
 /// One process-wide production instance is shared by HTTP, FTP, trackers and
@@ -91,6 +92,7 @@ impl SharedDns {
                 metrics,
                 generation: AtomicU64::new(0),
                 network_changes: watch::Sender::new(0),
+                family_turn: AtomicU64::new(0),
             }),
         }
     }
@@ -305,6 +307,65 @@ impl SharedDns {
             .map(|ip| SocketAddr::new(ip, port))
             .collect())
     }
+
+    /// Resolves `host` for HTTP transport connections, alternating the leading
+    /// address family across successive dual-stack lookups while keeping the
+    /// opposite family immediately after it for Happy Eyeballs fallback.
+    ///
+    /// Literal IP addresses and single-family answers are returned untouched
+    /// without advancing the alternation counter.
+    pub async fn resolve_for_transport_balanced(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<SocketAddr>, ResolveError> {
+        let addrs = self.resolve_for_transport(host, port).await?;
+        if !is_dual_stack(&addrs) {
+            return Ok(addrs);
+        }
+        let turn = self.inner.family_turn.fetch_add(1, Ordering::Relaxed);
+        Ok(order_for_transport(addrs, turn % 2 == 0))
+    }
+}
+
+fn is_dual_stack(addrs: &[SocketAddr]) -> bool {
+    let mut has_v4 = false;
+    let mut has_v6 = false;
+    for addr in addrs {
+        if addr.is_ipv4() {
+            has_v4 = true;
+        } else {
+            has_v6 = true;
+        }
+        if has_v4 && has_v6 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stable-partitions a dual-stack transport address list so all addresses of
+/// the chosen leading family (`V6` when `lead_ipv6` is true, else `V4`) appear
+/// first, followed immediately by all addresses of the opposite family for
+/// Happy Eyeballs fallback. Intra-family ordering is preserved.
+///
+/// Empty, single-address, IPv4-only, and IPv6-only lists are returned
+/// untouched.
+pub fn order_for_transport(addrs: Vec<SocketAddr>, lead_ipv6: bool) -> Vec<SocketAddr> {
+    if !is_dual_stack(&addrs) {
+        return addrs;
+    }
+    let mut leading = Vec::with_capacity(addrs.len());
+    let mut trailing = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == lead_ipv6 {
+            leading.push(addr);
+        } else {
+            trailing.push(addr);
+        }
+    }
+    leading.extend(trailing);
+    leading
 }
 
 fn filter_family(list: Vec<IpAddr>, family: ResolveFamily) -> Vec<IpAddr> {
@@ -512,6 +573,221 @@ mod tests {
         assert_eq!(
             shared.cached_family_list("generation.test", ResolveFamily::V4, Instant::now()),
             Some(vec![IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2))])
+        );
+    }
+
+    #[test]
+    fn order_for_transport_decision_table() {
+        let v4a = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)), 443);
+        let v4b = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2)), 443);
+        let v6a = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            443,
+        );
+        let v6b = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+            443,
+        );
+
+        let cases: &[(&str, Vec<SocketAddr>, bool, Vec<SocketAddr>)] = &[
+            (
+                "dual v4-first, lead_ipv6=true",
+                vec![v4a, v4b, v6a, v6b],
+                true,
+                vec![v6a, v6b, v4a, v4b],
+            ),
+            (
+                "dual v4-first, lead_ipv6=false",
+                vec![v4a, v4b, v6a, v6b],
+                false,
+                vec![v4a, v4b, v6a, v6b],
+            ),
+            (
+                "dual v6-first, lead_ipv6=true",
+                vec![v6a, v6b, v4a, v4b],
+                true,
+                vec![v6a, v6b, v4a, v4b],
+            ),
+            (
+                "dual v6-first, lead_ipv6=false",
+                vec![v6a, v6b, v4a, v4b],
+                false,
+                vec![v4a, v4b, v6a, v6b],
+            ),
+            (
+                "dual interleaved, lead_ipv6=true preserves intra-family order",
+                vec![v4a, v6a, v4b, v6b],
+                true,
+                vec![v6a, v6b, v4a, v4b],
+            ),
+            (
+                "dual interleaved, lead_ipv6=false preserves intra-family order",
+                vec![v4a, v6a, v4b, v6b],
+                false,
+                vec![v4a, v4b, v6a, v6b],
+            ),
+            (
+                "ipv4-only unchanged with lead_ipv6=true",
+                vec![v4a, v4b],
+                true,
+                vec![v4a, v4b],
+            ),
+            (
+                "ipv4-only unchanged with lead_ipv6=false",
+                vec![v4a, v4b],
+                false,
+                vec![v4a, v4b],
+            ),
+            (
+                "ipv6-only unchanged with lead_ipv6=true",
+                vec![v6a, v6b],
+                true,
+                vec![v6a, v6b],
+            ),
+            (
+                "ipv6-only unchanged with lead_ipv6=false",
+                vec![v6a, v6b],
+                false,
+                vec![v6a, v6b],
+            ),
+            ("empty unchanged with lead_ipv6=true", vec![], true, vec![]),
+            (
+                "empty unchanged with lead_ipv6=false",
+                vec![],
+                false,
+                vec![],
+            ),
+        ];
+
+        for (label, input, lead_ipv6, want) in cases {
+            assert_eq!(
+                order_for_transport(input.clone(), *lead_ipv6),
+                *want,
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_for_transport_balanced_alternates_dual_stack_only() {
+        struct TableResolver {
+            records: HashMap<String, Vec<IpAddr>>,
+        }
+        impl HostResolver for TableResolver {
+            fn resolve(&self, host: String) -> ResolverFuture {
+                let first = self
+                    .records
+                    .get(&host)
+                    .and_then(|list| list.first().copied())
+                    .ok_or_else(|| format!("unknown host {host}"));
+                Box::pin(std::future::ready(first))
+            }
+            fn resolve_list_classified(&self, host: String) -> ClassifiedListFuture {
+                let answer = self
+                    .records
+                    .get(&host)
+                    .cloned()
+                    .ok_or_else(|| ResolveError::Failed(format!("unknown host {host}")));
+                Box::pin(std::future::ready(answer))
+            }
+        }
+
+        let v4a = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+        let v4b = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 2));
+        let v6a = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
+
+        let shared = SharedDns::with_resolver(Arc::new(TableResolver {
+            records: HashMap::from([
+                ("dual.test".to_string(), vec![v4a, v4b, v6a, v6b]),
+                ("v4only.test".to_string(), vec![v4a, v4b]),
+                ("v6only.test".to_string(), vec![v6a, v6b]),
+            ]),
+        }));
+
+        let sa = |ip| SocketAddr::new(ip, 443);
+        let v6_first = vec![sa(v6a), sa(v6b), sa(v4a), sa(v4b)];
+        let v4_first = vec![sa(v4a), sa(v4b), sa(v6a), sa(v6b)];
+
+        // Turn 0: IPv6 leads, IPv4 follows for Happy Eyeballs fallback.
+        let got0 = shared
+            .resolve_for_transport_balanced("dual.test", 443)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got0, v6_first);
+
+        // Literals and single-family hosts pass through untouched and do not
+        // advance the dual-stack turn counter.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("192.0.2.1", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            vec![sa(v4a)]
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("2001:db8::1", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            vec![sa(v6a)]
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("v4only.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            vec![sa(v4a), sa(v4b)]
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("v6only.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            vec![sa(v6a), sa(v6b)]
+        );
+
+        // Turns 1, 2, 3 alternate cleanly: V4 -> V6 -> V4, always preserving both families.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
+        );
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v4_first
+        );
+
+        // Plain resolve_for_transport preserves exact resolver order and does
+        // not disturb the alternation counter.
+        for _ in 0..3 {
+            assert_eq!(
+                shared
+                    .resolve_for_transport("dual.test", 443)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}")),
+                v4_first
+            );
+        }
+        // Turn 4 still leads with IPv6.
+        assert_eq!(
+            shared
+                .resolve_for_transport_balanced("dual.test", 443)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            v6_first
         );
     }
 }

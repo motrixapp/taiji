@@ -281,6 +281,14 @@ pub struct ClientConfig {
     /// `HttpTaskOpts.local_address` (a startup-time session global, no
     /// per-task option face).
     pub local_address: Option<std::net::IpAddr>,
+    /// Dual-stack address-family alternation (`--http-address-family-balance`,
+    /// default `true`): when enabled, successive HTTP DNS resolutions for
+    /// dual-stack hosts alternate which family (IPv6 vs IPv4) leads the list
+    /// returned to hyper-util's Happy Eyeballs connector while keeping the
+    /// opposite family immediately after it for fallback. Set to `false` to
+    /// preserve the system resolver order unchanged. Part of the shared pool
+    /// bucket key.
+    pub address_family_balance: bool,
 }
 
 impl Default for ClientConfig {
@@ -309,6 +317,7 @@ impl Default for ClientConfig {
             http2_max_connections: 1,
             http2_keep_alive_interval: None,
             local_address: None,
+            address_family_balance: true,
         }
     }
 }
@@ -1359,31 +1368,41 @@ fn validate_range_echo(headers: &reqwest::header::HeaderMap, start: u64) -> Resu
     }
 }
 
-/// reqwest DNS adapter, a **zero-logic thin shell**: the orphan rule
-/// requires `impl reqwest::dns::Resolve` to live in the same crate as
-/// the type, so all bridging logic is single-sourced in taiji-io
-/// `SharedDns::resolve_for_transport` — this shell only calls the
-/// bridge function and converts types, with no branching (logic growing
-/// in the shell is the design-guard signal to re-open the wiring
-/// approach). The process-level default instance is wired via
-/// [`SharedDns::shared_default`] (TTL cache + 30s resolve timeout +
-/// cache shared with the BT tracker surface; behavior described in the
-/// taiji-io `dns` module docs). **Not part of the [`ClientConfig`]
-/// bucket key**: the resolver is process-level wiring, not task
-/// configuration (equal-config tasks still share transport instances —
-/// [`SHARED_CLIENTS`] bucketing regression-locked).
-struct DnsAdapter(std::sync::Arc<SharedDns>);
+/// reqwest DNS adapter, a **thin shell**: the orphan rule requires
+/// `impl reqwest::dns::Resolve` to live in the same crate as the type, so
+/// all resolution and dual-stack ordering logic is single-sourced in
+/// taiji-io (`SharedDns::resolve_for_transport_balanced` /
+/// `SharedDns::resolve_for_transport`). This shell only dispatches on
+/// `balance_families` and converts types. The process-level default
+/// instance is wired via [`SharedDns::shared_default`] (TTL cache + 30s
+/// resolve timeout + cache shared with the BT tracker surface; behavior
+/// described in the taiji-io `dns` module docs). The [`SharedDns`]
+/// instance itself is process-level wiring (not part of the
+/// [`ClientConfig`] bucket key), whereas
+/// [`ClientConfig::address_family_balance`] is part of the bucket key so
+/// balanced and system-ordered transports bucket separately in
+/// [`SHARED_CLIENTS`].
+struct DnsAdapter {
+    dns: std::sync::Arc<SharedDns>,
+    balance_families: bool,
+}
 
 impl reqwest::dns::Resolve for DnsAdapter {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let dns = self.0.clone();
+        let dns = self.dns.clone();
+        let balance_families = self.balance_families;
         let host = name.as_str().to_string();
         Box::pin(async move {
             // Port always passed as 0: hyper-util completes a port 0 in
             // resolver results per scheme convention / overrides it with
             // the explicit URL port (cache entries hold only IpAddr; the
             // port is synthesized by hyper-util, nothing carries it).
-            match dns.resolve_for_transport(&host, 0).await {
+            let result = if balance_families {
+                dns.resolve_for_transport_balanced(&host, 0).await
+            } else {
+                dns.resolve_for_transport(&host, 0).await
+            };
+            match result {
                 Ok(addrs) => Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs),
                 Err(e) => Err(taiji_io::dns::box_resolve_error(e)),
             }
@@ -1410,10 +1429,14 @@ fn build_transport(
     // it).
     taiji_io::tls::install_ring_provider_default();
     let mut builder = Client::builder()
-        // DNS surface: process-level shared resolver service (the
-        // resolver is not part of ClientConfig — bucket key unchanged,
-        // see the [`DnsAdapter`] note).
-        .dns_resolver(Arc::new(DnsAdapter(SharedDns::shared_default())))
+        // DNS surface: process-level shared resolver service; the
+        // `SharedDns` instance is process-level wiring while
+        // `cfg.address_family_balance` is part of the ClientConfig bucket key
+        // (see the [`DnsAdapter`] note).
+        .dns_resolver(Arc::new(DnsAdapter {
+            dns: SharedDns::shared_default(),
+            balance_families: cfg.address_family_balance,
+        }))
         .user_agent(cfg.user_agent.clone())
         // Manual redirects: reqwest does not follow; the loop is controlled in this layer.
         .redirect(reqwest::redirect::Policy::none())
@@ -2232,6 +2255,28 @@ mod tests {
         let _ = client.data_transport();
     }
 
+    /// Dual-stack address-family alternation: default true; toggling to false
+    /// produces a distinct `ClientConfig` and `SHARED_CLIENTS` bucket entry.
+    #[test]
+    fn address_family_balance_default_and_bucket_separation() {
+        let dflt = ClientConfig::default();
+        assert!(dflt.address_family_balance);
+
+        let unbalanced_cfg = ClientConfig {
+            address_family_balance: false,
+            ..ClientConfig::default()
+        };
+        assert_ne!(dflt, unbalanced_cfg);
+
+        let balanced = HttpClient::new(dflt).unwrap_or_else(|e| panic!("balanced client: {e}"));
+        let unbalanced =
+            HttpClient::new(unbalanced_cfg).unwrap_or_else(|e| panic!("unbalanced client: {e}"));
+        assert!(
+            !Arc::ptr_eq(&balanced.rr, &unbalanced.rr),
+            "address_family_balance=false must occupy a distinct SHARED_CLIENTS bucket"
+        );
+    }
+
     // ---- Warm table capacity-bound LRU ----
 
     /// Evict oldest past capacity (drives [`WarmthTable`] directly — the
@@ -2372,9 +2417,12 @@ mod tests {
     /// by pool reuse).
     async fn stub_dns_client(stub: &WireStubResolver) -> Client {
         Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_else(|e| panic!("build client: {e}"))
@@ -2502,9 +2550,12 @@ mod tests {
         let stub = WireStubResolver::new(&["proxy-p105.example"]);
         let proxy_port = marker_server("via-proxy").await;
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .proxy(
                 reqwest::Proxy::all(format!("http://proxy-p105.example:{proxy_port}"))
@@ -2555,9 +2606,10 @@ mod tests {
         // (the `build_transport` shape): the https dedicated slot first,
         // the global slot second.
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub)),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(stub))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .proxy(
                 reqwest::Proxy::https(format!("http://https-slot-proxy.example:{https_port}"))
@@ -2709,9 +2761,12 @@ mod tests {
         let pinned_port = marker_server("pinned").await;
         let pin_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), pinned_port);
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .resolve("pin-p105.example", pin_addr)
             .build()
             .unwrap_or_else(|e| panic!("build: {e}"));

@@ -1334,6 +1334,13 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
          option — capability extension)",
     ),
     (
+        "http-address-family-balance",
+        "extension: HTTP dual-stack address-family alternation, default true = alternate \
+         leading IPv6/IPv4 on dual-stack DNS lookups so multi-connection downloads spread \
+         across both families while preserving Happy Eyeballs fallback; false = system \
+         resolver order unchanged. No aria2 counterpart — transport-layer extension",
+    ),
+    (
         "http2-adaptive-window",
         "extension + experimental window: h2 adaptive flow-control window, default false = the static\
          engine default windows (8MiB per stream / 16MiB per connection) — the hyper crate defaults\
@@ -2809,6 +2816,8 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     // Protocol shape (experimental: the h2c prior-knowledge plaintext
     // switch).
     "http-protocol",
+    // Dual-stack address-family alternation for HTTP transport DNS lookups.
+    "http-address-family-balance",
     // h2 flow-control windows (experimental: adaptive windows +
     // per-stream/per-connection initial windows).
     "http2-adaptive-window",

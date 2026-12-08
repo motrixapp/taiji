@@ -703,6 +703,9 @@ const DECLARED_DIFFERENCE_REGISTRY: &[(&str, &[&str])] = &[
             "--http-protocol=auto|h1|h2 capability extension + experimental window (default h1 = \
              HTTP/1.1 only; auto = opt-in ALPN h2/h1; h2 = opt-in prior-knowledge h2c cleartext \
              form, no Upgrade, no fallback)",
+            "--http-address-family-balance capability extension (default true = alternate leading \
+             IPv6/IPv4 across successive dual-stack HTTP DNS lookups while preserving Happy \
+             Eyeballs fallback; false = preserve system resolver order)",
             "--http2-adaptive-window/--http2-stream-window/--http2-connection-window \
              capability extension + experimental window (the h2 flow-control window tuning face; \
              engine defaults: static window, stream 8MiB / connection 16MiB, adaptive off by default)",

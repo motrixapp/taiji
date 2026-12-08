@@ -4902,6 +4902,9 @@ fn http_task_option_tables_match_parsers() {
                     "http-block-size" => "256K",
                     "http-max-chunk" => "8M",
                     "http-protocol" => "h2",
+                    // Dual-stack address-family alternation: default true,
+                    // so pass false to make the slot assertion distinguishable.
+                    "http-address-family-balance" => "false",
                     // h2 flow-control windows: legal in-domain values
                     // that differ from the 8MiB/16MiB defaults so the
                     // slot assertions are distinguishable.
@@ -5173,6 +5176,37 @@ fn http_task_option_tables_match_parsers() {
                         })
                         .unwrap_or(false)
                     }
+            }
+            // Dual-stack address-family alternation (taiji extension):
+            // default true, overridden to false here; invalid values rejected
+            // with taiji.option.invalid; both true and false project through
+            // to_client_config.
+            "http-address-family-balance" => {
+                !opts.address_family_balance
+                    && http_task::HttpTaskOpts::default().address_family_balance
+                    && ["yes", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-address-family-balance", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-address-family-balance", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| {
+                        o.address_family_balance && o.to_client_config().address_family_balance
+                    })
+                    .unwrap_or(false)
+                    && http_task_runtime_options(
+                        &opts_of("http-address-family-balance", "false"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| {
+                        !o.address_family_balance && !o.to_client_config().address_family_balance
+                    })
+                    .unwrap_or(false)
             }
             // h2 flow-control windows (taiji extension): all three keys
             // land in the slots; the defaults anchor the engine values

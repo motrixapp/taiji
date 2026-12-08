@@ -408,6 +408,14 @@ pub struct HttpArgs {
     /// value parser, the scheduler-group rule).
     #[arg(long = "http-protocol")]
     pub http_protocol: Option<String>,
+    /// Dual-stack address-family alternation (taiji extension
+    /// `--http-address-family-balance=true|false`; default true = alternate
+    /// leading IPv6/IPv4 across successive dual-stack HTTP DNS lookups while
+    /// preserving Happy Eyeballs fallback; false = system resolver order.
+    /// aria2 has no such option. Invalid values reject the task, same
+    /// session-side parser).
+    #[arg(long = "http-address-family-balance")]
+    pub http_address_family_balance: Option<String>,
     /// h2 adaptive flow-control window (taiji extension; default false =
     /// static engine defaults (stream 8MiB / connection 16MiB) — hyper's
     /// library defaults of 2MiB/5MiB are reachable only via the
@@ -1014,6 +1022,16 @@ impl HttpArgs {
             .filter(|v| !v.trim().is_empty())
         {
             options.insert("http-protocol".to_string(), v.to_string());
+        }
+        // Dual-stack address-family alternation: the CLI only forwards; domain
+        // validation belongs to the session-side `http_task_runtime_options`
+        // single source of truth (invalid values reject the task).
+        if let Some(v) = self
+            .http_address_family_balance
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-address-family-balance".to_string(), v.to_string());
         }
         // h2 flow-control windows: the CLI only forwards; domain validation
         // belongs to the session-side `http_task_runtime_options` single
@@ -2751,6 +2769,7 @@ mod tests {
             "--http-block-size=256K",
             "--http-max-chunk=2M",
             "--http-protocol=h2",
+            "--http-address-family-balance=false",
             "--http2-adaptive-window=true",
             "--http2-stream-window=8388608",
             "--http2-connection-window=16777216",
@@ -2779,6 +2798,12 @@ mod tests {
         // Protocol form: forwarded into the payload (domain validation on
         // the session side).
         assert_eq!(opts.get("http-protocol").map(String::as_str), Some("h2"));
+        // Dual-stack address-family alternation: forwarded into the payload
+        // (domain validation on the session side).
+        assert_eq!(
+            opts.get("http-address-family-balance").map(String::as_str),
+            Some("false")
+        );
         // h2 flow-control windows: forwarded into the payload (domain
         // validation on the session side).
         assert_eq!(
@@ -2830,6 +2855,12 @@ mod tests {
                 .add_options()
                 .unwrap_or_else(|e| panic!("{e}"))
                 .contains_key("http-max-chunk")
+        );
+        assert!(
+            !bare
+                .add_options()
+                .unwrap_or_else(|e| panic!("{e}"))
+                .contains_key("http-address-family-balance")
         );
         // --timeout is wired, not part of the deferred face.
         assert!(args.timeout.is_some());

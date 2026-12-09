@@ -699,9 +699,19 @@ const DECLARED_DIFFERENCE_REGISTRY: &[(&str, &[&str])] = &[
     (
         "Protocol shapes (experimental window)",
         &[
-            "https automatically negotiates HTTP/2 per the server's ALPN (h2 + rustls; aria2 is HTTP/1.1 only)",
-            "--http-protocol=auto|h1|h2 capability extension + experimental window (h2 = \
-             prior-knowledge h2c cleartext form, no Upgrade, no fallback; the default auto is unchanged)",
+            "https supports opt-in HTTP/2 via ALPN when --http-protocol=auto is set (h2 + rustls; default is HTTP/1.1; aria2 is HTTP/1.1 only)",
+            "--http-protocol=auto|h1|h2 capability extension + experimental window (default h1 = \
+             HTTP/1.1 only; auto = opt-in ALPN h2/h1; h2 = opt-in prior-knowledge h2c cleartext \
+             form, no Upgrade, no fallback)",
+            "--http-address-family-balance capability extension (default true = probe IPv6 then \
+             IPv4 once on the first two dual-stack HTTP DNS lookups, then let measured connect \
+             RTT pick the leading family while keeping the opposite family for Happy Eyeballs \
+             fallback, re-probed on network change or after 5 minutes idle; false = preserve \
+             system resolver order)",
+            "--http-lease-rtt-factor/--http-endgame-split/--http-write-coalesce capability \
+             extensions (RTT-aware dynamic lease sizing multiplier 0..=60 default 24; zero-lag \
+             endgame midpoint splitting default true; per-extent 256 KiB write coalescing default \
+             true)",
             "--http2-adaptive-window/--http2-stream-window/--http2-connection-window \
              capability extension + experimental window (the h2 flow-control window tuning face; \
              engine defaults: static window, stream 8MiB / connection 16MiB, adaptive off by default)",

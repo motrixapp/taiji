@@ -702,25 +702,51 @@
     连接）；
   - `max-tries`：每区间（extent）重试（the fork 按下载重试）；
     `retry-wait` 指数退避 ×2、封顶 30s。
-- **h2**：taiji 对 HTTPS 按服务器协商自动使用 HTTP/2（h2 + rustls
-  ALPN）；the fork 仅 HTTP/1.1。h2 下 "连接数" = 并发流上限语义（被
-  调度器抽象为按主机许可）；流控等待已接入停滞检测排除。
+- **h2**：taiji 默认使用 HTTP/1.1（`--http-protocol=h1`），HTTPS 支持显式开启
+  按服务器协商使用 HTTP/2（`--http-protocol=auto`，h2 + rustls ALPN）；the fork
+  仅 HTTP/1.1。h2 下当 `http2-max-connections` 为 1 时，"连接数" = 单条连接上的
+  并发流上限语义（被调度器抽象为按主机许可）；流控等待已接入停滞检测排除。
 - **协议模式开关 `--http-protocol=auto|h1|h2`**（taiji 能力扩展 +
   **实验窗口**；aria2 无协议选择选项）：任务级运行时选项。值域：
-  `auto`（默认）= 上文 h2 现状 + 明文端点恒 HTTP/1.1 —— **默认行为
-  不变**；`h1` = 整传输强制 HTTP/1.1（ALPN 宣告收窄为 http/1.1，h2
-  升级关闭 —— 回退/对比旋钮）；`h2` = HTTP/2 先验知识（RFC 7540
-  §3.5）：明文端点直接说 h2c（无 Upgrade、**无 h1 回退**；对仅 h1 的
-  对端彻底失败），TLS 端点跳过 ALPN 直接说 h2。默认关（= auto），
-  属实验窗口；未知值 = `taiji.option.invalid` 任务拒绝。命名刻意避开
-  `h2c-auto`：reqwest 先验知识是单一传输级形态，没有 "自动回退" 语义，
-  h2c 只是 `h2` 值在明文端点上的投影。锚点：`taiji-http::client`
-  （`HttpProtocol`/`build_transport` 分支）、
-  `taiji-core::session::actor::mod`（`parse_http_protocol`，单一解析
-  源）；线路级锚定测试 = `crates/taiji-http/tests/h2_mock.rs`
-  （（1） ALPN 协商现状 / h1 回退 / 强制 h1 的正向用例；（2） h2c 先验
-  知识的正负用例 —— 默认客户端被 h2c-only 源站的 preface 检查拒绝；
-  （3） 单连接多路复用 vs h1 连接风暴 + 流控窗限速观测）。
+  `h1`（默认）= 整传输使用 HTTP/1.1（ALPN 宣告收窄为 http/1.1，h2 升级关闭）；
+  `auto`（显式开启）= 明文端点 HTTP/1.1 + HTTPS 经 rustls ALPN 协商 h2/h1；
+  `h2`（显式开启）= HTTP/2 先验知识（RFC 7540 §3.5）：明文端点直接说 h2c（无
+  Upgrade、**无 h1 回退**；对仅 h1 的对端彻底失败），TLS 端点跳过 ALPN 直接说
+  h2。`auto` 与 `h2` 均为显式开启（默认 = `h1`），属实验窗口；未知值 =
+  `taiji.option.invalid` 任务拒绝。命名刻意避开 `h2c-auto`：reqwest 先验知识是
+  单一传输级形态，没有 "自动回退" 语义，h2c 只是 `h2` 值在明文端点上的投影。
+  锚点：`taiji-http::client`（`HttpProtocol`/`build_transport` 分支）、
+  `taiji-core::session::actor::mod`（`parse_http_protocol`，单一解析源）；线路级
+  锚定测试 = `crates/taiji-http/tests/h2_mock.rs`（（1）默认 h1 / 显式 auto ALPN
+  协商 / h1 回退 / 显式 h1 的正向用例；（2）h2c 先验知识的正负用例 —— 默认客户
+  端被 h2c-only 源站的 preface 检查拒绝；（3）单连接多路复用 vs h1 连接风暴 +
+  流控窗限速观测）。
+- **自适应双栈地址族优选 `--http-address-family-balance`**（taiji 能力扩展；
+  aria2 无对应选项）：任务级运行时布尔选项，**默认 `true`** —— 对双栈 HTTP
+  主机前两次解析分别探测 IPv6 与 IPv4 各一次，随后依据新建连接的实测建连 RTT
+  择优领衔（另一地址族紧随其后，保留族内顺序与 Happy Eyeballs 回退；网络
+  变化或空闲 5 分钟后重新探测）；**`false`** 保持系统解析顺序不变。非法值 =
+  `taiji.option.invalid` 任务拒绝。锚点：`taiji-io::dns`
+  （`order_for_transport` + `SharedDns::resolve_for_transport_balanced` +
+  `SharedDns::note_family_connect`）、`taiji-http::client`
+  （`ClientConfig::address_family_balance` + `DnsAdapter`）、
+  `taiji-core::session::actor::mod`（`HTTP_TASK_OPTION_TABLE`）。
+- **RTT 感知动态租约 `--http-lease-rtt-factor`**（taiji 能力扩展；aria2 无对应
+  选项）：任务级运行时整数选项，域 `0..=60`，**默认 `24`** —— 按源站请求首字节
+  往返延迟（TTFB EWMA）缩放动态租约时长（`clamp(rtt * factor, 3s, 15s)`），
+  并在 `rtt >= 150ms` 时将租约下限提升至整块；**`0`** 恢复旧固定 3s 公式与子块
+  下限。越界值 = `taiji.option.invalid`。
+- **零停顿尾段中点切分 `--http-endgame-split`**（taiji 能力扩展；aria2 无对应
+  选项）：任务级运行时布尔选项，**默认 `true`** —— 当未分配池为空时，空闲
+  worker 在中点切分同源最慢在途 extent，原持有者沿既有连接平滑写到新边界后
+  正常结束，无需重连；**`false`** 关闭尾段切分。非法值 = `taiji.option.invalid`。
+- **单 extent HTTP 写入合并 `--http-write-coalesce`**（taiji 能力扩展；aria2 无对应
+  选项）：任务级运行时布尔选项，**默认 `true`** —— 在 `ByteTally` 与
+  `ExtentHeartbeat` 之上将连续的 HTTP 分片按 256 KiB（或 50 ms 最大驻留时间）
+  合并后下推写入，同时保持首块直通、存在下载限速时动态直通以及尾段切分边界即时
+  刷新；**`false`** 恢复 1:1 逐片直通。非法值 = `taiji.option.invalid`。锚点：
+  `taiji-http::coalesce`（`CoalescingSink`）、`taiji-http::worker`、
+  `taiji-core::session::actor::mod`（`HTTP_TASK_OPTION_TABLE`）。
 - **h2 流控窗调优 `--http2-adaptive-window` / `--http2-stream-window` /
   `--http2-connection-window`**（taiji 能力扩展 + **实验窗口**；aria2
   无窗口选项）：h2 接收流控窗面（RFC 7540 §5.2 —— 客户端宣告的接收

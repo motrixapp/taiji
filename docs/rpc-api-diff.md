@@ -893,31 +893,68 @@ differences all fall under the following entries:
     AIMD; an explicit 1 = pin to a single connection);
   - `max-tries`: retries per extent (the fork retries per download); `retry-wait`
     exponential backoff ×2 capped at 30s.
-- **h2**: taiji automatically uses HTTP/2 for HTTPS per server negotiation (h2 +
+- **h2**: taiji defaults to HTTP/1.1 (`--http-protocol=h1`) and supports opt-in
+  HTTP/2 for HTTPS via server ALPN negotiation (`--http-protocol=auto`, h2 +
   rustls ALPN); the fork is HTTP/1.1 only. Under h2, "connection count" = a
-  concurrent-stream cap semantic (abstracted by the scheduler as per-host
-  permission); the flow-control wait is already wired into the stall-detection
-  exclusion.
+  concurrent-stream cap semantic on one socket when `http2-max-connections` is 1
+  (abstracted by the scheduler as per-host permission); the flow-control wait is
+  already wired into the stall-detection exclusion.
 - **The protocol-mode switch `--http-protocol=auto|h1|h2`** (a taiji capability
   extension + an **experimental window**; aria2 has no protocol-choice option): a
-  task-level runtime option. Value domain: `auto` (default) = the h2 status quo
-  above + cleartext endpoints always HTTP/1.1 — **the default behavior is
-  unchanged**; `h1` = force HTTP/1.1 for the whole transport (ALPN advertisement
-  narrowed to http/1.1, the h2 upgrade shut off — a fallback/comparison knob);
-  `h2` = HTTP/2 prior knowledge (RFC 7540 §3.5): cleartext endpoints speak h2c
-  directly (no Upgrade, **no h1 fallback**; fails outright against h1-only peers),
-  TLS endpoints skip ALPN and speak h2 directly. Off by default (= auto), on an
-  experimental-window basis; an unknown value = a `taiji.option.invalid` task
-  rejection. The name deliberately avoids `h2c-auto`: reqwest prior knowledge is a
-  single transport-level form with no "automatic fallback" semantics, and h2c is
-  merely the projection of the `h2` value on cleartext endpoints. Anchors:
+  task-level runtime option. Value domain: `h1` (default) = HTTP/1.1 only for the
+  whole transport (ALPN advertisement narrowed to http/1.1, the h2 upgrade shut
+  off); `auto` (opt-in) = plaintext endpoints HTTP/1.1 + HTTPS negotiates h2/h1
+  via rustls ALPN; `h2` (opt-in) = HTTP/2 prior knowledge (RFC 7540 §3.5):
+  cleartext endpoints speak h2c directly (no Upgrade, **no h1 fallback**; fails
+  outright against h1-only peers), TLS endpoints skip ALPN and speak h2 directly.
+  Both `auto` and `h2` are opt-in (default = `h1`), on an experimental-window
+  basis; an unknown value = a `taiji.option.invalid` task rejection. The name
+  deliberately avoids `h2c-auto`: reqwest prior knowledge is a single
+  transport-level form with no "automatic fallback" semantics, and h2c is merely
+  the projection of the `h2` value on cleartext endpoints. Anchors:
   `taiji-http::client` (the `HttpProtocol`/`build_transport` branches),
   `taiji-core::session::actor::mod` (`parse_http_protocol`, the single parsing
   source); wire-level anchored tests = `crates/taiji-http/tests/h2_mock.rs`
-  ((1) positive cases for ALPN-negotiated status quo / h1 fallback / forced h1;
-  (2) positive and negative h2c prior-knowledge cases — the default client is
-  rejected by the preface check against an h2c-only origin; (3) single-connection
+  ((1) positive cases for default h1 / opt-in ALPN negotiation / h1 fallback /
+  explicit h1; (2) positive and negative h2c prior-knowledge cases — the default
+  client is rejected by the preface check against an h2c-only origin; (3)
+  single-connection
   multiplexing vs the h1 connection storm + flow-cap throttling observations).
+- **Adaptive dual-stack address-family selection `--http-address-family-balance`**
+  (a taiji capability extension; aria2 has no counterpart option): task-level
+  runtime boolean option, **default `true`** — on dual-stack HTTP DNS lookups,
+  the first two lookups probe IPv6 then IPv4 once each, and measured connect
+  RTT from freshly established connections then decides which family leads the
+  list passed to hyper-util's Happy Eyeballs connector while keeping the
+  opposite family immediately after it for fallback (re-probed on network
+  change or after 5 minutes idle); **`false`** preserves the system resolver
+  order unchanged. Invalid values = a `taiji.option.invalid` task rejection.
+  Anchors: `taiji-io::dns` (`order_for_transport` +
+  `SharedDns::resolve_for_transport_balanced` + `SharedDns::note_family_connect`),
+  `taiji-http::client` (`ClientConfig::address_family_balance` + `DnsAdapter`),
+- **RTT-aware dynamic lease sizing `--http-lease-rtt-factor`** (a taiji
+  capability extension; aria2 has no counterpart option): task-level runtime
+  integer option, domain `0..=60`, **default `24`** — scales dynamic lease
+  duration by per-source request turnaround latency (`clamp(rtt * factor, 3s, 15s)`)
+  and raises the lease floor to a whole block at `rtt >= 150ms`; **`0`**
+  restores the legacy fixed 3s formula and sub-block floor. Out-of-range values
+  = `taiji.option.invalid`.
+- **Zero-lag endgame midpoint splitting `--http-endgame-split`** (a taiji
+  capability extension; aria2 has no counterpart option): task-level runtime
+  boolean option, **default `true`** — when the unallocated pool is empty,
+  idle workers split the slowest same-source in-flight extent at its midpoint
+  while the original owner finishes cleanly at the new bound without
+  reconnecting; **`false`** disables endgame splitting. Invalid values =
+  `taiji.option.invalid`.
+- **Per-extent HTTP write coalescing `--http-write-coalesce`** (a taiji
+  capability extension; aria2 has no counterpart option): task-level runtime
+  boolean option, **default `true`** — coalesces contiguous per-extent HTTP
+  chunks into 256 KiB (or 50 ms) batches above `ByteTally` and
+  `ExtentHeartbeat` while passing the first chunk straight through and
+  bypassing dynamically whenever a download rate limit is active; **`false`**
+  restores 1:1 per-chunk pass-through. Invalid values = `taiji.option.invalid`.
+  Anchors: `taiji-http::coalesce` (`CoalescingSink`), `taiji-http::worker`,
+  `taiji-core::session::actor::mod` (`HTTP_TASK_OPTION_TABLE`).
 - **h2 flow-control window tuning `--http2-adaptive-window` / `--http2-stream-window`
   / `--http2-connection-window`** (a taiji capability extension + an **experimental
   window**; aria2 has no window options): the h2 receive flow-control window surface

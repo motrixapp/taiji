@@ -1220,7 +1220,14 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
                     ("http-stall-window".to_string(), "9".to_string()),
                     ("http-scheduler".to_string(), "static".to_string()),
                     ("http-max-chunk".to_string(), "8M".to_string()),
-                    ("http-protocol".to_string(), "h1".to_string()),
+                    ("http-protocol".to_string(), "auto".to_string()),
+                    (
+                        "http-address-family-balance".to_string(),
+                        "false".to_string(),
+                    ),
+                    ("http-lease-rtt-factor".to_string(), "18".to_string()),
+                    ("http-endgame-split".to_string(), "false".to_string()),
+                    ("http-write-coalesce".to_string(), "false".to_string()),
                     ("http2-stream-window".to_string(), "262144".to_string()),
                     ("http2-connection-window".to_string(), "1048576".to_string()),
                     ("http2-max-connections".to_string(), "4".to_string()),
@@ -1262,7 +1269,11 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
         ("http-stall-window", "9"),
         ("http-scheduler", "static"),
         ("http-max-chunk", "8388608"),
-        ("http-protocol", "h1"),
+        ("http-protocol", "auto"),
+        ("http-address-family-balance", "false"),
+        ("http-lease-rtt-factor", "18"),
+        ("http-endgame-split", "false"),
+        ("http-write-coalesce", "false"),
         ("http2-stream-window", "262144"),
         ("http2-connection-window", "1048576"),
         ("http2-max-connections", "4"),
@@ -1283,6 +1294,55 @@ async fn get_option_echoes_accepted_subset_across_job_shapes() {
             "HTTP task accepted key {k:?} echoes"
         );
     }
+
+    // Default HTTP task echoes default runtime values (including
+    // http-address-family-balance=true when not overridden).
+    let d_default = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec!["http://127.0.0.1:9/default.bin".into()],
+                options: BTreeMap::from([("pause".to_string(), "true".to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let echo_d_default = options_of(
+        &call(
+            &handle,
+            SessionCommand::GetOption {
+                gid: d_default.to_string(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(
+        echo_d_default
+            .get("http-address-family-balance")
+            .map(String::as_str),
+        Some("true"),
+        "HTTP task echoes default http-address-family-balance=true"
+    );
+    assert_eq!(
+        echo_d_default
+            .get("http-lease-rtt-factor")
+            .map(String::as_str),
+        Some("24"),
+        "HTTP task echoes default http-lease-rtt-factor=24"
+    );
+    assert_eq!(
+        echo_d_default.get("http-endgame-split").map(String::as_str),
+        Some("true"),
+        "HTTP task echoes default http-endgame-split=true"
+    );
+    assert_eq!(
+        echo_d_default
+            .get("http-write-coalesce")
+            .map(String::as_str),
+        Some("true"),
+        "HTTP task echoes default http-write-coalesce=true"
+    );
 
     // ---- Result domain (the no-tr magnet's explicit Error terminal ->
     // read back from the download_result row's config_json) ----

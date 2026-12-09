@@ -38,6 +38,7 @@
 //! Upstream anchor mapping: docs/design/http.md
 
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use crate::error::HttpError;
 use crate::grid::{self};
@@ -296,6 +297,24 @@ pub fn sub_block_granule(block: u64) -> u64 {
     (block / SUBBLOCK_PER_BLOCK).max(1)
 }
 
+/// Default RTT multiplier for dynamic lease sizing (`--http-lease-rtt-factor`).
+/// Target lease duration is `clamp(rtt * factor, 3s, 15s)`. Setting `0`
+/// restores the legacy fixed 3-second lease formula and sub-block floor.
+pub const DEFAULT_LEASE_RTT_FACTOR: u32 = 24;
+
+/// Maximum allowed value for `--http-lease-rtt-factor` (0..=60).
+pub const MAX_LEASE_RTT_FACTOR: u32 = 60;
+
+/// Base lease duration floor in seconds.
+const BASE_LEASE_SECS: f64 = 3.0;
+
+/// Maximum lease duration cap in seconds under high RTT.
+const MAX_LEASE_SECS: f64 = 15.0;
+
+/// RTT threshold at or above which the lease floor rises from a sub-block
+/// granule to a whole block to amortize request turnaround latency.
+const HIGH_RTT_FLOOR_THRESHOLD: Duration = Duration::from_millis(150);
+
 /// Dynamic (guided) scheduling config (line/ledger decoupling).
 ///
 /// Separate from [`SchedulerConfig`]: static's `split`/`min_split_size` are
@@ -312,6 +331,9 @@ pub struct GuidedConfig {
     pub block_size: u64,
     /// Maximum extent size (`--http-max-chunk`, default 32MiB; must be >= the block granule).
     pub max_chunk: u64,
+    /// RTT multiplier for lease duration (`--http-lease-rtt-factor`, default 24,
+    /// domain `0..=60`; `0` disables RTT-aware sizing and uses the legacy 3s formula).
+    pub lease_rtt_factor: u32,
 }
 
 impl Default for GuidedConfig {
@@ -319,6 +341,7 @@ impl Default for GuidedConfig {
         GuidedConfig {
             block_size: grid::DEFAULT_BLOCK_SIZE,
             max_chunk: 32 * 1024 * 1024,
+            lease_rtt_factor: DEFAULT_LEASE_RTT_FACTOR,
         }
     }
 }
@@ -329,7 +352,8 @@ impl GuidedConfig {
     /// 256KiB..16MiB}; `max_chunk` >= the block granule (an inverted clamp
     /// domain would panic in the allocation face, so it must be rejected at
     /// the config face — lease floor [`sub_block_granule`] <= block granule
-    /// <= max-chunk keeps the clamp domain ordered).
+    /// <= max-chunk keeps the clamp domain ordered); `lease_rtt_factor` in
+    /// `0..=MAX_LEASE_RTT_FACTOR`.
     pub fn validate(&self) -> Result<(), HttpError> {
         grid::validate_block_size(self.block_size)?;
         if self.max_chunk < self.block_size {
@@ -338,6 +362,15 @@ impl GuidedConfig {
                 value: format!(
                     "{} (must be >= block size {})",
                     self.max_chunk, self.block_size
+                ),
+            });
+        }
+        if self.lease_rtt_factor > MAX_LEASE_RTT_FACTOR {
+            return Err(HttpError::OptionInvalid {
+                option: "--http-lease-rtt-factor",
+                value: format!(
+                    "{} (expected 0..={MAX_LEASE_RTT_FACTOR})",
+                    self.lease_rtt_factor
                 ),
             });
         }
@@ -403,10 +436,16 @@ impl GuidedConfig {
 ///   sub-blocks, so a whole-block floor stays whole after alignment). The
 ///   only exception is the `min(len, remaining)` file-tail truncation (the
 ///   last block may be partial).
-fn compose_len(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure lease-sizing helper taking all formula inputs explicitly"
+)]
+fn compose_len_with_rtt(
     remaining: u64,
     active_workers: usize,
     rate_bps: Option<f64>,
+    rtt: Option<Duration>,
+    lease_rtt_factor: u32,
     granule: u64,
     max_chunk: u64,
     block: u64,
@@ -416,33 +455,56 @@ fn compose_len(
     // integer-division identity) — the literal 2*w wraps at the top of the
     // w domain (usize::MAX); the nested form is identical and has no
     // overflow face.
-    let guided = remaining / 2 / w;
-    // Thin-zone whole-block floor: when the guided share drops below the
-    // block granule (iff remaining < 2W*block), clamp back up to a whole
-    // block so tail leases stay whole instead of fragmenting (fragmented
-    // leases amortize more request rounds per byte). The floor applies to
-    // the guided term before the min with the rate term: the 3s lease-cap
-    // semantics for slow sources are preserved and the max composition
-    // keeps len monotone in remaining (a floor after the clamp would let
-    // the lower bound jump at the boundary). Endgame (remaining blocks < W)
-    // never reaches this formula — the single sub-block arm and the steal
-    // decision face bypass it.
-    let guided = guided.max(block);
+    let guided = (remaining / 2 / w).max(block);
+    let (hold_secs, floor) = if lease_rtt_factor == 0 {
+        (BASE_LEASE_SECS, granule)
+    } else {
+        let hold = match rtt {
+            Some(l) => {
+                (l.as_secs_f64() * lease_rtt_factor as f64).clamp(BASE_LEASE_SECS, MAX_LEASE_SECS)
+            }
+            None => BASE_LEASE_SECS,
+        };
+        let floor = match rtt {
+            Some(l) if l >= HIGH_RTT_FLOOR_THRESHOLD => block,
+            _ => granule,
+        };
+        (hold, floor)
+    };
     let rate_term = match rate_bps {
-        Some(r) if r > 0.0 => ((r * 3.0) as u64 / w).max(1),
+        Some(r) if r > 0.0 => ((r * hold_secs) as u64 / w).max(1),
         // EWMA unestablished/non-positive -> block-granule lease (see above).
         _ => block,
     };
     let raw = guided.min(rate_term);
     // Clamp domain ordering is guaranteed by GuidedConfig::validate
     // (max_chunk >= block >= granule).
-    let clamped = raw.clamp(granule, max_chunk);
+    let clamped = raw.clamp(floor, max_chunk);
     let aligned = (clamped / granule) * granule;
-    // The clamp floor is the alignment granularity, so alignment never cuts
-    // below 1 sub-block (defensive clamp, same semantics; blocks are whole
-    // multiples of sub-blocks, so a whole-block floor stays whole).
-    let aligned = aligned.max(granule);
+    // `block` is a whole multiple of `granule`, so `floor` stays aligned.
+    let aligned = aligned.max(floor);
     aligned.min(remaining)
+}
+
+#[cfg(test)]
+fn compose_len(
+    remaining: u64,
+    active_workers: usize,
+    rate_bps: Option<f64>,
+    granule: u64,
+    max_chunk: u64,
+    block: u64,
+) -> u64 {
+    compose_len_with_rtt(
+        remaining,
+        active_workers,
+        rate_bps,
+        None,
+        0,
+        granule,
+        max_chunk,
+        block,
+    )
 }
 
 /// Endgame predicate (the single criterion): endgame begins when the
@@ -504,6 +566,8 @@ pub struct GuidedPlan {
     /// fixed once at build time).
     granule: u64,
     max_chunk: u64,
+    /// RTT multiplier for dynamic lease sizing (`0` = legacy 3s formula).
+    lease_rtt_factor: u32,
     total_len: u64,
     /// Block 0 head slot at 1-block granularity, claimed first; `None` if block 0 is done (resume).
     head: Option<(u64, Extent)>,
@@ -573,6 +637,7 @@ impl GuidedPlan {
             block,
             granule: sub_block_granule(block),
             max_chunk: config.max_chunk,
+            lease_rtt_factor: config.lease_rtt_factor,
             total_len,
             head,
             free,
@@ -604,7 +669,17 @@ impl GuidedPlan {
         active_workers: usize,
         rate_bps: Option<f64>,
     ) -> Option<(u64, Extent)> {
-        self.pop_len(self.next_len(active_workers, rate_bps))
+        self.pop_next_with_rtt(active_workers, rate_bps, None)
+    }
+
+    /// Next extent with an optional per-source turnaround RTT observation.
+    pub fn pop_next_with_rtt(
+        &mut self,
+        active_workers: usize,
+        rate_bps: Option<f64>,
+        rtt: Option<Duration>,
+    ) -> Option<(u64, Extent)> {
+        self.pop_len(self.next_len_with_rtt(active_workers, rate_bps, rtt))
     }
 
     /// The composition formula's output length for the **current pool
@@ -613,14 +688,35 @@ impl GuidedPlan {
     /// carves once via [`Self::pop_len`] — arbitration never rewrites
     /// formula semantics.
     pub fn next_len(&self, active_workers: usize, rate_bps: Option<f64>) -> u64 {
-        compose_len(
+        self.next_len_with_rtt(active_workers, rate_bps, None)
+    }
+
+    /// Composition formula output length with an optional per-source RTT
+    /// observation.
+    pub fn next_len_with_rtt(
+        &self,
+        active_workers: usize,
+        rate_bps: Option<f64>,
+        rtt: Option<Duration>,
+    ) -> u64 {
+        compose_len_with_rtt(
             self.remaining_bytes,
             active_workers,
             rate_bps,
+            rtt,
+            self.lease_rtt_factor,
             self.granule,
             self.max_chunk,
             self.block,
         )
+    }
+
+    /// Allocate a fresh runtime extent sequence number (used by endgame
+    /// midpoint splitting to assign a unique identity to the split tail).
+    pub fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
     }
 
     /// Allocate the next extent of the given byte length (block 0 first;
@@ -1421,6 +1517,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         let mut plan =
             GuidedPlan::build(total, &cfg, &|_| false).unwrap_or_else(|e| panic!("plan: {e}"));
@@ -1554,6 +1651,7 @@ mod tests {
             let cfg = GuidedConfig {
                 block_size: bs,
                 max_chunk,
+                ..GuidedConfig::default()
             };
             let mut plan = GuidedPlan::build(total, &cfg, &is_done)
                 .unwrap_or_else(|e| panic!("round {round}: {e}"));
@@ -1688,6 +1786,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         let blocks = 64u64;
         let mut plan = GuidedPlan::build(blocks * bs, &cfg, &|_| false)
@@ -1720,6 +1819,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 4 * bs,
+            ..GuidedConfig::default()
         };
 
         // Cold start: the head is claimed first at 1 block, then from block 1.
@@ -1783,6 +1883,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 32 * bs,
+            ..GuidedConfig::default()
         };
         let blocks = 64u64;
         let total = blocks * bs;
@@ -1904,6 +2005,7 @@ mod tests {
         let inverted = GuidedConfig {
             block_size: 4 * 1024 * 1024,
             max_chunk: 4 * 1024 * 1024 - 1,
+            ..GuidedConfig::default()
         };
         match inverted.validate() {
             Err(HttpError::OptionInvalid { option, value }) => {
@@ -1918,6 +2020,7 @@ mod tests {
         let exact = GuidedConfig {
             block_size: 4 * 1024 * 1024,
             max_chunk: 4 * 1024 * 1024,
+            ..GuidedConfig::default()
         };
         exact
             .validate()
@@ -1963,6 +2066,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         // 10 whole blocks + unclaimed head -> 10.
         let mut plan =
@@ -2011,6 +2115,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         // 9 blocks - 100B: partial last block.
         let total = 9 * bs - 100;
@@ -2103,6 +2208,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         let total = BLOCKS * bs;
         let mut plan =
@@ -2290,6 +2396,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 32 * 1024 * 1024,
+            ..GuidedConfig::default()
         };
         let mut plan =
             GuidedPlan::build(total, &cfg, &|_| false).unwrap_or_else(|e| panic!("plan: {e}"));
@@ -2408,6 +2515,7 @@ mod tests {
         let cfg = GuidedConfig {
             block_size: bs,
             max_chunk: 8 * bs,
+            ..GuidedConfig::default()
         };
         let mut plan = GuidedPlan::build(total, &cfg, &|b| done0.contains(&b))
             .unwrap_or_else(|e| panic!("plan: {e}"));
@@ -2494,6 +2602,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: 8 * bs,
+                ..GuidedConfig::default()
             },
             &|_| false,
         )
@@ -2636,5 +2745,194 @@ mod tests {
             static_share > 0.40,
             "static control: time share of the last 10% of content {static_share:.3} <= 40%"
         );
+    }
+
+    #[test]
+    fn rtt_aware_lease_sizing_decision_table() {
+        let block = 4 * 1024 * 1024;
+        let granule = sub_block_granule(block); // 1 MiB
+        let max_chunk = 32 * 1024 * 1024;
+        let remaining = 512 * 1024 * 1024;
+        let w = 4usize;
+
+        // 1. factor = 0 is bit-for-bit identical to legacy compose_len across all RTTs & rates.
+        let rtts = [
+            None,
+            Some(Duration::from_millis(20)),
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(117)),
+            Some(Duration::from_millis(150)),
+            Some(Duration::from_millis(300)),
+            Some(Duration::from_millis(400)),
+            Some(Duration::from_millis(2000)),
+        ];
+        let rates = [None, Some(512.0 * 1024.0), Some(8.0 * 1024.0 * 1024.0)];
+        for rtt in rtts {
+            for rate in rates {
+                let legacy = compose_len(remaining, w, rate, granule, max_chunk, block);
+                let zero_factor =
+                    compose_len_with_rtt(remaining, w, rate, rtt, 0, granule, max_chunk, block);
+                assert_eq!(
+                    zero_factor, legacy,
+                    "factor=0 must match legacy compose_len for rtt={rtt:?} rate={rate:?}"
+                );
+            }
+        }
+
+        // 2. Warmup (rate = None) yields block-granule lease regardless of RTT.
+        for rtt in rtts {
+            assert_eq!(
+                compose_len_with_rtt(
+                    remaining,
+                    w,
+                    None,
+                    rtt,
+                    DEFAULT_LEASE_RTT_FACTOR,
+                    granule,
+                    max_chunk,
+                    block
+                ),
+                block,
+                "warmup must stay at block size for rtt={rtt:?}"
+            );
+        }
+
+        // 3. Steady-state RTT scaling: low RTT (20ms/80ms/117ms) clamps to 3s;
+        //    high RTT (150ms/300ms/400ms) scales proportionally up to 15s cap (2000ms).
+        let rate = Some(4.0 * 1024.0 * 1024.0); // 4 MiB/s aggregate -> 1 MiB/s per worker
+        let at_20ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(20)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        let at_80ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(80)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        let at_117ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(117)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        assert_eq!(at_20ms, 3 * granule);
+        assert_eq!(at_80ms, 3 * granule);
+        assert_eq!(at_117ms, 3 * granule);
+
+        let at_150ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(150)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        // 150ms * 24 = 3.6s -> 3.6 MiB/worker -> floor raised to block (4 MiB) at >= 150ms!
+        assert_eq!(at_150ms, block);
+
+        let at_300ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(300)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        // 300ms * 24 = 7.2s -> 7.2 MiB -> aligned down to 7 MiB
+        assert_eq!(at_300ms, 7 * granule);
+
+        let at_400ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(400)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        // 400ms * 24 = 9.6s -> 9.6 MiB -> aligned down to 9 MiB
+        assert_eq!(at_400ms, 9 * granule);
+
+        let at_2000ms = compose_len_with_rtt(
+            remaining,
+            w,
+            rate,
+            Some(Duration::from_millis(2000)),
+            24,
+            granule,
+            max_chunk,
+            block,
+        );
+        // 2000ms * 24 = 48s -> clamped to 15s -> 15 MiB
+        assert_eq!(at_2000ms, 15 * granule);
+
+        // 4. Slow source at >= 150ms RTT still gets whole-block floor, while < 150ms gets granule.
+        let slow_rate = Some(256.0 * 1024.0);
+        assert_eq!(
+            compose_len_with_rtt(
+                remaining,
+                w,
+                slow_rate,
+                Some(Duration::from_millis(117)),
+                24,
+                granule,
+                max_chunk,
+                block
+            ),
+            granule
+        );
+        assert_eq!(
+            compose_len_with_rtt(
+                remaining,
+                w,
+                slow_rate,
+                Some(Duration::from_millis(150)),
+                24,
+                granule,
+                max_chunk,
+                block
+            ),
+            block
+        );
+
+        // 5. GuidedConfig::validate accepts 0..=60 and rejects > 60.
+        for valid in [0, 24, MAX_LEASE_RTT_FACTOR] {
+            let cfg = GuidedConfig {
+                lease_rtt_factor: valid,
+                ..GuidedConfig::default()
+            };
+            assert!(cfg.validate().is_ok(), "factor={valid} must be valid");
+        }
+        let invalid = GuidedConfig {
+            lease_rtt_factor: MAX_LEASE_RTT_FACTOR + 1,
+            ..GuidedConfig::default()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(HttpError::OptionInvalid {
+                option: "--http-lease-rtt-factor",
+                ..
+            })
+        ));
     }
 }

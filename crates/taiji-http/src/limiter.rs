@@ -33,6 +33,14 @@ pub struct HttpLimiter {
     limits: Option<Arc<LimiterSet>>,
 }
 
+impl std::fmt::Debug for HttpLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpLimiter")
+            .field("down_limited", &self.is_down_limited())
+            .finish()
+    }
+}
+
 /// One download permit: carries its wait duration (the
 /// dynamic-scheduling observation seam; see [`RateSampleReporter`]).
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,6 +59,14 @@ impl HttpLimiter {
     /// Attach the dual-bucket series topology (`None` = pass-through).
     pub fn new(limits: Option<Arc<LimiterSet>>) -> Self {
         HttpLimiter { limits }
+    }
+
+    /// Returns whether either the global or per-task download bucket currently
+    /// enforces a finite rate limit.
+    pub fn is_down_limited(&self) -> bool {
+        self.limits.as_ref().is_some_and(|set| {
+            !set.global.down.is_unlimited() || !set.per_torrent.down.is_unlimited()
+        })
     }
 
     /// Download-direction permit: global first, then task-level (the
@@ -129,6 +145,11 @@ impl ThrottledSink {
             reporter: Some(reporter),
         }
     }
+
+    /// Returns a cheap clone of the attached download rate limiter.
+    pub fn limiter(&self) -> HttpLimiter {
+        self.limiter.clone()
+    }
 }
 
 impl SegmentSink for ThrottledSink {
@@ -148,9 +169,7 @@ impl SegmentSink for ThrottledSink {
             while position < bytes.len() {
                 // Bound each limited write so disk/progress updates remain
                 // responsive even when the HTTP stack yields a large frame.
-                let limited = limiter.limits.as_ref().is_some_and(|set| {
-                    !set.global.down.is_unlimited() || !set.per_torrent.down.is_unlimited()
-                });
+                let limited = limiter.is_down_limited();
                 let length =
                     (bytes.len() - position).min(if limited { 16 * 1024 } else { usize::MAX });
                 let permit = limiter.acquire_down(length as u64).await;

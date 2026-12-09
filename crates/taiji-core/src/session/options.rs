@@ -1326,11 +1326,39 @@ pub const DECLARED_OPTION_DIFFS: &[(&str, &str)] = &[
     ),
     (
         "http-protocol",
-        "extension + experimental window: protocol form auto|h1|h2. auto (default) = the ruled current state:\
-         plaintext h1 plus rustls ALPN negotiation with h2/h1 fallback on https — behavior unchanged;\
-         h1 = http1_only, upgrade paths shut off; h2 = HTTP/2 prior knowledge, h2c on plaintext\
-         endpoints, no Upgrade and no fallback, fails outright against h1-only peers —\
-         experimental-window semantics. No aria2 protocol-selection option — capability extension)",
+        "extension + experimental window: protocol form auto|h1|h2. h1 (default) = http1_only \
+         (ALPN narrowed to http/1.1, upgrade paths shut off); auto (opt-in) = plaintext h1 plus \
+         rustls ALPN negotiation with h2/h1 fallback on https; h2 (opt-in) = HTTP/2 prior \
+         knowledge, h2c on plaintext endpoints, no Upgrade and no fallback, fails outright \
+         against h1-only peers — experimental-window semantics. No aria2 protocol-selection \
+         option — capability extension)",
+    ),
+    (
+        "http-address-family-balance",
+        "extension: adaptive HTTP dual-stack address-family selection, default true = probe \
+         IPv6 then IPv4 once on the first two dual-stack DNS lookups and let measured connect \
+         RTT decide the leading family while keeping the opposite family for Happy Eyeballs \
+         fallback (re-probed on network change or after 5 minutes idle); false = system \
+         resolver order unchanged. No aria2 counterpart — transport-layer extension",
+    ),
+    (
+        "http-lease-rtt-factor",
+        "extension: RTT multiplier for dynamic HTTP lease sizing, domain 0..=60, default 24 \
+         (target lease = clamp(rtt * factor, 3s, 15s) with whole-block floor at RTT >= 150ms; \
+         0 = legacy fixed 3s formula and sub-block floor). No aria2 counterpart — dynamic-scheduling extension",
+    ),
+    (
+        "http-endgame-split",
+        "extension: zero-lag endgame midpoint splitting for dynamic HTTP scheduling, default true \
+         (when the unallocated pool is empty, idle workers split a same-source in-flight extent at \
+         its midpoint without reconnecting the owner; false = disabled). No aria2 counterpart — dynamic-scheduling extension",
+    ),
+    (
+        "http-write-coalesce",
+        "extension: per-extent HTTP write coalescing, default true (buffers contiguous chunks up \
+         to 256 KiB or 50 ms above ByteTally and ExtentHeartbeat while passing the first chunk \
+         through immediately and bypassing dynamically when a download rate limit is active; \
+         false = 1:1 per-chunk pass-through). No aria2 counterpart — data-plane extension",
     ),
     (
         "http2-adaptive-window",
@@ -2808,6 +2836,13 @@ pub(crate) const HTTP_RUNTIME_OPTION_NAMES: &[&str] = &[
     // Protocol shape (experimental: the h2c prior-knowledge plaintext
     // switch).
     "http-protocol",
+    // Adaptive dual-stack address-family selection for HTTP transport DNS lookups.
+    "http-address-family-balance",
+    // RTT-aware dynamic lease sizing multiplier, zero-lag endgame splitting,
+    // and per-extent HTTP write coalescing.
+    "http-lease-rtt-factor",
+    "http-endgame-split",
+    "http-write-coalesce",
     // h2 flow-control windows (experimental: adaptive windows +
     // per-stream/per-connection initial windows).
     "http2-adaptive-window",

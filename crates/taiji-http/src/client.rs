@@ -67,22 +67,19 @@ pub const MAX_REDIRECT_DRAIN_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_H2_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 pub const DEFAULT_H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 
-/// HTTP protocol shape (`--http-protocol=auto|h1|h2`; default `Auto` =
-/// current behavior, unchanged).
+/// HTTP protocol shape (`--http-protocol=auto|h1|h2`; default `Http1`).
 ///
-/// - `Auto` (default): plaintext endpoints use http/1.1; https
-///   negotiates via rustls ALPN (h2 when the server advertises it,
-///   http/1.1 fallback otherwise). This is the status quo once reqwest's
-///   `http2` feature is enabled — the anchor value for unchanged
-///   default behavior.
-/// - `Http1`: http/1.1 only ([`reqwest::ClientBuilder::
-/// http1_only`]; the ALPN advertisement narrows to http/1.1) — a
-///   fallback/control knob that shuts the h2 upgrade path.
-/// - `Http2`: HTTP/2 prior knowledge (RFC 7540 §3.5,
-///   [`reqwest::ClientBuilder::
-/// http2_prior_knowledge`]): plaintext endpoints speak h2c directly
-///   (no Upgrade, **no h1 fallback**); https endpoints speak h2
-///   directly over TLS (no ALPN). Experimental: it fails outright
+/// - `Http1` (default): http/1.1 only ([`reqwest::ClientBuilder::http1_only`];
+///   the ALPN advertisement narrows to http/1.1, shutting off the h2 upgrade
+///   path so multi-connection downloads open distinct TCP connections).
+/// - `Auto` (opt-in): plaintext endpoints use http/1.1; https negotiates via
+///   rustls ALPN (h2 when the server advertises it, http/1.1 fallback
+///   otherwise). Under h2, "connection count" means concurrent streams
+///   multiplexed onto one socket when `http2_max_connections` is 1.
+/// - `Http2` (opt-in): HTTP/2 prior knowledge (RFC 7540 §3.5,
+///   [`reqwest::ClientBuilder::http2_prior_knowledge`]): plaintext endpoints
+///   speak h2c directly (no Upgrade, **no h1 fallback**); https endpoints
+///   speak h2 directly over TLS (no ALPN). Experimental: it fails outright
 ///   against h1-only peers, hence off by default.
 ///
 /// No separate `h2c` value and no `h2c-auto` naming: reqwest prior
@@ -93,12 +90,12 @@ pub const DEFAULT_H2_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 /// pairs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HttpProtocol {
-    /// Negotiated status quo (default): plaintext h1 + https ALPN (h2 preferred, h1 fallback).
-    #[default]
+    /// Opt-in negotiated mode: plaintext h1 + https ALPN (h2 preferred, h1 fallback).
     Auto,
-    /// Force http/1.1 (h2 upgrade shut off).
+    /// HTTP/1.1 only (default; ALPN narrowed to http/1.1, h2 upgrade shut off).
+    #[default]
     Http1,
-    /// HTTP/2 prior knowledge (plaintext = h2c; no fallback; experimental).
+    /// Opt-in HTTP/2 prior knowledge (plaintext = h2c; no fallback; experimental).
     Http2,
 }
 
@@ -225,8 +222,11 @@ pub struct ClientConfig {
     /// Part of the bucket key. Effective surface =
     /// [`build_transport`] `ClientBuilder::tls_version_min`.
     pub min_tls_version: Option<MinTlsVersion>,
-    /// HTTP protocol shape (`--http-protocol`; default `Auto` = current
-    /// behavior, plaintext h2c is experimental).
+    /// HTTP protocol shape (`--http-protocol`; default `Http1` = HTTP/1.1
+    /// only; `Auto` is opt-in ALPN-negotiated h2/h1 multiplexing where
+    /// "connection count" means concurrent streams on one socket when
+    /// `http2_max_connections` is 1; `Http2` prior-knowledge h2/h2c is
+    /// opt-in and experimental).
     pub http_protocol: HttpProtocol,
     /// h2 adaptive flow-control receive window (`--http2-adaptive-window`,
     /// experimental; default false = static engine defaults 8MiB/16MiB —
@@ -281,6 +281,16 @@ pub struct ClientConfig {
     /// `HttpTaskOpts.local_address` (a startup-time session global, no
     /// per-task option face).
     pub local_address: Option<std::net::IpAddr>,
+    /// Adaptive dual-stack address-family selection
+    /// (`--http-address-family-balance`, default `true`): when enabled, the
+    /// first two dual-stack HTTP DNS resolutions for a host probe IPv6 then
+    /// IPv4 once each, and measured connect RTT then decides which family
+    /// leads the list returned to hyper-util's Happy Eyeballs connector while
+    /// keeping the opposite family immediately after it for fallback
+    /// (re-probed on network change or after 5 minutes idle). Set to `false`
+    /// to preserve the system resolver order unchanged. Part of the shared
+    /// pool bucket key.
+    pub address_family_balance: bool,
 }
 
 impl Default for ClientConfig {
@@ -309,6 +319,7 @@ impl Default for ClientConfig {
             http2_max_connections: 1,
             http2_keep_alive_interval: None,
             local_address: None,
+            address_family_balance: true,
         }
     }
 }
@@ -378,6 +389,14 @@ pub struct HttpClient {
     /// wiring, not transport configuration (same rule as the
     /// [`DnsAdapter`] resolver note).
     metrics: Arc<MetricsRegistry>,
+    /// Per-client freshly-established connection counter incremented by
+    /// [`crate::conn_timing::ConnTimingLayer`] on each successful connect.
+    /// Read around `RequestBuilder::send()` so only brand-new connections
+    /// (not pooled keep-alive reuse) report connect-RTT samples into
+    /// [`Self::dns`]. **Not** part of the [`ClientConfig`] bucket key —
+    /// observability wiring, not transport configuration (same rule as
+    /// [`Self::metrics`]).
+    conn_established: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for HttpClient {
@@ -633,7 +652,20 @@ impl HttpClient {
                 cfg.pinned_resolve.push((host.clone(), *addr));
             }
         }
-        Self::build_standalone(cfg, (*self.jar).clone(), Arc::clone(&self.metrics))
+        Self::build_with_dns(
+            cfg,
+            (*self.jar).clone(),
+            Arc::clone(&self.metrics),
+            Arc::clone(&self.dns),
+        )
+    }
+
+    /// Build a standalone client wired to an isolated [`SharedDns`] instance
+    /// (test seam for asserting per-host family connect-RTT sampling without
+    /// touching the process-wide resolver).
+    #[cfg(test)]
+    fn with_dns(cfg: ClientConfig, dns: Arc<SharedDns>) -> Result<Self, HttpError> {
+        Self::build_with_dns(cfg, CookieJar::new(), Arc::new(MetricsRegistry::new()), dns)
     }
 
     /// The active pin table (read face for the pin consumers and the
@@ -652,20 +684,37 @@ impl HttpClient {
         jar: CookieJar,
         metrics: Arc<MetricsRegistry>,
     ) -> Result<Self, HttpError> {
+        Self::build_with_dns(cfg, jar, metrics, SharedDns::shared_default())
+    }
+
+    fn build_with_dns(
+        cfg: ClientConfig,
+        jar: CookieJar,
+        metrics: Arc<MetricsRegistry>,
+        dns: Arc<SharedDns>,
+    ) -> Result<Self, HttpError> {
         let k = cfg.http2_max_connections.max(1) as usize;
+        let conn_established = Arc::new(AtomicU64::new(0));
         let mut inners = Vec::with_capacity(k);
         for _ in 0..k {
-            inners.push(build_transport(&cfg, true, &metrics)?);
+            inners.push(build_transport(
+                &cfg,
+                true,
+                &metrics,
+                &dns,
+                &conn_established,
+            )?);
         }
-        let raw = build_transport(&cfg, false, &metrics)?;
+        let raw = build_transport(&cfg, false, &metrics, &dns, &conn_established)?;
         Ok(Self {
             inner: inners.into_boxed_slice(),
             raw,
             cfg: Arc::new(cfg),
             jar: Arc::new(jar),
             rr: Arc::new(AtomicU64::new(0)),
-            dns: SharedDns::shared_default(),
+            dns,
             metrics,
+            conn_established,
         })
     }
 
@@ -885,10 +934,40 @@ impl HttpClient {
                 identity_encoding,
                 pending_auth.take().as_deref(),
             );
+            // Warm the shared DNS cache before starting the connect stopwatch
+            // during the initial probe window so a cold DNS lookup never
+            // inflates the first probed address family's connect-RTT sample.
+            if self.cfg.address_family_balance
+                && self.cfg.proxy.is_none()
+                && self.cfg.proxy_https.is_none()
+                && let Some(host) = current.domain()
+                && self.dns.family_preference(host).is_none()
+                && !self
+                    .cfg
+                    .pinned_resolve
+                    .iter()
+                    .any(|(h, _)| h.eq_ignore_ascii_case(host))
+            {
+                let _ = self.dns.resolve_for_transport(host, 0).await;
+            }
+            let conn_before = self.conn_established.load(Ordering::Acquire);
+            let send_started = Instant::now();
             let mut resp = rb
                 .send()
                 .await
                 .map_err(|e| transport_err_counted(self.metrics.http(), e))?;
+            // Feed per-host address-family connect-RTT samples only when
+            // adaptive family selection is enabled and this call actually
+            // established a fresh connection (pooled reuse leaves
+            // `conn_established` unchanged).
+            if self.cfg.address_family_balance
+                && self.conn_established.load(Ordering::Acquire) > conn_before
+                && let Some(host) = current.domain()
+                && let Some(peer) = resp.remote_addr()
+            {
+                self.dns
+                    .note_family_connect(host, peer.ip(), send_started.elapsed());
+            }
             let status = resp.status();
 
             // Task cookie capture: Set-Cookie from both 3xx hop and
@@ -1359,31 +1438,41 @@ fn validate_range_echo(headers: &reqwest::header::HeaderMap, start: u64) -> Resu
     }
 }
 
-/// reqwest DNS adapter, a **zero-logic thin shell**: the orphan rule
-/// requires `impl reqwest::dns::Resolve` to live in the same crate as
-/// the type, so all bridging logic is single-sourced in taiji-io
-/// `SharedDns::resolve_for_transport` — this shell only calls the
-/// bridge function and converts types, with no branching (logic growing
-/// in the shell is the design-guard signal to re-open the wiring
-/// approach). The process-level default instance is wired via
-/// [`SharedDns::shared_default`] (TTL cache + 30s resolve timeout +
-/// cache shared with the BT tracker surface; behavior described in the
-/// taiji-io `dns` module docs). **Not part of the [`ClientConfig`]
-/// bucket key**: the resolver is process-level wiring, not task
-/// configuration (equal-config tasks still share transport instances —
-/// [`SHARED_CLIENTS`] bucketing regression-locked).
-struct DnsAdapter(std::sync::Arc<SharedDns>);
+/// reqwest DNS adapter, a **thin shell**: the orphan rule requires
+/// `impl reqwest::dns::Resolve` to live in the same crate as the type, so
+/// all resolution and dual-stack ordering logic is single-sourced in
+/// taiji-io (`SharedDns::resolve_for_transport_balanced` /
+/// `SharedDns::resolve_for_transport`). This shell only dispatches on
+/// `balance_families` and converts types. The process-level default
+/// instance is wired via [`SharedDns::shared_default`] (TTL cache + 30s
+/// resolve timeout + cache shared with the BT tracker surface; behavior
+/// described in the taiji-io `dns` module docs). The [`SharedDns`]
+/// instance itself is process-level wiring (not part of the
+/// [`ClientConfig`] bucket key), whereas
+/// [`ClientConfig::address_family_balance`] is part of the bucket key so
+/// balanced and system-ordered transports bucket separately in
+/// [`SHARED_CLIENTS`].
+struct DnsAdapter {
+    dns: std::sync::Arc<SharedDns>,
+    balance_families: bool,
+}
 
 impl reqwest::dns::Resolve for DnsAdapter {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let dns = self.0.clone();
+        let dns = self.dns.clone();
+        let balance_families = self.balance_families;
         let host = name.as_str().to_string();
         Box::pin(async move {
             // Port always passed as 0: hyper-util completes a port 0 in
             // resolver results per scheme convention / overrides it with
             // the explicit URL port (cache entries hold only IpAddr; the
             // port is synthesized by hyper-util, nothing carries it).
-            match dns.resolve_for_transport(&host, 0).await {
+            let result = if balance_families {
+                dns.resolve_for_transport_balanced(&host, 0).await
+            } else {
+                dns.resolve_for_transport(&host, 0).await
+            };
+            match result {
                 Ok(addrs) => Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs),
                 Err(e) => Err(taiji_io::dns::box_resolve_error(e)),
             }
@@ -1402,6 +1491,8 @@ fn build_transport(
     cfg: &ClientConfig,
     auto_decompress: bool,
     metrics: &Arc<MetricsRegistry>,
+    dns: &Arc<SharedDns>,
+    conn_established: &Arc<AtomicU64>,
 ) -> Result<Client, HttpError> {
     // TLS provider: the workspace TLS stack is uniformly ring — with the
     // rustls-no-provider setup, every reqwest build point reads the
@@ -1410,10 +1501,13 @@ fn build_transport(
     // it).
     taiji_io::tls::install_ring_provider_default();
     let mut builder = Client::builder()
-        // DNS surface: process-level shared resolver service (the
-        // resolver is not part of ClientConfig — bucket key unchanged,
-        // see the [`DnsAdapter`] note).
-        .dns_resolver(Arc::new(DnsAdapter(SharedDns::shared_default())))
+        // DNS surface: shared resolver service; the `SharedDns` instance is
+        // process-level wiring while `cfg.address_family_balance` is part of
+        // the ClientConfig bucket key (see the [`DnsAdapter`] note).
+        .dns_resolver(Arc::new(DnsAdapter {
+            dns: Arc::clone(dns),
+            balance_families: cfg.address_family_balance,
+        }))
         .user_agent(cfg.user_agent.clone())
         // Manual redirects: reqwest does not follow; the loop is controlled in this layer.
         .redirect(reqwest::redirect::Policy::none())
@@ -1429,9 +1523,10 @@ fn build_transport(
         // resolver/pinning table live in the base connector below this
         // layer, so pinning stacking semantics are unchanged. Data/probe
         // instances feed at the same layer and share one registry.
-        .connector_layer(crate::conn_timing::ConnTimingLayer::new(Arc::clone(
-            metrics,
-        )));
+        .connector_layer(crate::conn_timing::ConnTimingLayer::new(
+            Arc::clone(metrics),
+            Arc::clone(conn_established),
+        ));
     // DNS pinning (the media SSRF connection-pin face;
     // also the wire-cross-validation surface): keys matched lowercase
     // per reqwest normalization. reqwest's overrides layer wraps **above**
@@ -1536,10 +1631,11 @@ fn build_transport(
     if let Some(v) = cfg.min_tls_version {
         builder = builder.tls_version_min(v.to_reqwest());
     }
-    // Protocol shape (`--http-protocol`): Auto = status quo (reqwest's
-    // default already advertises h2+http/1.1 via ALPN); Http1 = upgrade
-    // path shut; Http2 = prior knowledge (plaintext h2c, no fallback —
-    // experimental, semantics in [`HttpProtocol`]).
+    // Protocol shape (`--http-protocol`): Http1 (default) narrows ALPN to
+    // http/1.1 and shuts off h2 upgrades; Auto (opt-in) leaves reqwest's
+    // ALPN h2+http/1.1 negotiation enabled; Http2 (opt-in) uses prior
+    // knowledge (plaintext h2c, no fallback — experimental, semantics in
+    // [`HttpProtocol`]).
     builder = match cfg.http_protocol {
         HttpProtocol::Auto => builder,
         HttpProtocol::Http1 => builder.http1_only(),
@@ -2170,13 +2266,12 @@ mod tests {
         assert!(cfg.allow_insecure_downgrade);
     }
 
-    /// Protocol shape switch: default Auto (the status quo anchor);
-    /// transport instances build for all three values (builder branches —
-    /// wire-level assertions for negotiation/fallback/h2c live in
-    /// tests/h2_mock.rs).
+    /// Protocol shape switch: default Http1; transport instances build
+    /// for all three values (builder branches — wire-level assertions for
+    /// default h1/ALPN/fallback/h2c live in tests/h2_mock.rs).
     #[test]
     fn http_protocol_default_and_builder_branches() {
-        assert_eq!(ClientConfig::default().http_protocol, HttpProtocol::Auto);
+        assert_eq!(ClientConfig::default().http_protocol, HttpProtocol::Http1);
         for protocol in [HttpProtocol::Auto, HttpProtocol::Http1, HttpProtocol::Http2] {
             let cfg = ClientConfig {
                 http_protocol: protocol,
@@ -2230,6 +2325,28 @@ mod tests {
         // Round-robin advances across clones (one Arc counter; the modulo stays in range with K=4).
         let _ = c2.data_transport();
         let _ = client.data_transport();
+    }
+
+    /// Adaptive dual-stack family selection: default true; toggling to false
+    /// produces a distinct `ClientConfig` and `SHARED_CLIENTS` bucket entry.
+    #[test]
+    fn address_family_balance_default_and_bucket_separation() {
+        let dflt = ClientConfig::default();
+        assert!(dflt.address_family_balance);
+
+        let unbalanced_cfg = ClientConfig {
+            address_family_balance: false,
+            ..ClientConfig::default()
+        };
+        assert_ne!(dflt, unbalanced_cfg);
+
+        let balanced = HttpClient::new(dflt).unwrap_or_else(|e| panic!("balanced client: {e}"));
+        let unbalanced =
+            HttpClient::new(unbalanced_cfg).unwrap_or_else(|e| panic!("unbalanced client: {e}"));
+        assert!(
+            !Arc::ptr_eq(&balanced.rr, &unbalanced.rr),
+            "address_family_balance=false must occupy a distinct SHARED_CLIENTS bucket"
+        );
     }
 
     // ---- Warm table capacity-bound LRU ----
@@ -2372,9 +2489,12 @@ mod tests {
     /// by pool reuse).
     async fn stub_dns_client(stub: &WireStubResolver) -> Client {
         Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_else(|e| panic!("build client: {e}"))
@@ -2502,9 +2622,12 @@ mod tests {
         let stub = WireStubResolver::new(&["proxy-p105.example"]);
         let proxy_port = marker_server("via-proxy").await;
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .proxy(
                 reqwest::Proxy::all(format!("http://proxy-p105.example:{proxy_port}"))
@@ -2555,9 +2678,10 @@ mod tests {
         // (the `build_transport` shape): the https dedicated slot first,
         // the global slot second.
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub)),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(stub))),
+                balance_families: true,
+            }))
             .pool_max_idle_per_host(0)
             .proxy(
                 reqwest::Proxy::https(format!("http://https-slot-proxy.example:{https_port}"))
@@ -2709,9 +2833,12 @@ mod tests {
         let pinned_port = marker_server("pinned").await;
         let pin_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), pinned_port);
         let client = Client::builder()
-            .dns_resolver(Arc::new(DnsAdapter(Arc::new(
-                taiji_io::dns::SharedDns::with_resolver(Arc::new(stub.clone())),
-            ))))
+            .dns_resolver(Arc::new(DnsAdapter {
+                dns: Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+                    stub.clone(),
+                ))),
+                balance_families: true,
+            }))
             .resolve("pin-p105.example", pin_addr)
             .build()
             .unwrap_or_else(|e| panic!("build: {e}"));
@@ -2847,6 +2974,151 @@ mod tests {
                 "class {class:?} must keep the Transport shape"
             );
         }
+    }
+
+    /// Adaptive dual-stack connect-RTT measurement wire proof: a fresh
+    /// connection response records one family sample on the client's
+    /// `SharedDns`, while a subsequent pooled keep-alive reuse does not;
+    /// disabling `address_family_balance` or using an IP literal records
+    /// nothing.
+    #[tokio::test]
+    async fn fresh_connect_records_family_sample_and_pool_reuse_does_not() {
+        let port = marker_server("family-sample-ok").await;
+        let stub = WireStubResolver::new(&["family-sample.example"]);
+        let dns = Arc::new(SharedDns::with_resolver(Arc::new(stub.clone())));
+        let client = HttpClient::with_dns(ClientConfig::default(), Arc::clone(&dns))
+            .unwrap_or_else(|e| panic!("client: {e}"));
+        let ctx = RequestCtx::default();
+        let url = format!("http://family-sample.example:{port}/item");
+
+        assert!(dns.family_stats("family-sample.example").is_none());
+
+        // First request establishes a fresh connection -> records 1 IPv4 sample.
+        let body = client
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("first get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("first body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert_eq!(
+            client.conn_established.load(Ordering::Acquire),
+            1,
+            "first request must open one fresh connection"
+        );
+        let Some(stats_after_first) = dns.family_stats("family-sample.example") else {
+            panic!("fresh connection must record a family sample");
+        };
+        assert_eq!(stats_after_first.v4.samples, 1);
+        assert_eq!(stats_after_first.v6.samples, 0);
+        assert_eq!(dns.family_preference("family-sample.example"), None);
+
+        // Second request reuses the pooled keep-alive connection -> sample count unchanged.
+        let body = client
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("second get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("second body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert_eq!(
+            client.conn_established.load(Ordering::Acquire),
+            1,
+            "second request must reuse the pooled connection"
+        );
+        let Some(stats_after_reuse) = dns.family_stats("family-sample.example") else {
+            panic!("family stats should remain present after reuse");
+        };
+        assert_eq!(
+            stats_after_reuse.v4.samples, 1,
+            "pooled reuse must not record an additional connect sample"
+        );
+        assert_eq!(stats_after_reuse.v6.samples, 0);
+
+        // IP-literal URL never records family stats.
+        let literal_url = format!("http://127.0.0.1:{port}/literal");
+        let body = client
+            .get(&literal_url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("literal get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("literal body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert!(dns.family_stats("127.0.0.1").is_none());
+
+        // With address_family_balance=false, even a fresh hostname connect records nothing.
+        let dns_off = Arc::new(SharedDns::with_resolver(Arc::new(stub)));
+        let cfg_off = ClientConfig {
+            address_family_balance: false,
+            ..ClientConfig::default()
+        };
+        let client_off = HttpClient::with_dns(cfg_off, Arc::clone(&dns_off))
+            .unwrap_or_else(|e| panic!("client_off: {e}"));
+        let body = client_off
+            .get(&url, &ctx)
+            .await
+            .unwrap_or_else(|e| panic!("off get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("off body: {e}"));
+        assert_eq!(body, "family-sample-ok");
+        assert!(
+            dns_off.family_stats("family-sample.example").is_none(),
+            "address_family_balance=false must not record connect samples"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_dns_lookup_does_not_inflate_connect_rtt_sample() {
+        struct SlowDnsResolver;
+        impl taiji_io::dns::HostResolver for SlowDnsResolver {
+            fn resolve(&self, _host: String) -> taiji_io::dns::ResolverFuture {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                })
+            }
+            fn resolve_list_classified(
+                &self,
+                _host: String,
+            ) -> taiji_io::dns::ClassifiedListFuture {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                })
+            }
+        }
+
+        let port = marker_server("cold-dns-ok").await;
+        let dns = Arc::new(SharedDns::with_resolver(Arc::new(SlowDnsResolver)));
+        let client = HttpClient::with_dns(ClientConfig::default(), Arc::clone(&dns))
+            .unwrap_or_else(|e| panic!("client: {e}"));
+        let url = format!("http://slow-dns.example:{port}/item");
+        let body = client
+            .get(&url, &RequestCtx::default())
+            .await
+            .unwrap_or_else(|e| panic!("get: {e}"))
+            .response
+            .text()
+            .await
+            .unwrap_or_else(|e| panic!("body: {e}"));
+        assert_eq!(body, "cold-dns-ok");
+        let stats = dns
+            .family_stats("slow-dns.example")
+            .unwrap_or_else(|| panic!("expected family sample"));
+        assert_eq!(stats.v4.samples, 1);
+        assert!(
+            stats.v4.ewma_ms < 120.0,
+            "cold 180ms DNS delay must not be folded into connect RTT sample: {}ms",
+            stats.v4.ewma_ms
+        );
     }
 
     /// Classification seam wire proof (isolated registry injection): a

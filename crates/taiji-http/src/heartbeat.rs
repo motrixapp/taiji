@@ -22,7 +22,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::sync::watch;
 
-use crate::coordinator::{CoordinatorHandle, HEARTBEAT_INTERVAL, HeartbeatAck};
+use crate::coordinator::{CoordinatorHandle, ExtentLive, HEARTBEAT_INTERVAL, HeartbeatAck};
 use crate::error::{HttpError, Result};
 use crate::traits::{SegId, SegmentSink};
 
@@ -31,6 +31,11 @@ use crate::traits::{SegId, SegmentSink};
 /// fetch; callers attribute via [`ExtentHeartbeat::is_cancelled`] — the
 /// text is diagnostic only).
 const WRITE_RIGHT_LOST: &str = "extent write right lost (stolen); stopping at block boundary";
+
+/// The abort error message used by [`SegmentSink::write_at`] when an
+/// endgame midpoint split shrunk the extent's end bound and the owner has
+/// finished writing up to the new end.
+const EXTENT_TRUNCATED_DONE: &str = "extent split at midpoint; stopping cleanly at new end";
 
 /// Heartbeat outcome (the shared verdict of the ticker and the pause
 /// catch-up).
@@ -54,6 +59,8 @@ struct Shared {
     /// In-flight extent number (the allocated `SegId.extent`, echoed
     /// back as-is).
     extent: u64,
+    /// Starting byte offset of this fetch's extent (for absolute watermark flush).
+    extent_start: u64,
     /// Block size (the boundary arithmetic of report-as-written).
     bs: u64,
     /// Inner sink (the rate/attribution chain passes through unchanged
@@ -86,6 +93,16 @@ struct Shared {
     last_beat: Mutex<Instant>,
     /// Fast cancel bit (a channel-free check on the write path).
     cancelled: AtomicBool,
+    /// Original exclusive end byte of this extent (before any endgame split).
+    initial_end: u64,
+    /// Optional shared live progress/bound handle from the coordinator.
+    live: Option<Arc<ExtentLive>>,
+    /// Set when the owner cleanly finishes at a shrunk endgame split bound.
+    truncated_done: AtomicBool,
+    /// Timestamp when this extent heartbeat was assembled (TTFB measurement).
+    started: Instant,
+    /// Guard ensuring latency is reported once on the first non-empty write.
+    first_byte_reported: AtomicBool,
     /// Cancel wakeup face (where the watchdog's `cancelled().await`
     /// parks).
     notify_tx: watch::Sender<bool>,
@@ -135,6 +152,13 @@ impl Shared {
         if delta > 0 {
             *crate::lock(&self.last_beat) = Instant::now();
         }
+        if let Some(live) = &self.live {
+            let bound = live.end_byte();
+            if bound < self.initial_end && live.written_end() >= bound {
+                self.truncated_done.store(true, Ordering::SeqCst);
+                self.notify_tx.send_replace(true);
+            }
+        }
         out
     }
 }
@@ -163,20 +187,55 @@ impl ExtentHeartbeat {
         bs: u64,
         sink: Arc<dyn SegmentSink>,
     ) -> Self {
+        Self::with_end_and_live(
+            coord,
+            source,
+            extent,
+            extent_start,
+            u64::MAX,
+            bs,
+            None,
+            sink,
+        )
+    }
+
+    /// Assemble with an explicit initial end bound and optional coordinator
+    /// [`ExtentLive`] handle for zero-lag endgame midpoint splitting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ExtentHeartbeat::new with the extent's initial end bound and live handle"
+    )]
+    pub fn with_end_and_live(
+        coord: CoordinatorHandle,
+        source: u32,
+        extent: u64,
+        extent_start: u64,
+        extent_end: u64,
+        bs: u64,
+        live: Option<Arc<ExtentLive>>,
+        sink: Arc<dyn SegmentSink>,
+    ) -> Self {
         let first_full_block = extent_start.div_ceil(bs);
         let (notify_tx, _) = watch::channel(false);
+        let now = Instant::now();
         ExtentHeartbeat {
             shared: Arc::new(Shared {
                 coord,
                 source,
                 extent,
+                extent_start,
                 bs,
                 sink,
                 written: AtomicU64::new(0),
                 edge_cursor: AtomicU64::new(first_full_block),
                 beat_cursor: AtomicU64::new(0),
-                last_beat: Mutex::new(Instant::now()),
+                last_beat: Mutex::new(now),
                 cancelled: AtomicBool::new(false),
+                initial_end: extent_end,
+                live,
+                truncated_done: AtomicBool::new(false),
+                started: now,
+                first_byte_reported: AtomicBool::new(false),
                 notify_tx,
                 tickers: Mutex::new(Vec::new()),
             }),
@@ -227,6 +286,11 @@ impl ExtentHeartbeat {
         self.shared.cancelled.load(Ordering::SeqCst)
     }
 
+    /// Whether this extent finished cleanly at a shrunk endgame split bound.
+    pub fn is_truncated_done(&self) -> bool {
+        self.shared.truncated_done.load(Ordering::SeqCst)
+    }
+
     /// Cumulative bytes written for this extent (the wave-phase verdict
     /// feeding the AIMD Reset wiring: a zero-byte failure is
     /// connect-phase noise — accept-queue race RSTs — and must not
@@ -237,13 +301,21 @@ impl ExtentHeartbeat {
         self.shared.written.load(Ordering::Relaxed)
     }
 
-    /// Final flush (call after a successful fetch): immediately report
-    /// written bytes not yet covered by the ticker/catch-up cadence
-    /// (keeps the block watermark-full decision timely — tail/shared
-    /// block completion and the task closeout chain do not wait for the
-    /// next beat).
+    /// Final flush (call after a successful fetch): idempotently report the
+    /// absolute written end offset (`extent_start + written`) to the
+    /// coordinator so block-watermark completion is guaranteed even if an
+    /// in-flight ticker heartbeat was aborted after consuming `beat_cursor`.
     pub async fn flush(&self) {
-        let _ = self.shared.beat().await;
+        let written = self.shared.written.load(Ordering::Acquire);
+        self.shared
+            .beat_cursor
+            .fetch_max(written, Ordering::Relaxed);
+        let written_end = self.shared.extent_start.saturating_add(written);
+        let _ = self
+            .shared
+            .coord
+            .flush_watermark(self.shared.source, self.shared.extent, written_end)
+            .await;
     }
 
     /// Wait for write-right loss (the fetch watchdog): returns once the
@@ -323,9 +395,45 @@ impl SegmentSink for ExtentHeartbeat {
             if !self.refresh_beat().await {
                 return Err(HttpError::Transport(WRITE_RIGHT_LOST.into()));
             }
-            let n = bytes.len() as u64;
-            self.shared.sink.write_at(seg, off, bytes).await?;
-            self.shared.written.fetch_add(n, Ordering::Relaxed);
+            if !bytes.is_empty()
+                && self
+                    .shared
+                    .first_byte_reported
+                    .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.shared
+                    .coord
+                    .report_latency(self.shared.source, self.shared.started.elapsed());
+            }
+            let end_bound = self
+                .shared
+                .live
+                .as_ref()
+                .map_or(self.shared.initial_end, |l| l.end_byte());
+            if off >= end_bound {
+                self.shared.truncated_done.store(true, Ordering::SeqCst);
+                return Err(HttpError::Transport(EXTENT_TRUNCATED_DONE.into()));
+            }
+            let (chunk, hit_trunc_end) = if end_bound < self.shared.initial_end
+                && off.saturating_add(bytes.len() as u64) >= end_bound
+            {
+                let keep = (end_bound - off) as usize;
+                let chunk = if keep < bytes.len() {
+                    bytes.slice(..keep)
+                } else {
+                    bytes
+                };
+                (chunk, true)
+            } else {
+                (bytes, false)
+            };
+            let n = chunk.len() as u64;
+            self.shared.sink.write_at(seg, off, chunk).await?;
+            self.shared.written.fetch_add(n, Ordering::Release);
+            if let Some(live) = &self.shared.live {
+                live.note_written_end(off + n);
+            }
             // Report-as-written (the watermark cursor): every block
             // whose end the cumulative write has covered **and that lies
             // fully inside the extent domain** reports exactly once
@@ -335,13 +443,17 @@ impl SegmentSink for ExtentHeartbeat {
             // watermark-full decision). Blocks doubled by the
             // fetch-final flush are absorbed by the decision face.
             let bs = self.shared.bs;
-            let covered_end = off + n;
+            let covered_end = (off + n).min(end_bound);
             let mut cursor = self.shared.edge_cursor.load(Ordering::Relaxed);
             while (cursor + 1) * bs <= covered_end {
                 self.shared.coord.complete_block(cursor).await?;
                 cursor += 1;
             }
             self.shared.edge_cursor.store(cursor, Ordering::Relaxed);
+            if hit_trunc_end {
+                self.shared.truncated_done.store(true, Ordering::SeqCst);
+                return Err(HttpError::Transport(EXTENT_TRUNCATED_DONE.into()));
+            }
             Ok(())
         })
     }
@@ -449,6 +561,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: max_blocks * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -1072,6 +1185,120 @@ mod tests {
             "each block reaches the persistence face at most once \
              (duplicate late reports are absorbed by the decision face's \
              first-arrival-wins; late reports never reach the sink)"
+        );
+    }
+
+    /// Regression for aborted-ticker lost delta on a mid-block split:
+    /// if a ticker consumes `beat_cursor` via `fetch_max` and is aborted
+    /// while awaiting channel send, a delta-based `flush()` would emit 0
+    /// and leave the split block permanently incomplete. The absolute
+    /// `flush_watermark` closes the block idempotently even when `beat_cursor`
+    /// already equals `written`.
+    #[tokio::test]
+    async fn flush_closes_split_block_even_if_beat_cursor_was_consumed_by_aborted_ticker() {
+        let bs = MIN_BLOCK_SIZE; // 256 KiB, granule = 64 KiB
+        let (grid, plan) = fixture(bs, 2, 2); // 2 blocks: block 0 (head) + block 1
+        let sink = Arc::new(WatchSink::new(bs));
+        let (handle, actor) = crate::coordinator::spawn_dynamic(
+            "8000000000003399",
+            grid,
+            plan,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+            1,
+            Duration::from_secs(15),
+            crate::aimd::AimdConfig::new(2),
+        );
+        // Complete block 0 first so only block 1 remains in flight and pool is empty.
+        drain_head(&handle).await;
+        let owner_alloc = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("acquire block 1: {e}"))
+            .unwrap_or_else(|| panic!("alloc block 1"));
+        assert_eq!(owner_alloc.extent.start, bs);
+        assert_eq!(owner_alloc.extent.len, bs);
+        assert!(
+            handle
+                .acquire(0)
+                .await
+                .unwrap_or_else(|e| panic!("pool empty: {e}"))
+                .is_none()
+        );
+
+        let owner_live = handle.extent_live(owner_alloc.seg.extent);
+        let owner_hb = ExtentHeartbeat::with_end_and_live(
+            handle.clone(),
+            0,
+            owner_alloc.seg.extent,
+            owner_alloc.extent.start,
+            owner_alloc.extent.end(),
+            bs,
+            owner_live,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+        );
+
+        // Split block 1 mid-block at bs + bs/2.
+        let helper_alloc = handle
+            .request_endgame_split(0)
+            .await
+            .unwrap_or_else(|e| panic!("split: {e}"))
+            .unwrap_or_else(|| panic!("split granted"));
+        let mid = helper_alloc.extent.start;
+        assert!(mid > bs && mid < 2 * bs);
+
+        // Owner writes its first half [bs, mid).
+        let owner_bytes = Bytes::from(vec![0xAA; (mid - bs) as usize]);
+        let r = owner_hb.write_at(owner_alloc.seg, bs, owner_bytes).await;
+        assert!(r.is_err());
+        assert!(owner_hb.is_truncated_done());
+
+        // Simulate ticker having consumed beat_cursor before being aborted in
+        // flight prior to reaching the coordinator.
+        let owner_written = owner_hb.shared.written.load(Ordering::Acquire);
+        owner_hb
+            .shared
+            .beat_cursor
+            .store(owner_written, Ordering::Relaxed);
+
+        // Helper writes its second half [mid, 2*bs) and flushes normally.
+        let helper_live = handle.extent_live(helper_alloc.seg.extent);
+        let helper_hb = ExtentHeartbeat::with_end_and_live(
+            handle.clone(),
+            0,
+            helper_alloc.seg.extent,
+            helper_alloc.extent.start,
+            helper_alloc.extent.end(),
+            bs,
+            helper_live,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+        );
+        helper_hb
+            .write_at(
+                helper_alloc.seg,
+                mid,
+                Bytes::from(vec![0xBB; (2 * bs - mid) as usize]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("helper write: {e}"));
+        helper_hb.flush().await;
+        assert_eq!(sink.blocks_done.load(Ordering::Relaxed), 1);
+
+        // Owner's idempotent flush closes block 1 despite beat_cursor == written;
+        // a second flush is a no-op and never double-completes.
+        owner_hb.flush().await;
+        owner_hb.flush().await;
+
+        drop(owner_hb);
+        drop(helper_hb);
+        drop(handle);
+        actor
+            .await
+            .unwrap_or_else(|e| panic!("actor join: {e}"))
+            .unwrap_or_else(|e| panic!("actor: {e}"));
+        assert_eq!(
+            sink.blocks_done.load(Ordering::Relaxed),
+            2,
+            "both block 0 and split block 1 must complete exactly once"
         );
     }
 }

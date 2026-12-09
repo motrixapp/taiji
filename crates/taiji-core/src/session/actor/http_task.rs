@@ -704,12 +704,12 @@ pub(super) struct HttpTaskOpts {
     /// min-chunk): the guided extent ceiling. Runtime changes take effect via
     /// the changeOption restart semantics (scheduling class).
     pub max_chunk: u64,
-    /// `--http-protocol` (default auto; taiji extension, declared in the diff
-    /// doc): the protocol shape — auto = status quo (cleartext h1; https
-    /// negotiates h2/h1 via rustls ALPN); h1 = http1_only (upgrade closed, the
-    /// fallback/control knob); h2 = prior HTTP/2 knowledge (cleartext endpoints
-    /// speak h2c with no Upgrade and no fallback — fails outright against
-    /// h1-only peers). Runtime face: projected via
+    /// `--http-protocol` (default h1; taiji extension, declared in the diff
+    /// doc): the protocol shape — h1 (default) = http1_only (ALPN narrowed to
+    /// http/1.1, upgrade closed); auto (opt-in) = cleartext h1 plus https
+    /// negotiating h2/h1 via rustls ALPN; h2 (opt-in) = prior HTTP/2 knowledge
+    /// (cleartext endpoints speak h2c with no Upgrade and no fallback — fails
+    /// outright against h1-only peers). Runtime face: projected via
     /// [`HttpTaskOpts::to_client_config`]; rebuilt from session defaults after
     /// a restart.
     pub http_protocol: taiji_http::client::HttpProtocol,
@@ -757,6 +757,29 @@ pub(super) struct HttpTaskOpts {
     /// session defaults after a restart (not part of the concurrency-intent
     /// persistence).
     pub batch_budget: u32,
+    /// `--http-address-family-balance` (default true; taiji extension,
+    /// declared in the diff doc): adaptive dual-stack address-family selection
+    /// for HTTP DNS lookups — the first two lookups probe IPv6 then IPv4 once
+    /// each, and measured connect RTT then decides which family leads while
+    /// keeping the opposite family immediately after it for Happy Eyeballs
+    /// fallback (re-probed on network change or after 5 minutes idle). Set to
+    /// false to preserve system resolver ordering. Runtime face: projected via
+    /// [`HttpTaskOpts::to_client_config`].
+    pub address_family_balance: bool,
+    /// `--http-lease-rtt-factor` (default 24, domain 0..=60; taiji extension):
+    /// RTT multiplier for dynamic lease sizing (`clamp(rtt * factor, 3s, 15s)`
+    /// and whole-block floor at RTT >= 150ms). `0` restores the legacy fixed
+    /// 3-second lease formula and sub-block floor.
+    pub lease_rtt_factor: u32,
+    /// `--http-endgame-split` (default true; taiji extension): enable zero-lag
+    /// endgame midpoint splitting of same-source in-flight extents when the
+    /// unallocated pool is empty. `false` disables endgame splitting.
+    pub endgame_split: bool,
+    /// `--http-write-coalesce` (default true; taiji extension): coalesce
+    /// contiguous per-extent HTTP writes into 256 KiB batches above
+    /// `ByteTally` and `ExtentHeartbeat`. `false` restores 1:1 per-chunk
+    /// pass-through.
+    pub write_coalesce: bool,
     /// Egress bind address (`--interface`, the aria2-compatible
     /// startup option): projected onto
     /// [`taiji_http::client::ClientConfig::local_address`] (every HTTP
@@ -809,6 +832,10 @@ impl Default for HttpTaskOpts {
             http2_max_connections: 1,
             http2_keep_alive_interval: None,
             batch_budget: taiji_http::batch::DEFAULT_BATCH_BUDGET,
+            address_family_balance: true,
+            lease_rtt_factor: taiji_http::scheduler::DEFAULT_LEASE_RTT_FACTOR,
+            endgame_split: true,
+            write_coalesce: true,
             local_address: None,
         }
     }
@@ -856,6 +883,7 @@ impl HttpTaskOpts {
             http2_max_connections: self.http2_max_connections,
             http2_keep_alive_interval: self.http2_keep_alive_interval,
             local_address: self.local_address,
+            address_family_balance: self.address_family_balance,
             ..ClientConfig::default()
         }
     }
@@ -896,16 +924,23 @@ impl HttpTaskOpts {
 
     /// -> the worker loop parameter carrier (taiji-http `worker::WorkerOpts`,
     /// the injection face since the loop moved into the protocol crate): slotted
-    /// request-identity projection plus the failure-arm `Retry-After` clamp
-    /// parameters. Scheduling/timeout domains are not projected (they belong to
-    /// assembly/drive); built once per drive attempt (from the values folded
-    /// after import).
-    pub(super) fn worker_opts(&self, net: Arc<NetworkWait>) -> WorkerOpts {
+    /// request-identity projection, the failure-arm `Retry-After` clamp
+    /// parameters, and per-extent write-coalescing controls. Scheduling/timeout
+    /// domains are not projected (they belong to assembly/drive); built once per
+    /// drive attempt (from the values folded after import).
+    pub(super) fn worker_opts(
+        &self,
+        net: Arc<NetworkWait>,
+        limiter: Option<HttpLimiter>,
+    ) -> WorkerOpts {
         WorkerOpts {
             http_auth: self.auth.clone(),
             ftp_auth: self.ftp_auth.clone(),
             retry: self.retry.clone(),
             net,
+            write_coalesce: self.write_coalesce,
+            limiter,
+            write_buf_pool: Arc::new(taiji_http::coalesce::WriteBufPool::default()),
         }
     }
 }
@@ -3420,6 +3455,7 @@ async fn drive_segmented(
                 &GuidedConfig {
                     block_size: bs,
                     max_chunk: run.opts.max_chunk,
+                    lease_rtt_factor: run.opts.lease_rtt_factor,
                 },
                 &|b| grid.is_recorded(b),
             ) {
@@ -3474,6 +3510,9 @@ async fn drive_segmented(
                     aimd_cfg,
                 )
             };
+            if !run.opts.endgame_split {
+                let _ = coord.set_endgame_split(false).await;
+            }
             reporter.set(Some(Arc::new(coord.clone())));
             (Arc::new(coord), Some(join), throttled, Some(reporter))
         }
@@ -3563,7 +3602,9 @@ async fn drive_segmented(
     // constant within the attempt): slotted credentials + the Retry-After
     // clamp face, injected into the protocol loop via the WorkerOpts
     // carrier.
-    let worker_opts = run.opts.worker_opts(Arc::clone(net));
+    let worker_opts = run
+        .opts
+        .worker_opts(Arc::clone(net), Some(HttpLimiter::new(run.limiter.clone())));
     let rig = WorkerRig {
         gid: gid_hex.clone(),
         http_metrics: run.metrics.io_registry().clone(),
@@ -7902,6 +7943,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: 8 * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -7937,7 +7979,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let pool = Arc::new(taiji_http::pool::WorkerPool::new(2, 1));
         let fatal = Arc::new(StdMutex::new(None));
         let rig = WorkerRig {
@@ -8063,7 +8105,7 @@ mod tests {
             stall_window: window,
             ..HttpTaskOpts::default()
         };
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let client =
             HttpClient::new(opts.to_client_config()).unwrap_or_else(|e| panic!("client: {e}"));
         let sources = vec![taiji_segment::traits::PlanSource {
@@ -8080,6 +8122,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid_a.is_recorded(b),
         )
@@ -8150,6 +8193,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: 8 * bs,
+                ..GuidedConfig::default()
             },
             &|b| grid_b.is_recorded(b),
         )
@@ -8498,6 +8542,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -8549,7 +8594,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003501".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -8969,6 +9014,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -8991,7 +9037,10 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::new(Duration::from_secs(2), false)));
+        let wopts = opts.worker_opts(
+            Arc::new(NetworkWait::new(Duration::from_secs(2), false)),
+            None,
+        );
         let rig = WorkerRig {
             gid: "8000000000003503".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9076,6 +9125,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9098,7 +9148,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003502".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9225,6 +9275,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9273,7 +9324,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003503".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),
@@ -9416,6 +9467,7 @@ mod tests {
             &GuidedConfig {
                 block_size: bs,
                 max_chunk: bs,
+                ..GuidedConfig::default()
             },
             &|b| grid.is_recorded(b),
         )
@@ -9457,7 +9509,7 @@ mod tests {
         let token = CancellationToken::new();
         let fatal = Arc::new(StdMutex::new(None));
         let opts = HttpTaskOpts::default();
-        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()));
+        let wopts = opts.worker_opts(Arc::new(NetworkWait::default()), None);
         let rig = WorkerRig {
             gid: "8000000000003504".to_string(),
             http_metrics: Arc::new(taiji_io::metrics::MetricsRegistry::new()),

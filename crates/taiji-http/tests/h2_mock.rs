@@ -1,11 +1,12 @@
 //! Wire-level tests for the h2/h2c option surface: ① https ALPN
-//! negotiation (default auto = rustls advertises h2; an origin without
-//! h2 falls back to h1); ② the h2c prior-knowledge plaintext switch,
-//! positive and negative (default off); ③ h2 single-connection
-//! multiplexing vs the h1 connection storm (many-small shape); ④ wire
-//! advertisement of the h2 flow-control window knobs (initial SETTINGS +
-//! stream 0 WINDOW_UPDATE); ⑤ the h2 max-connections cap (K → origin
-//! TCP accept count); ⑥ h2 PING keep-alive probing of idle connections.
+//! negotiation (default h1 = ALPN narrowed to http/1.1; opt-in auto =
+//! rustls advertises h2; an origin without h2 falls back to h1); ② the
+//! h2c prior-knowledge plaintext switch, positive and negative (default
+//! off); ③ h2 single-connection multiplexing vs the h1 connection storm
+//! (many-small shape); ④ wire advertisement of the h2 flow-control
+//! window knobs (initial SETTINGS + stream 0 WINDOW_UPDATE); ⑤ the h2
+//! max-connections cap (K → origin TCP accept count); ⑥ h2 PING
+//! keep-alive probing of idle connections.
 //!
 //! # Zero-dependency h2 mock origin
 //!
@@ -304,7 +305,9 @@ async fn serve_h1_conn<S>(mut stream: S, obs: Obs, hold: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    const RESP: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nx";
+    const RESP_200: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nx";
+    const RESP_206: &[u8] =
+        b"HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/1\r\ncontent-length: 1\r\n\r\nx";
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
@@ -322,9 +325,13 @@ where
                 return;
             }
         }
+        let is_range = String::from_utf8_lossy(&buf)
+            .to_ascii_lowercase()
+            .contains("\r\nrange:");
         obs.h1_requests.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(hold).await;
-        if stream.write_all(RESP).await.is_err() {
+        let resp = if is_range { RESP_206 } else { RESP_200 };
+        if stream.write_all(resp).await.is_err() {
             return;
         }
         buf.clear();
@@ -387,6 +394,18 @@ async fn serve_https(listener: TcpListener, alpn: Vec<Vec<u8>>, obs: Obs, hold: 
 // Client assembly and observation
 // ---------------------------------------------------------------------------
 
+fn default_client() -> HttpClient {
+    let cfg = ClientConfig {
+        // Self-signed fixture: certificate validation is off. Leave
+        // `http_protocol` unset so the test exercises `ClientConfig::default()`.
+        accept_invalid_certs: true,
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        ..ClientConfig::default()
+    };
+    HttpClient::new(cfg).unwrap_or_else(|e| panic!("client: {e}"))
+}
+
 fn client(protocol: HttpProtocol) -> HttpClient {
     let cfg = ClientConfig {
         // Self-signed fixture: certificate validation is off. These tests
@@ -435,14 +454,45 @@ async fn body_x(followed: taiji_http::client::Followed) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// ① https ALPN negotiation (default auto) and h1 fallback
+// ① https default h1, opt-in ALPN negotiation (auto), and h1 fallback
 // ---------------------------------------------------------------------------
 
-/// Default (auto) shape: the reqwest rustls client advertises h2 +
+/// Default config (no explicit `http_protocol`): the client offers only
+/// `http/1.1` in TLS ALPN so even an h2-capable origin cannot select h2,
+/// and a Range GET succeeds over HTTP/1.1.
+#[tokio::test]
+async fn https_default_offers_http1_only_and_range_get_succeeds() {
+    let (base, obs) = spawn_https(&[b"h2", b"http/1.1"], Duration::ZERO).await;
+    let followed = ok(
+        default_client()
+            .get_range(&format!("{base}/f.bin"), &RequestCtx::default(), 0, 0)
+            .await,
+        "range get",
+    );
+    assert_eq!(
+        followed.response.version(),
+        reqwest::Version::HTTP_11,
+        "default client must stay on HTTP/1.1 against an h2-capable origin"
+    );
+    assert_eq!(
+        followed.response.status(),
+        reqwest::StatusCode::PARTIAL_CONTENT
+    );
+    assert_eq!(body_x(followed).await, "x");
+    assert_eq!(
+        obs.alpn(),
+        "http/1.1",
+        "default client must offer http/1.1 only so the server cannot select h2"
+    );
+    assert_eq!(obs.h1_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(obs.good_preface.load(Ordering::SeqCst), 0);
+}
+
+/// Opt-in `auto` shape: the reqwest rustls client advertises h2 +
 /// http/1.1, the origin advertises h2, ALPN selects h2, and the
 /// response version is HTTP/2.
 #[tokio::test]
-async fn https_alpn_negotiates_h2_by_default() {
+async fn https_auto_alpn_negotiates_h2() {
     let (base, obs) = spawn_https(&[b"h2", b"http/1.1"], Duration::ZERO).await;
     let followed = ok(
         client(HttpProtocol::Auto)
@@ -453,7 +503,7 @@ async fn https_alpn_negotiates_h2_by_default() {
     assert_eq!(
         followed.response.version(),
         reqwest::Version::HTTP_2,
-        "default client must ride ALPN h2 against an h2-capable origin"
+        "explicit Auto client must ride ALPN h2 against an h2-capable origin"
     );
     assert_eq!(body_x(followed).await, "x");
     assert_eq!(obs.alpn(), "h2");
@@ -461,8 +511,8 @@ async fn https_alpn_negotiates_h2_by_default() {
 }
 
 /// h1 fallback: when the origin only advertises http/1.1, ALPN lands on
-/// http/1.1 and the default client works unchanged (ALPN always has a
-/// common protocol or falls back to http/1.1).
+/// http/1.1 and the opt-in `auto` client works unchanged (ALPN always has
+/// a common protocol or falls back to http/1.1).
 #[tokio::test]
 async fn https_falls_back_to_h1_when_origin_lacks_h2() {
     let (base, obs) = spawn_https(&[b"http/1.1"], Duration::ZERO).await;
@@ -520,13 +570,13 @@ async fn h2c_prior_knowledge_opt_in_speaks_h2c() {
     assert_eq!(obs.bad_preface.load(Ordering::SeqCst), 0);
 }
 
-/// Negative (default off): the default (auto) client sends h1 bytes to
+/// Negative (default off): the default (h1) client sends h1 bytes to
 /// an h2c-only endpoint; the server rejects them at the preface check
 /// and the request fails. Plaintext h2 is never enabled by default.
 #[tokio::test]
 async fn h2c_default_off_h1_bytes_rejected_by_h2c_origin() {
     let (base, obs) = spawn_h2c(Duration::ZERO).await;
-    let res = client(HttpProtocol::Auto)
+    let res = default_client()
         .get(&format!("{base}/f.bin"), &RequestCtx::default())
         .await;
     assert!(res.is_err(), "default client must not speak h2c unprompted");

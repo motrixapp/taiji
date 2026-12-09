@@ -35,10 +35,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::client::HttpClient;
+use crate::coalesce::{CoalescingSink, WriteBufPool};
 use crate::coordinator::{self, CoordinatorHandle, RuntimeStats};
 use crate::error::HttpError;
 use crate::ftp::{FtpConfig, FtpTransport};
 use crate::heartbeat::ExtentHeartbeat;
+use crate::limiter::HttpLimiter;
 use crate::network::ByteTally;
 use crate::perhost::{HostCap, HostPermit};
 use crate::pool::WorkerPool;
@@ -196,10 +198,11 @@ pub trait WorkerTelemetry: Send + Sync + 'static {
 
 /// Worker run parameters (the protocol-face projection of host runtime
 /// options): request identity slotted per transport family (same shape
-/// as aria2's http-user/ftp-user split — no cross leakage) plus the
-/// failure-arm `Retry-After` clamp. Carries no scheduling/timeout
-/// domain (that face belongs to the assembly/driver side).
-#[derive(Clone, Debug, Default)]
+/// as aria2's http-user/ftp-user split — no cross leakage), the
+/// failure-arm `Retry-After` clamp, and per-extent write-coalescing
+/// settings. Carries no scheduling/timeout domain (that face belongs to
+/// the assembly/driver side).
+#[derive(Clone, Debug)]
 pub struct WorkerOpts {
     /// HTTP slot credentials (the host `auth_for` projection for non-FTP sources).
     pub http_auth: Option<AuthScheme>,
@@ -212,6 +215,27 @@ pub struct WorkerOpts {
     /// The task's wait for requests that get no answer (shared by all
     /// of the task's connections).
     pub net: Arc<crate::network::NetworkWait>,
+    /// Per-extent HTTP write coalescing (`--http-write-coalesce`, default true).
+    pub write_coalesce: bool,
+    /// Optional download rate limiter checked dynamically by [`CoalescingSink`]
+    /// so rate-limited tasks bypass coalescing and preserve fine-grained pacing.
+    pub limiter: Option<HttpLimiter>,
+    /// Per-task recycling pool of coalescing write buffers shared across workers.
+    pub write_buf_pool: Arc<WriteBufPool>,
+}
+
+impl Default for WorkerOpts {
+    fn default() -> Self {
+        WorkerOpts {
+            http_auth: None,
+            ftp_auth: None,
+            retry: RetryPolicy::default(),
+            net: Arc::new(crate::network::NetworkWait::default()),
+            write_coalesce: true,
+            limiter: None,
+            write_buf_pool: Arc::new(WriteBufPool::default()),
+        }
+    }
 }
 
 impl WorkerOpts {
@@ -559,6 +583,9 @@ pub fn launch_worker(
     // `--retry-wait`; max_wait ceiling = 30s).
     let retry_policy = opts.retry.clone();
     let net = Arc::clone(&opts.net);
+    let write_coalesce = opts.write_coalesce;
+    let limiter = opts.limiter.clone();
+    let write_buf_pool = Arc::clone(&opts.write_buf_pool);
     let single_source = sources.len() == 1;
     set.spawn(async move {
         let source_idx = src_idx as u32;
@@ -692,6 +719,23 @@ pub fn launch_worker(
                             if steal {
                                 match tokio::select! {
                                     _ = token.cancelled() => None,
+                                    v = coord.request_endgame_split(source_idx) => v.ok(),
+                                } {
+                                    None => break,
+                                    Some(Some(a)) => {
+                                        debug!(target: "taiji::http::worker", gid = %gid,
+                                            source = source_idx,
+                                            extent = a.seg.extent,
+                                            start = a.extent.start, len = a.extent.len,
+                                            "endgame midpoint split granted");
+                                        granted = Some(a);
+                                    }
+                                    Some(None) => {}
+                                }
+                            }
+                            if steal && granted.is_none() {
+                                match tokio::select! {
+                                    _ = token.cancelled() => None,
                                     v = coord.request_steal(source_idx) => v.ok(),
                                 } {
                                     // Cancelled / coordinator already
@@ -759,16 +803,21 @@ pub fn launch_worker(
             // resume point is the watermark byte boundary; the owner's
             // written region is never re-granted, keeping double-write
             // waste within <= 1 sub-block of in-flight overshoot). Sink
-            // chain: transport -> heartbeat ring -> source attribution
-            // -> throttle -> grid; the static baseline connects
-            // directly (unchanged).
+            // chain: transport -> coalescer -> byte tally -> heartbeat ring
+            // -> source attribution -> throttle -> grid; the static
+            // baseline omits the heartbeat ring.
+            let live = steal
+                .then(|| coord.extent_live(alloc.seg.extent))
+                .flatten();
             let heartbeat = steal.then(|| {
-                ExtentHeartbeat::new(
+                ExtentHeartbeat::with_end_and_live(
                     coord.clone(),
                     source_idx,
                     alloc.seg.extent,
                     alloc.extent.start,
+                    extent_end,
                     bs,
+                    live.clone(),
                     Arc::clone(&sink),
                 )
             });
@@ -781,6 +830,12 @@ pub fn launch_worker(
             // below. The heartbeat ring has the same count, but only
             // the dynamic groups assemble one.
             let tally = ByteTally::new(sink_ref, Arc::clone(&net));
+            // Per-extent write coalescing sits above ByteTally and
+            // ExtentHeartbeat so buffered bytes never advance watermarks or
+            // mark blocks complete before landing on disk.
+            let coalescer =
+                CoalescingSink::with_defaults(&tally, write_coalesce, limiter.clone(), live)
+                    .with_pool(Arc::clone(&write_buf_pool));
             // biased + fetch polled first: when completion and
             // cancellation become ready together, completion wins (the
             // final catch-up report / success report is not swallowed
@@ -789,11 +844,11 @@ pub fn launch_worker(
             // the metronome wakes the worker independently — a hung
             // worker can still exit, and finishing is not blocked by
             // it.
-            let outcome = tokio::select! {
+            let mut outcome = tokio::select! {
                 biased;
                 outcome = transport
                     .as_transport()
-                    .fetch(&alloc.extent, &worker_ctx, &tally) => Some(outcome),
+                    .fetch(&alloc.extent, &worker_ctx, &coalescer) => Some(outcome),
                 _ = async {
                     match &heartbeat {
                         Some(h) => h.cancelled().await,
@@ -803,6 +858,26 @@ pub fn launch_worker(
             };
             if let Some(t) = ticker {
                 t.abort();
+            }
+            if !heartbeat
+                .as_ref()
+                .is_some_and(|h| h.is_cancelled() || h.is_truncated_done())
+            {
+                if matches!(outcome, Some(Ok(()))) {
+                    if let Err(e) = coalescer.flush().await {
+                        outcome = Some(Err(e));
+                    }
+                } else if matches!(outcome, Some(Err(HttpError::Cut(_)))) {
+                    // Preserve valid partial bytes already delivered before
+                    // the stream was cut so watermark recovery advances past
+                    // them on truncating origins (`ExtentHeartbeat` still
+                    // enforces cancel and split-bound guards).
+                    let _ = coalescer.flush().await;
+                } else {
+                    coalescer.discard();
+                }
+            } else {
+                coalescer.discard();
             }
             // Unified in-flight fallback (success / failure / lost
             // write right / failure-cap exit through the same closure —
@@ -821,13 +896,22 @@ pub fn launch_worker(
             // success report; unwritten blocks are completed by the
             // stealer, and same-block double writes are resolved by the
             // block-completion single decision.
-            let lost = outcome.is_none() || heartbeat.as_ref().is_some_and(|h| h.is_cancelled());
+            let truncated_done = heartbeat
+                .as_ref()
+                .is_some_and(|h| !h.is_cancelled() && h.is_truncated_done());
+            let lost = !truncated_done
+                && (outcome.is_none() || heartbeat.as_ref().is_some_and(|h| h.is_cancelled()));
             if lost {
                 info!(target: "taiji::http::worker", gid = %gid,
                     source = source_idx, extent = alloc.seg.extent,
                     "extent write right lost (stolen); stopped at block boundary");
             } else {
-                match outcome {
+                let effective_outcome = if truncated_done {
+                    Some(Ok(()))
+                } else {
+                    outcome
+                };
+                match effective_outcome {
                     Some(Ok(())) => {
                         failures = 0;
                         net.note_answer();

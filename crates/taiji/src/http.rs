@@ -398,15 +398,38 @@ pub struct HttpArgs {
     )]
     pub http_max_per_host: Option<u32>,
     /// Protocol form (taiji extension `--http-protocol=auto|h1|h2`;
-    /// default auto = plaintext h1 plus rustls ALPN-negotiated h2/h1
-    /// fallback on https; h1 = force HTTP/1.1 (upgrades disabled); h2 =
-    /// HTTP/2 with prior knowledge (plaintext endpoints use h2c, no
-    /// Upgrade and no fallback — fails outright against h1-only peers).
+    /// default h1 = HTTP/1.1 only (ALPN narrowed to http/1.1, upgrades
+    /// disabled); auto = opt-in plaintext h1 plus rustls ALPN-negotiated
+    /// h2/h1 fallback on https; h2 = opt-in HTTP/2 with prior knowledge
+    /// (plaintext endpoints use h2c, no Upgrade and no fallback — fails
+    /// outright against h1-only peers).
     /// aria2 has no such option. Unknown values reject the task
     /// (`taiji.option.invalid`, the same session-side parser — not a clap
     /// value parser, the scheduler-group rule).
     #[arg(long = "http-protocol")]
     pub http_protocol: Option<String>,
+    /// Adaptive dual-stack address-family selection (taiji extension
+    /// `--http-address-family-balance=true|false`; default true = probe IPv6
+    /// then IPv4 once on the first two dual-stack HTTP DNS lookups and let
+    /// measured connect RTT decide the leading family while keeping the
+    /// opposite family for Happy Eyeballs fallback, re-probed on network
+    /// change or after 5 minutes idle; false = system resolver order.
+    /// aria2 has no such option. Invalid values reject the task, same
+    /// session-side parser).
+    #[arg(long = "http-address-family-balance")]
+    pub http_address_family_balance: Option<String>,
+    /// RTT multiplier for dynamic HTTP lease sizing (taiji extension
+    /// `--http-lease-rtt-factor=0..=60`; default 24; 0 = legacy 3s formula).
+    #[arg(long = "http-lease-rtt-factor")]
+    pub http_lease_rtt_factor: Option<String>,
+    /// Zero-lag endgame midpoint splitting for dynamic HTTP scheduling
+    /// (taiji extension `--http-endgame-split=true|false`; default true).
+    #[arg(long = "http-endgame-split")]
+    pub http_endgame_split: Option<String>,
+    /// Per-extent HTTP write coalescing into 256 KiB batches
+    /// (taiji extension `--http-write-coalesce=true|false`; default true).
+    #[arg(long = "http-write-coalesce")]
+    pub http_write_coalesce: Option<String>,
     /// h2 adaptive flow-control window (taiji extension; default false =
     /// static engine defaults (stream 8MiB / connection 16MiB) — hyper's
     /// library defaults of 2MiB/5MiB are reachable only via the
@@ -1013,6 +1036,37 @@ impl HttpArgs {
             .filter(|v| !v.trim().is_empty())
         {
             options.insert("http-protocol".to_string(), v.to_string());
+        }
+        // Dual-stack address-family alternation: the CLI only forwards; domain
+        // validation belongs to the session-side `http_task_runtime_options`
+        // single source of truth (invalid values reject the task).
+        if let Some(v) = self
+            .http_address_family_balance
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-address-family-balance".to_string(), v.to_string());
+        }
+        if let Some(v) = self
+            .http_lease_rtt_factor
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-lease-rtt-factor".to_string(), v.to_string());
+        }
+        if let Some(v) = self
+            .http_endgame_split
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-endgame-split".to_string(), v.to_string());
+        }
+        if let Some(v) = self
+            .http_write_coalesce
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+        {
+            options.insert("http-write-coalesce".to_string(), v.to_string());
         }
         // h2 flow-control windows: the CLI only forwards; domain validation
         // belongs to the session-side `http_task_runtime_options` single
@@ -2750,6 +2804,10 @@ mod tests {
             "--http-block-size=256K",
             "--http-max-chunk=2M",
             "--http-protocol=h2",
+            "--http-address-family-balance=false",
+            "--http-lease-rtt-factor=12",
+            "--http-endgame-split=false",
+            "--http-write-coalesce=false",
             "--http2-adaptive-window=true",
             "--http2-stream-window=8388608",
             "--http2-connection-window=16777216",
@@ -2778,6 +2836,24 @@ mod tests {
         // Protocol form: forwarded into the payload (domain validation on
         // the session side).
         assert_eq!(opts.get("http-protocol").map(String::as_str), Some("h2"));
+        // Dual-stack address-family alternation: forwarded into the payload
+        // (domain validation on the session side).
+        assert_eq!(
+            opts.get("http-address-family-balance").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            opts.get("http-lease-rtt-factor").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(
+            opts.get("http-endgame-split").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            opts.get("http-write-coalesce").map(String::as_str),
+            Some("false")
+        );
         // h2 flow-control windows: forwarded into the payload (domain
         // validation on the session side).
         assert_eq!(
@@ -2829,6 +2905,12 @@ mod tests {
                 .add_options()
                 .unwrap_or_else(|e| panic!("{e}"))
                 .contains_key("http-max-chunk")
+        );
+        assert!(
+            !bare
+                .add_options()
+                .unwrap_or_else(|e| panic!("{e}"))
+                .contains_key("http-address-family-balance")
         );
         // --timeout is wired, not part of the deferred face.
         assert!(args.timeout.is_some());

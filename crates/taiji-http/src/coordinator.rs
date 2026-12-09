@@ -31,7 +31,8 @@
 //!   write overshoot per steal), never corrupt already-written bytes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
@@ -178,6 +179,21 @@ pub enum CoordinatorMsg {
         /// Write-ownership state reply.
         reply: oneshot::Sender<HeartbeatAck>,
     },
+    /// Idempotent absolute written-end watermark flush (called on extent
+    /// fetch closeout): advances `covered_bytes` up to
+    /// `min(written_end - start_byte, end_byte - start_byte)` regardless of
+    /// whether an earlier ticker heartbeat was aborted in flight after
+    /// consuming its local delta cursor.
+    FlushWatermark {
+        /// Reporting source index (ownership check domain).
+        source: u32,
+        /// In-flight extent number (`SegId.extent` echoed from allocation).
+        extent: u64,
+        /// Absolute exclusive byte offset written by this extent owner.
+        written_end: u64,
+        /// Write-ownership state reply.
+        reply: oneshot::Sender<HeartbeatAck>,
+    },
     /// Steal decision request (worker -> coordinator): every steal passes
     /// this actor's single decision point — the same serial point as block
     /// completion (message FIFO). The requester does not name a target (it
@@ -223,6 +239,29 @@ pub enum CoordinatorMsg {
     RuntimeStats {
         /// Stats reply.
         reply: oneshot::Sender<RuntimeStats>,
+    },
+    /// Per-source request turnaround latency (TTFB) observation from the
+    /// write path. Dropped on full channel (sampling telemetry semantics).
+    LatencySample {
+        /// Task-local source index.
+        source: u32,
+        /// Observed request-to-first-byte turnaround duration.
+        rtt: Duration,
+    },
+    /// Endgame midpoint split request: when the unallocated pool is empty,
+    /// an idle worker asks to split a same-source in-flight extent at its
+    /// midpoint so the second half finishes in parallel without reconnecting
+    /// the original owner.
+    EndgameSplit {
+        /// Requesting source index (same-source splitting only).
+        source: u32,
+        /// Split allocation reply (`None` = no eligible in-flight extent).
+        reply: oneshot::Sender<Option<Allocation>>,
+    },
+    /// Configure whether endgame midpoint splitting is enabled (default `true`).
+    SetEndgameSplit {
+        /// Whether endgame splitting is enabled.
+        enabled: bool,
     },
 }
 
@@ -307,6 +346,46 @@ pub struct Allocation {
     pub extent: Extent,
 }
 
+/// Shared atomic progress and end-bound handle for an in-flight dynamic extent.
+///
+/// The write path advances `written_end` lock-free as bytes land, while the
+/// coordinator atomically shrinks `end_byte` when an endgame midpoint split
+/// carves off the tail for an idle worker.
+pub struct ExtentLive {
+    written_end: AtomicU64,
+    end_byte: AtomicU64,
+}
+
+impl ExtentLive {
+    /// Construct a live handle for `[start_byte, end_byte)`.
+    pub fn new(start_byte: u64, end_byte: u64) -> Self {
+        ExtentLive {
+            written_end: AtomicU64::new(start_byte),
+            end_byte: AtomicU64::new(end_byte),
+        }
+    }
+
+    /// Highest absolute byte offset written so far.
+    pub fn written_end(&self) -> u64 {
+        self.written_end.load(Ordering::Acquire)
+    }
+
+    /// Record that bytes up to `offset_end` (exclusive) have been written.
+    pub fn note_written_end(&self, offset_end: u64) {
+        self.written_end.fetch_max(offset_end, Ordering::Release);
+    }
+
+    /// Current exclusive end byte bound for the extent owner.
+    pub fn end_byte(&self) -> u64 {
+        self.end_byte.load(Ordering::Acquire)
+    }
+
+    /// Atomically shrink the owner's exclusive end bound to `min(current, new_end)`.
+    pub fn shrink_end(&self, new_end: u64) {
+        self.end_byte.fetch_min(new_end, Ordering::AcqRel);
+    }
+}
+
 /// Coordinator handle: cheap to clone (holds a bounded mpsc sender).
 #[derive(Clone)]
 pub struct CoordinatorHandle {
@@ -314,6 +393,9 @@ pub struct CoordinatorHandle {
     /// Channel capacity (`2 x workers`, frozen at construction
     /// — an observable face for backpressure-contract tests).
     capacity: usize,
+    /// Shared live progress/bound handles for in-flight dynamic extents
+    /// (brief sync lock only; never held across an `.await`).
+    live_table: Arc<Mutex<HashMap<u64, Arc<ExtentLive>>>>,
 }
 
 impl CoordinatorHandle {
@@ -535,6 +617,63 @@ impl CoordinatorHandle {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    /// Look up the live atomic progress/bound handle for an in-flight dynamic extent.
+    pub fn extent_live(&self, extent_seq: u64) -> Option<Arc<ExtentLive>> {
+        crate::lock(&self.live_table).get(&extent_seq).cloned()
+    }
+
+    /// Report a per-source request turnaround latency (TTFB) observation.
+    /// Uses non-blocking `try_send` (sampling telemetry semantics: dropped on full channel).
+    pub fn report_latency(&self, source: u32, rtt: Duration) {
+        let _ = self
+            .tx
+            .try_send(CoordinatorMsg::LatencySample { source, rtt });
+    }
+
+    /// Request an endgame midpoint split of a same-source in-flight extent
+    /// when the unallocated pool is empty.
+    pub async fn request_endgame_split(
+        &self,
+        source: u32,
+    ) -> Result<Option<Allocation>, HttpError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(CoordinatorMsg::EndgameSplit { source, reply })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)?;
+        rx.await.map_err(|_| HttpError::CoordinatorStopped)
+    }
+
+    /// Enable or disable endgame midpoint splitting on the coordinator.
+    pub async fn set_endgame_split(&self, enabled: bool) -> Result<(), HttpError> {
+        self.tx
+            .send(CoordinatorMsg::SetEndgameSplit { enabled })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)
+    }
+
+    /// Idempotently advance an in-flight extent's watermark to the absolute
+    /// exclusive byte offset `written_end` (see
+    /// [`CoordinatorMsg::FlushWatermark`]).
+    pub async fn flush_watermark(
+        &self,
+        source: u32,
+        extent: u64,
+        written_end: u64,
+    ) -> Result<HeartbeatAck, HttpError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(CoordinatorMsg::FlushWatermark {
+                source,
+                extent,
+                written_end,
+                reply,
+            })
+            .await
+            .map_err(|_| HttpError::CoordinatorStopped)?;
+        rx.await.map_err(|_| HttpError::CoordinatorStopped)
+    }
 }
 
 /// Assemble the ExtentCoordinator actor (static mode): returns the
@@ -751,6 +890,7 @@ fn assemble(
     let workers = workers.max(1);
     let capacity = 2 * workers;
     let (tx, rx) = mpsc::channel(capacity);
+    let live_table = Arc::new(Mutex::new(HashMap::new()));
     let actor = ExtentCoordinator {
         gid: gid.to_string(),
         grid,
@@ -761,6 +901,9 @@ fn assemble(
         checked: BTreeMap::new(),
         block_covered: HashMap::new(),
         rates,
+        latencies: HashMap::new(),
+        endgame_split: true,
+        live_table: Arc::clone(&live_table),
         // Zero-window defense: degenerate input is clamped to a 1ms floor
         // (decision granularity stays message-arrival driven; no timer busy
         // wait). The production domain (default 15s) is validated in the
@@ -774,7 +917,14 @@ fn assemble(
         deferred: BTreeMap::new(),
         metrics: taiji_io::metrics::registry_default(),
     };
-    (CoordinatorHandle { tx, capacity }, actor)
+    (
+        CoordinatorHandle {
+            tx,
+            capacity,
+            live_table,
+        },
+        actor,
+    )
 }
 
 /// A `#[cfg(test)]` observation seam for multi-source assembly: pre-seed
@@ -896,6 +1046,10 @@ struct CheckedExtent {
     /// [`StallWatch::stalled`]; growth-detection evidence only — the
     /// absolute value takes part in no decision).
     stall_bytes: u64,
+    /// Shared atomic progress and end-bound handle for endgame midpoint splitting.
+    live: Arc<ExtentLive>,
+    /// Allocation timestamp for endgame split eligibility and ETA estimation.
+    started_at: Instant,
 }
 
 impl CheckedExtent {
@@ -937,6 +1091,13 @@ struct ExtentCoordinator {
     block_covered: HashMap<u64, u64>,
     /// Per-source rate EWMA (the rate-term input for dynamic allocation).
     rates: SourceRateBook,
+    /// Per-source request turnaround latency (TTFB) EWMA (α = 0.25) for
+    /// RTT-aware lease sizing.
+    latencies: HashMap<u32, Duration>,
+    /// Whether zero-lag endgame midpoint splitting is enabled (default `true`).
+    endgame_split: bool,
+    /// Shared live progress/bound handles for in-flight dynamic extents.
+    live_table: Arc<Mutex<HashMap<u64, Arc<ExtentLive>>>>,
     /// Stall steal detection window (the task-level `--http-stall-window`;
     /// dynamic only — unused in static mode).
     stall_window: Duration,
@@ -1013,6 +1174,95 @@ enum DeferredRestore {
     /// grid decision face's truth is evaluated at expiry — blocks other
     /// workers completed during the window are not recovered twice).
     Dynamic { live: Extent },
+}
+
+/// Snapshot of an in-flight extent considered for endgame midpoint splitting.
+pub(crate) struct SplitCandidate {
+    pub seq: u64,
+    pub start_byte: u64,
+    pub written_end: u64,
+    pub end_byte: u64,
+    pub elapsed: Duration,
+}
+
+/// Pure decision function for endgame midpoint splitting.
+///
+/// Picks the highest-priority eligible candidate (longest estimated remaining
+/// time, tie-breaking by largest remaining bytes then lowest `seq`) and
+/// returns `(chosen_seq, mid_byte)`.
+pub(crate) fn select_endgame_split(
+    candidates: &[SplitCandidate],
+    min_granule: u64,
+) -> Option<(u64, u64)> {
+    const MIN_SPLIT_BYTES: u64 = 256 * 1024;
+    const SUB_SPLIT_MIN_ELAPSED: Duration = Duration::from_millis(300);
+    const SUB_SPLIT_MIN_ETA_SECS: f64 = 0.5;
+    const ETA_ESTABLISHED_MIN_ELAPSED: Duration = Duration::from_millis(100);
+
+    let split_unit = min_granule.clamp(1, MIN_SPLIT_BYTES);
+    let mut best: Option<(bool, f64, u64, u64, u64)> = None; // (has_eta, eta, remaining, seq, mid)
+
+    for c in candidates {
+        let written_end = c.written_end.clamp(c.start_byte, c.end_byte);
+        let remaining = c.end_byte.saturating_sub(written_end);
+        if remaining < 2 * split_unit {
+            continue;
+        }
+        let owner_written = written_end - c.start_byte;
+        let eta_secs = if owner_written > 0 && c.elapsed >= ETA_ESTABLISHED_MIN_ELAPSED {
+            (remaining as f64) * c.elapsed.as_secs_f64() / (owner_written as f64)
+        } else if c.elapsed >= SUB_SPLIT_MIN_ELAPSED && owner_written == 0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        if remaining < 2 * min_granule {
+            if c.elapsed < SUB_SPLIT_MIN_ELAPSED {
+                continue;
+            }
+            if owner_written > 0 && eta_secs <= SUB_SPLIT_MIN_ETA_SECS {
+                continue;
+            }
+        }
+        let raw_mid = written_end + remaining / 2;
+        let mut mid = (raw_mid / split_unit) * split_unit;
+        if mid < written_end + split_unit {
+            mid = (written_end + split_unit).div_ceil(split_unit) * split_unit;
+        }
+        if mid >= c.end_byte || c.end_byte - mid < split_unit {
+            mid = raw_mid;
+        }
+        if !(mid > written_end
+            && mid < c.end_byte
+            && mid - written_end >= split_unit
+            && c.end_byte - mid >= split_unit)
+        {
+            continue;
+        }
+        let has_eta = eta_secs > SUB_SPLIT_MIN_ETA_SECS;
+        let replace = match best {
+            None => true,
+            Some((b_has_eta, b_eta, b_rem, b_seq, _)) => {
+                let cmp = has_eta
+                    .cmp(&b_has_eta)
+                    .then_with(|| {
+                        if has_eta {
+                            eta_secs.total_cmp(&b_eta)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .then_with(|| remaining.cmp(&b_rem))
+                    .then_with(|| b_seq.cmp(&c.seq));
+                cmp.is_gt()
+            }
+        };
+        if replace {
+            best = Some((has_eta, eta_secs, remaining, c.seq, mid));
+        }
+    }
+
+    best.map(|(_, _, _, seq, mid)| (seq, mid))
 }
 
 impl ExtentCoordinator {
@@ -1107,12 +1357,13 @@ impl ExtentCoordinator {
                                 // division by zero).
                                 let w = self.checked.len().saturating_add(1);
                                 let rate = self.rates.rate(source);
+                                let rtt = self.latencies.get(&source).copied();
                                 let allocation = if self.sources.is_some() {
                                     // Weighted share arbitration: formula value first, clamped to
                                     // min-chunk when over share (fast
                                     // sources claim more — slow/demoted
                                     // sources hit their share cap early).
-                                    let want = plan.next_len(w, rate);
+                                    let want = plan.next_len_with_rtt(w, rate, rtt);
                                     let want = if share_cap < want {
                                         // The share is clamped to sub-block
                                         // granularity (the wire-level lease
@@ -1125,7 +1376,7 @@ impl ExtentCoordinator {
                                     };
                                     plan.pop_len(want)
                                 } else {
-                                    plan.pop_next(w, rate)
+                                    plan.pop_next_with_rtt(w, rate, rtt)
                                 };
                                 // Allocation decision sampling (debug
                                 // level, a high-frequency face):
@@ -1288,6 +1539,15 @@ impl ExtentCoordinator {
                     // exited: nobody consumes the cancel, dropping is fine.
                     let _ = reply.send(ack);
                 }
+                CoordinatorMsg::FlushWatermark {
+                    source,
+                    extent,
+                    written_end,
+                    reply,
+                } => {
+                    let ack = self.flush_watermark(source, extent, written_end).await?;
+                    let _ = reply.send(ack);
+                }
                 CoordinatorMsg::StealRequest { source, reply } => {
                     // Single-point decision (the same serial point as block completion):
                     // always denied in endgame; otherwise re-verify byte-level heartbeat
@@ -1299,6 +1559,24 @@ impl ExtentCoordinator {
                         source, ?verdict, "steal request adjudicated");
                     // The requester already exited: nobody consumes the decision, dropping is fine.
                     let _ = reply.send(verdict);
+                }
+                CoordinatorMsg::LatencySample { source, rtt } => {
+                    const MAX_RTT_SAMPLE: Duration = Duration::from_secs(30);
+                    let clamped = rtt.min(MAX_RTT_SAMPLE);
+                    self.latencies
+                        .entry(source)
+                        .and_modify(|ewma| {
+                            let next = 0.75 * ewma.as_secs_f64() + 0.25 * clamped.as_secs_f64();
+                            *ewma = Duration::from_secs_f64(next).min(MAX_RTT_SAMPLE);
+                        })
+                        .or_insert(clamped);
+                }
+                CoordinatorMsg::EndgameSplit { source, reply } => {
+                    let split = self.try_endgame_split(source);
+                    let _ = reply.send(split);
+                }
+                CoordinatorMsg::SetEndgameSplit { enabled } => {
+                    self.endgame_split = enabled;
                 }
             }
         }
@@ -1318,6 +1596,9 @@ impl ExtentCoordinator {
                 let pending = (first..=last)
                     .filter(|b| !self.grid.is_recorded(*b))
                     .count() as u64;
+                let live = Arc::new(ExtentLive::new(extent.start, extent.end()));
+                crate::lock(&self.live_table).insert(seq, Arc::clone(&live));
+                let now = Instant::now();
                 self.checked.insert(
                     seq,
                     CheckedExtent {
@@ -1328,8 +1609,10 @@ impl ExtentCoordinator {
                         pending_blocks: pending,
                         owner_source: source,
                         covered_bytes: 0,
-                        stall_watch: StallWatch::new(self.stall_window, 0, Instant::now()),
+                        stall_watch: StallWatch::new(self.stall_window, 0, now),
                         stall_bytes: 0,
+                        live,
+                        started_at: now,
                     },
                 );
             }
@@ -1363,8 +1646,12 @@ impl ExtentCoordinator {
                 finished.push(*seq);
             }
         }
-        for seq in finished {
-            self.checked.remove(&seq);
+        if !finished.is_empty() {
+            let mut table = crate::lock(&self.live_table);
+            for seq in finished {
+                self.checked.remove(&seq);
+                table.remove(&seq);
+            }
         }
     }
 
@@ -1449,6 +1736,37 @@ impl ExtentCoordinator {
         // The watermark advance may trigger a block decision (a
         // persistence failure = a task-level fault, propagated).
         self.advance_watermark(extent_seq, delta).await?;
+        Ok(HeartbeatAck::Continue)
+    }
+
+    /// Idempotent absolute written-end watermark flush: closes any gap left
+    /// when a ticker heartbeat was aborted in flight after consuming its
+    /// local delta cursor, without ever double-counting already-booked bytes.
+    async fn flush_watermark(
+        &mut self,
+        source: u32,
+        extent_seq: u64,
+        written_end: u64,
+    ) -> Result<HeartbeatAck, HttpError> {
+        let delta = {
+            let Some(entry) = self.checked.get_mut(&extent_seq) else {
+                return Ok(HeartbeatAck::Cancelled);
+            };
+            if entry.owner_source != source {
+                return Ok(HeartbeatAck::Cancelled);
+            }
+            let max_len = entry.end_byte - entry.start_byte;
+            let target = written_end.saturating_sub(entry.start_byte).min(max_len);
+            let delta = target.saturating_sub(entry.covered_bytes);
+            if delta > 0 {
+                entry.stall_bytes = entry.stall_bytes.saturating_add(delta);
+                let _ = entry.stall_watch.stalled(entry.stall_bytes, Instant::now());
+            }
+            delta
+        };
+        if delta > 0 {
+            self.advance_watermark(extent_seq, delta).await?;
+        }
         Ok(HeartbeatAck::Continue)
     }
 
@@ -1596,6 +1914,7 @@ impl ExtentCoordinator {
                 // point and its heartbeat increments keep accumulating; block
                 // completion is judged by summed watermarks).
                 entry.stall_watch = StallWatch::new(self.stall_window, entry.stall_bytes, now);
+                entry.started_at = now;
             }
             None => return StealVerdict::DeniedNoStallEvidence,
         }
@@ -1784,6 +2103,7 @@ impl ExtentCoordinator {
                     Some(entry) => entry,
                     None => return false,
                 };
+                crate::lock(&self.live_table).remove(&allocation.seg.extent);
                 // Recovery domain = the unwritten domain past the real written-byte
                 // watermark [start + covered, end). Message FIFO guarantees all
                 // heartbeats enqueued before the abandon were consumed — the watermark
@@ -1812,6 +2132,101 @@ impl ExtentCoordinator {
                 true
             }
         }
+    }
+
+    /// Endgame midpoint split: when the unallocated pool is empty, split the
+    /// slowest / longest-remaining same-source in-flight extent at its midpoint
+    /// so an idle worker immediately finishes `[mid, old_end)` while the
+    /// original owner streams its existing connection up to `mid`.
+    fn try_endgame_split(&mut self, source: u32) -> Option<Allocation> {
+        if !self.endgame_split {
+            return None;
+        }
+        if self
+            .sources
+            .as_ref()
+            .is_some_and(|book| book.is_removed(source))
+        {
+            return None;
+        }
+        if !self.deferred.is_empty() {
+            return None;
+        }
+        let min_granule = match &self.plan {
+            PlanSource::Dynamic(plan) if plan.remaining_bytes() == 0 => plan.min_granule(),
+            _ => return None,
+        };
+        let now = Instant::now();
+        let candidates: Vec<SplitCandidate> = self
+            .checked
+            .iter()
+            .filter(|(_, entry)| entry.owner_source == source)
+            .map(|(&seq, entry)| {
+                let written_end = (entry.start_byte + entry.covered_bytes)
+                    .max(entry.live.written_end())
+                    .min(entry.end_byte);
+                SplitCandidate {
+                    seq,
+                    start_byte: entry.start_byte,
+                    written_end,
+                    end_byte: entry.end_byte,
+                    elapsed: now.saturating_duration_since(entry.started_at),
+                }
+            })
+            .collect();
+        let (seq, mid) = select_endgame_split(&candidates, min_granule)?;
+        let (old_end, owner_done) = {
+            let entry = self.checked.get_mut(&seq)?;
+            let old_end = entry.end_byte;
+            entry.live.shrink_end(mid);
+            entry.end_byte = mid;
+            let owner_extent = Extent {
+                start: entry.start_byte,
+                len: mid - entry.start_byte,
+            };
+            let owner_done = match self.grid.blocks_spanned(&owner_extent) {
+                Some((first, last)) => {
+                    entry.first_block = first;
+                    entry.last_block = last;
+                    entry.pending_blocks = (first..=last)
+                        .filter(|b| !self.grid.is_recorded(*b))
+                        .count() as u64;
+                    entry.pending_blocks == 0
+                }
+                None => true,
+            };
+            (old_end, owner_done)
+        };
+        if owner_done {
+            self.checked.remove(&seq);
+            crate::lock(&self.live_table).remove(&seq);
+        }
+        let new_seq = match &mut self.plan {
+            PlanSource::Dynamic(plan) => plan.alloc_seq(),
+            PlanSource::Static(_) => return None,
+        };
+        let tail = Extent {
+            start: mid,
+            len: old_end - mid,
+        };
+        self.register_checked(new_seq, &tail, source);
+        tracing::debug!(
+            target: "taiji::http::coordinator",
+            gid = %self.gid,
+            source,
+            owner_seq = seq,
+            new_seq,
+            mid,
+            tail_len = tail.len,
+            "endgame midpoint split granted"
+        );
+        Some(Allocation {
+            seg: SegId {
+                source,
+                extent: new_seq,
+            },
+            extent: tail,
+        })
     }
 
     /// Pool remaining blocks (the "work remaining" domain of the no_source
@@ -2258,6 +2673,7 @@ mod tests {
         crate::scheduler::GuidedConfig {
             block_size: MIN_BLOCK_SIZE,
             max_chunk: max_blocks * MIN_BLOCK_SIZE,
+            ..crate::scheduler::GuidedConfig::default()
         }
     }
 
@@ -6271,6 +6687,7 @@ mod tests {
                 &crate::scheduler::GuidedConfig {
                     block_size: bs,
                     max_chunk: 25 * bs,
+                    ..crate::scheduler::GuidedConfig::default()
                 },
                 &|_| false,
             )
@@ -6747,5 +7164,342 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("actor join: {e}"))
             .unwrap_or_else(|e| panic!("actor: {e}"));
+    }
+
+    #[tokio::test]
+    async fn rtt_ewma_feeds_into_dynamic_acquire_sizing() {
+        let bs = MIN_BLOCK_SIZE; // 256 KiB
+        let total = 256 * bs; // 64 MiB
+        let grid = BlockGrid::new(bs, total).unwrap_or_else(|e| panic!("grid: {e}"));
+        let cfg = crate::scheduler::GuidedConfig {
+            block_size: bs,
+            max_chunk: 32 * bs,
+            lease_rtt_factor: crate::scheduler::DEFAULT_LEASE_RTT_FACTOR,
+        };
+        let plan = GuidedPlan::build(total, &cfg, &|b| grid.is_recorded(b))
+            .unwrap_or_else(|e| panic!("{e}"));
+        // 1 block/s aggregate rate -> at 3s base lease with w=1 => 3 blocks;
+        // at 400ms RTT * 24 = 9.6s => 9 blocks!
+        let rates = SourceRateBook::seed_established(&[(0, bs as f64)]);
+        let sink = Arc::new(RecordingSink::new(false));
+        let (handle, actor) = spawn_dynamic_with_rates(
+            "rtt-sizing",
+            grid,
+            plan,
+            sink,
+            4,
+            Duration::from_secs(15),
+            AimdConfig::new(4),
+            rates,
+        );
+
+        // Consume block 0 head slot first.
+        let head = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("head: {e}"))
+            .unwrap_or_else(|| panic!("head"));
+        assert_eq!(head.extent.start, 0);
+        handle
+            .complete_block(0)
+            .await
+            .unwrap_or_else(|e| panic!("done0: {e}"));
+
+        // Baseline acquire with no RTT sample -> 3s lease -> 3 * bs.
+        let base = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("base: {e}"))
+            .unwrap_or_else(|| panic!("base"));
+        assert_eq!(base.extent.len, 3 * bs);
+
+        // Report high RTT (400ms) -> EWMA starts at 400ms -> hold = 9.6s.
+        // With w=2 (base is in-flight + requester), rate_term = 9.6 * bs / 2 = 4.8 * bs -> 4.75 * bs.
+        handle.report_latency(0, Duration::from_millis(400));
+        let high = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("high: {e}"))
+            .unwrap_or_else(|| panic!("high"));
+        assert!(
+            high.extent.len > base.extent.len,
+            "high RTT must yield larger extent: high={} base={}",
+            high.extent.len,
+            base.extent.len
+        );
+        assert!(high.extent.len >= bs, "high RTT must keep >= 1 block floor");
+
+        drop(handle);
+        actor
+            .await
+            .unwrap_or_else(|e| panic!("join: {e}"))
+            .unwrap_or_else(|e| panic!("actor: {e}"));
+    }
+
+    #[test]
+    fn select_endgame_split_decision_table() {
+        let min_granule = 1024 * 1024; // 1 MiB
+        let unit = 256 * 1024; // 256 KiB
+
+        // 1. remaining < 2 * split_unit -> None.
+        let too_small = [SplitCandidate {
+            seq: 1,
+            start_byte: 0,
+            written_end: 0,
+            end_byte: 2 * unit - 1,
+            elapsed: Duration::from_secs(5),
+        }];
+        assert_eq!(select_endgame_split(&too_small, min_granule), None);
+
+        // 2. remaining >= 2 * min_granule -> splits immediately even at elapsed = 0.
+        let large_young = [SplitCandidate {
+            seq: 2,
+            start_byte: 0,
+            written_end: 0,
+            end_byte: 2 * min_granule,
+            elapsed: Duration::ZERO,
+        }];
+        assert_eq!(
+            select_endgame_split(&large_young, min_granule),
+            Some((2, min_granule))
+        );
+
+        // 3. Sub-split zone (2 * unit <= remaining < 2 * min_granule):
+        //    a) young (< 300ms) -> None.
+        let sub_young = [SplitCandidate {
+            seq: 3,
+            start_byte: 0,
+            written_end: 0,
+            end_byte: min_granule,
+            elapsed: Duration::from_millis(299),
+        }];
+        assert_eq!(select_endgame_split(&sub_young, min_granule), None);
+
+        //    b) fast (eta <= 0.5s) -> None.
+        //       written = 2 MiB in 500ms => 4 MiB/s; remaining = 1 MiB => eta = 0.25s <= 0.5s.
+        let sub_fast = [SplitCandidate {
+            seq: 4,
+            start_byte: 0,
+            written_end: 2 * min_granule,
+            end_byte: 3 * min_granule,
+            elapsed: Duration::from_millis(500),
+        }];
+        assert_eq!(select_endgame_split(&sub_fast, min_granule), None);
+
+        //    c) slow (eta > 0.5s) -> splits at midpoint.
+        //       written = 256 KiB in 500ms => 512 KiB/s; remaining = 1 MiB => eta = 2.0s > 0.5s.
+        let sub_slow = [SplitCandidate {
+            seq: 5,
+            start_byte: 0,
+            written_end: unit,
+            end_byte: unit + min_granule,
+            elapsed: Duration::from_millis(500),
+        }];
+        assert_eq!(
+            select_endgame_split(&sub_slow, min_granule),
+            Some((5, unit + min_granule / 2))
+        );
+
+        //    d) zero-progress (written == start, elapsed >= 300ms) -> splits with highest priority!
+        let multi = [
+            SplitCandidate {
+                seq: 10,
+                start_byte: 0,
+                written_end: unit,
+                end_byte: unit + 4 * min_granule,
+                elapsed: Duration::from_secs(1),
+            },
+            SplitCandidate {
+                seq: 11,
+                start_byte: 10 * min_granule,
+                written_end: 10 * min_granule,
+                end_byte: 10 * min_granule + min_granule,
+                elapsed: Duration::from_millis(300),
+            },
+        ];
+        assert_eq!(
+            select_endgame_split(&multi, min_granule),
+            Some((11, 10 * min_granule + min_granule / 2))
+        );
+
+        // 4. Multiple candidates -> picks longest ETA first; deterministic tie-break by seq.
+        let tie = [
+            SplitCandidate {
+                seq: 21,
+                start_byte: 0,
+                written_end: 0,
+                end_byte: 4 * min_granule,
+                elapsed: Duration::ZERO,
+            },
+            SplitCandidate {
+                seq: 20,
+                start_byte: 4 * min_granule,
+                written_end: 4 * min_granule,
+                end_byte: 8 * min_granule,
+                elapsed: Duration::ZERO,
+            },
+        ];
+        assert_eq!(
+            select_endgame_split(&tie, min_granule),
+            Some((20, 6 * min_granule))
+        );
+    }
+
+    #[tokio::test]
+    async fn endgame_split_coordinator_lifecycle() {
+        // 4 blocks of 1 MiB = 4 MiB total.
+        let bs = 1024 * 1024;
+        let total = 4 * bs;
+        let grid = BlockGrid::new(bs, total).unwrap_or_else(|e| panic!("grid: {e}"));
+        let cfg = crate::scheduler::GuidedConfig {
+            block_size: bs,
+            max_chunk: 4 * bs,
+            ..crate::scheduler::GuidedConfig::default()
+        };
+        let plan = GuidedPlan::build(total, &cfg, &|b| grid.is_recorded(b))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let rates =
+            SourceRateBook::seed_established(&[(0, 16.0 * bs as f64), (1, 16.0 * bs as f64)]);
+        let sink = Arc::new(RecordingSink::new(false));
+        let (handle, actor) = spawn_dynamic_multi_with_rates(
+            "endgame-split-life",
+            grid,
+            plan,
+            Arc::clone(&sink) as Arc<dyn SegmentSink>,
+            2,
+            Duration::from_secs(15),
+            AimdConfig::new(2),
+            2,
+            rates,
+        );
+
+        // Claim block 0 head slot on source 0 and complete it.
+        let head = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("head: {e}"))
+            .unwrap_or_else(|| panic!("head"));
+        assert_eq!(head.extent, Extent { start: 0, len: bs });
+        handle
+            .complete_block(0)
+            .await
+            .unwrap_or_else(|e| panic!("done0: {e}"));
+
+        // Drain the rest of the pool into source 0 so pool is empty.
+        let mut allocs = Vec::new();
+        while let Some(a) = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("acquire: {e}"))
+        {
+            allocs.push(a);
+        }
+        assert!(!allocs.is_empty());
+
+        // Pick an extent that is >= 2 * min_granule (min_granule = 256 KiB -> >= 512 KiB).
+        let big = allocs
+            .iter()
+            .find(|a| a.extent.len >= bs)
+            .copied()
+            .unwrap_or_else(|| panic!("at least one >= 1 MiB extent"));
+        let owner_live = handle
+            .extent_live(big.seg.extent)
+            .unwrap_or_else(|| panic!("owner live handle"));
+        assert_eq!(owner_live.end_byte(), big.extent.end());
+
+        // Cross-source split request from source 1 must NOT split source 0's extent.
+        assert_eq!(
+            handle
+                .request_endgame_split(1)
+                .await
+                .unwrap_or_else(|e| panic!("split1: {e}")),
+            None
+        );
+
+        // Disabled endgame split returns None.
+        handle
+            .set_endgame_split(false)
+            .await
+            .unwrap_or_else(|e| panic!("disable: {e}"));
+        assert_eq!(
+            handle
+                .request_endgame_split(0)
+                .await
+                .unwrap_or_else(|e| panic!("split0_off: {e}")),
+            None
+        );
+        handle
+            .set_endgame_split(true)
+            .await
+            .unwrap_or_else(|e| panic!("enable: {e}"));
+
+        // Same-source split request from source 0 splits at midpoint!
+        let split = handle
+            .request_endgame_split(0)
+            .await
+            .unwrap_or_else(|e| panic!("split0: {e}"))
+            .unwrap_or_else(|| panic!("split granted"));
+        assert_eq!(split.seg.source, 0);
+        assert_ne!(split.seg.extent, big.seg.extent);
+        let mid = split.extent.start;
+        assert!(mid > big.extent.start && mid < big.extent.end());
+        assert_eq!(split.extent.end(), big.extent.end());
+        assert_eq!(
+            owner_live.end_byte(),
+            mid,
+            "owner ExtentLive::end_byte shrunk to mid"
+        );
+
+        // Owner abandons after split -> only [written, mid) returns to pool, NEVER [mid, old_end).
+        handle
+            .abandon(big)
+            .await
+            .unwrap_or_else(|e| panic!("abandon: {e}"));
+        let reacquired = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("reacquire: {e}"))
+            .unwrap_or_else(|| panic!("reacquired owner half"));
+        assert_eq!(reacquired.extent.start, big.extent.start);
+        assert!(reacquired.extent.end() <= mid);
+
+        // Complete all remaining bytes via heartbeats and verify every block completes.
+        let _ = handle
+            .heartbeat(0, reacquired.seg.extent, reacquired.extent.len)
+            .await
+            .unwrap_or_else(|e| panic!("hb_reacq: {e}"));
+        let _ = handle
+            .heartbeat(0, split.seg.extent, split.extent.len)
+            .await
+            .unwrap_or_else(|e| panic!("hb_split: {e}"));
+        for a in allocs {
+            if a.seg.extent != big.seg.extent {
+                let _ = handle
+                    .heartbeat(0, a.seg.extent, a.extent.len)
+                    .await
+                    .unwrap_or_else(|e| panic!("hb_other: {e}"));
+            }
+        }
+        // Drain any remaining pool fragments if reacquired was smaller than mid - big.start.
+        while let Some(a) = handle
+            .acquire(0)
+            .await
+            .unwrap_or_else(|e| panic!("drain: {e}"))
+        {
+            let _ = handle
+                .heartbeat(0, a.seg.extent, a.extent.len)
+                .await
+                .unwrap_or_else(|e| panic!("hb_drain: {e}"));
+        }
+
+        drop(handle);
+        actor
+            .await
+            .unwrap_or_else(|e| panic!("join: {e}"))
+            .unwrap_or_else(|e| panic!("actor: {e}"));
+
+        let mut completed = sink.completions();
+        completed.sort_unstable();
+        assert_eq!(completed, vec![0, 1, 2, 3]);
     }
 }

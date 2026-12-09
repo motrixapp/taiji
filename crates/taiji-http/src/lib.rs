@@ -27,6 +27,7 @@ pub mod auth;
 pub mod batch;
 pub mod checksum;
 pub mod client;
+pub mod coalesce;
 pub mod conn_timing;
 pub mod coordinator;
 pub mod degraded;

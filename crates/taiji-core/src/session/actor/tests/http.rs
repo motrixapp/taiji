@@ -4902,6 +4902,12 @@ fn http_task_option_tables_match_parsers() {
                     "http-block-size" => "256K",
                     "http-max-chunk" => "8M",
                     "http-protocol" => "h2",
+                    // Dual-stack address-family alternation: default true,
+                    // so pass false to make the slot assertion distinguishable.
+                    "http-address-family-balance" => "false",
+                    "http-lease-rtt-factor" => "30",
+                    "http-endgame-split" => "false",
+                    "http-write-coalesce" => "false",
                     // h2 flow-control windows: legal in-domain values
                     // that differ from the 8MiB/16MiB defaults so the
                     // slot assertions are distinguishable.
@@ -5133,19 +5139,19 @@ fn http_task_option_tables_match_parsers() {
                     .is_err()
             }
             // Protocol shape (taiji extension): h2 lands in the slot;
-            // the default is auto (the status-quo anchor, not confused
-            // by the legal value); h1/auto are accepted; unknown values
-            // are rejected; the to_client_config projection carries the
-            // full domain (the transport-level switch), and the default
-            // projection stays Auto.
+            // the default is h1 (not confused by the legal value);
+            // h1/auto/h2 are accepted; unknown values are rejected; the
+            // to_client_config projection carries the full domain (the
+            // transport-level switch), and the default projection stays
+            // Http1.
             "http-protocol" => {
                 use taiji_http::client::HttpProtocol;
                 opts.http_protocol == HttpProtocol::Http2
-                    && taiji_http::client::HttpProtocol::default() == HttpProtocol::Auto
+                    && taiji_http::client::HttpProtocol::default() == HttpProtocol::Http1
                     && http_task::HttpTaskOpts::default()
                         .to_client_config()
                         .http_protocol
-                        == HttpProtocol::Auto
+                        == HttpProtocol::Http1
                     && ["auto", "h1", "h2"].iter().all(|v| {
                         http_task_runtime_options(
                             &opts_of("http-protocol", v),
@@ -5173,6 +5179,100 @@ fn http_task_option_tables_match_parsers() {
                         })
                         .unwrap_or(false)
                     }
+            }
+            // Adaptive dual-stack address-family selection (taiji extension):
+            // default true, overridden to false here; invalid values rejected
+            // with taiji.option.invalid; both true and false project through
+            // to_client_config.
+            "http-address-family-balance" => {
+                !opts.address_family_balance
+                    && http_task::HttpTaskOpts::default().address_family_balance
+                    && ["yes", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-address-family-balance", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-address-family-balance", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| {
+                        o.address_family_balance && o.to_client_config().address_family_balance
+                    })
+                    .unwrap_or(false)
+                    && http_task_runtime_options(
+                        &opts_of("http-address-family-balance", "false"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| {
+                        !o.address_family_balance && !o.to_client_config().address_family_balance
+                    })
+                    .unwrap_or(false)
+            }
+            "http-lease-rtt-factor" => {
+                opts.lease_rtt_factor == 30
+                    && http_task::HttpTaskOpts::default().lease_rtt_factor
+                        == taiji_http::scheduler::DEFAULT_LEASE_RTT_FACTOR
+                    && ["61", "-1", "abc"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-lease-rtt-factor", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-lease-rtt-factor", "0"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.lease_rtt_factor == 0)
+                    .unwrap_or(false)
+                    && http_task_runtime_options(
+                        &opts_of("http-lease-rtt-factor", "60"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.lease_rtt_factor == 60)
+                    .unwrap_or(false)
+            }
+            "http-endgame-split" => {
+                !opts.endgame_split
+                    && http_task::HttpTaskOpts::default().endgame_split
+                    && ["maybe", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-endgame-split", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-endgame-split", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.endgame_split)
+                    .unwrap_or(false)
+            }
+            "http-write-coalesce" => {
+                let net = || Arc::new(taiji_http::network::NetworkWait::default());
+                !opts.write_coalesce
+                    && !opts.worker_opts(net(), None).write_coalesce
+                    && http_task::HttpTaskOpts::default().write_coalesce
+                    && http_task::HttpTaskOpts::default()
+                        .worker_opts(net(), None)
+                        .write_coalesce
+                    && ["maybe", "on", "2"].iter().all(|v| {
+                        http_task_runtime_options(
+                            &opts_of("http-write-coalesce", v),
+                            &http_task::HttpTaskOpts::default(),
+                        )
+                        .is_err_and(|e| e.to_string().contains("taiji.option.invalid"))
+                    })
+                    && http_task_runtime_options(
+                        &opts_of("http-write-coalesce", "true"),
+                        &http_task::HttpTaskOpts::default(),
+                    )
+                    .map(|o| o.write_coalesce && o.worker_opts(net(), None).write_coalesce)
+                    .unwrap_or(false)
             }
             // h2 flow-control windows (taiji extension): all three keys
             // land in the slots; the defaults anchor the engine values

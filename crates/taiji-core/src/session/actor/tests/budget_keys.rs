@@ -768,13 +768,24 @@ async fn downloads_budget_shrink_does_not_preempt_active_tasks() {
 /// the download-phase tasks occupy the slots; the getGlobalStat caliber
 /// matrix (numSeeding = residents, numChecking = in flight, numWaiting
 /// = the four-segment merge == the tellWaiting count) reads green.
-#[tokio::test]
+///
+/// Runtime flavor: the daemon runs a multi-thread runtime of at most
+/// four workers, and the sample below needs more than one thread. The
+/// media pipeline's Processing/Verifying work — the archive reads,
+/// the fold, the product write, the verify read-back — runs inline on
+/// its runtime worker, so on a current-thread test runtime neither the
+/// session actor nor the sampler runs for the length of the synthesis:
+/// the processing resident became observable only in the instant
+/// before its completion notice landed, a coin flip per run. With a
+/// worker to spare the sampler sees the whole window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn steady_sample_after_budget_hot_changes_download_slots_download_only() {
     // 60 segments x 2 MiB: the Processing/Verifying work scales with
     // bytes, so the synthesis window (the matrix's open end — see the
     // determinism note at the recheck fixtures below) is structurally
-    // long.
-    let hls = spawn_hls(60, 0, 2 * 1024 * 1024).await;
+    // long. The latch holds the last video segment until the other end
+    // has settled (the note below).
+    let (hls, release) = spawn_hls(60, 2 * 1024 * 1024).await;
     let dir = temp_dir("p128-steady");
     // The four budgets ride changeGlobalOption (the echo face verifies
     // the acceptance), not the constructor.
@@ -831,13 +842,19 @@ async fn steady_sample_after_budget_hot_changes_download_slots_download_only() {
     let seed_at_add_gid = gid_of(&call(&handle, torrent_cmd(seed_at_add_bytes, &dir)).await);
     // Determinism note (the review finding): the matrix window = [the
     // recheck routed (num_checking == 0) .. the synthesis ends
-    // (num_synthesizing 1 → 0)] — the two ends must not race. The
-    // recheck/seed-at-add payloads are tiny 2-piece contents (routing
-    // converges in ms), while the media's segments are 2 MiB (the
+    // (num_synthesizing 1 → 0)] — the two ends must not race. The latch
+    // orders them instead of timing them: while it holds the last video
+    // segment the media task is Downloading (one download seat of its
+    // own, dead-1 parked on the waiting queue behind it), so the
+    // convergence end — the four seeding residents, the checks drained —
+    // settles first and is permanent by the time the gate opens. The
+    // recheck/seed-at-add payloads are tiny 2-piece contents, but their
+    // routing is not instantaneous (measured: within half a second),
+    // and an unlatched media run could reach its gate in the same few
+    // milliseconds. The media's segments are 2 MiB (the
     // Processing/Verifying work scales with bytes — the synthesis
-    // window stretches well past any poll period). The wide-content
-    // holder precedent in reverse: here the convergence
-    // side is made fast, not the window holder slow-guessy.
+    // window stretches well past any poll period), so after the release
+    // only the window's closing end still moves.
     let recheck_content = seed_content_n(10);
     let recheck_bytes = downloadable_v1_torrent(&recheck_content, &dead_tracker(), "recheck.bin");
     let recheck_gid = gid_of(&call(&handle, torrent_cmd(recheck_bytes, &dir)).await);
@@ -853,6 +870,44 @@ async fn steady_sample_after_budget_hot_changes_download_slots_download_only() {
         .await,
         Ok(CommandReply::Gid(_))
     ));
+    // The convergence end under the latch: the media task still holds
+    // a download seat with dead-1 parked behind it (the fillup order
+    // the add sequence set up), the four seeds are resident and no
+    // check is in flight. Nothing here can change while the latch
+    // holds, so the wait is a settle, not a race; the last meter read
+    // rides the failure message, and the composition of the two queues
+    // (meter counts alone cannot tell the media seat from a dead one)
+    // is read once, in the frozen state.
+    let mut settled = false;
+    let mut held = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        let gs = global_stat(&handle).await;
+        let seen = (
+            gs.num_active,
+            gs.num_waiting,
+            gs.num_seeding,
+            gs.num_checking,
+            gs.num_synthesizing,
+        );
+        held = Some(seen);
+        if seen == (2, 1, 4, 0, 0) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled,
+        "the held state never settled: want (active, waiting, seeding, checking, synthesizing) = \
+         (2, 1, 4, 0, 0), last read {held:?}"
+    );
+    let waiting = waiting_views(&handle).await;
+    assert!(
+        waiting.iter().any(|v| v.gid == dead[1]) && !waiting.iter().any(|v| v.gid == media_gid),
+        "under the latch dead-1 is the parked task; the media task holds a download seat"
+    );
+    release.add_permits(1);
     // Steady sample (the four-pool choreography: fast×2 complete and
     // seed, media gates into synthesis, dead×2 hold both slots, the
     // recheck routes seed-side). The poll is gs-only per round (the
@@ -861,6 +916,9 @@ async fn steady_sample_after_budget_hot_changes_download_slots_download_only() {
     // tellWaiting verification runs once on the hit. Transient windows
     // never enter an assertion — the matrix hit IS the settled steady
     // state (nothing left to transition but the synthesis finishing).
+    // After the release every conjunct but the synthesis is already
+    // permanent, and the sampler polls on a worker of its own (the
+    // flavor note above).
     let mut steady = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {

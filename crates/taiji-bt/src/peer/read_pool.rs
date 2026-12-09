@@ -86,10 +86,10 @@ const QUEUE_CAP: usize = 512;
 const OUTCOME_CAP: usize = 256;
 /// Cap on jobs per batch (the try_recv drain merge cap after a dispatcher
 /// takes the first job; an engineering value, revisit under load).
-const MAX_BATCH_CAP: usize = 16;
+const MAX_BATCH_CAP: usize = 32;
 /// Buffer free-list recycle cap (blocks; >= dispatchers x batch, an
 /// engineering value).
-const BUFFER_POOL_CAP: usize = 64;
+const BUFFER_POOL_CAP: usize = 128;
 /// Read block buffer length = 16KiB: the BT wire request block cap
 /// (SPEC §6.2 / BEP3; the inbound.rs `length > 16 * 1024` disconnect
 /// rule), so serve-path requests are <= this value.
@@ -117,9 +117,8 @@ impl BufferPool {
     }
 
     fn take(&self) -> Box<Block> {
-        crate::lock(&self.free)
-            .pop()
-            .unwrap_or_else(|| Box::new(Block([0u8; BLOCK_LEN])))
+        let popped = crate::lock(&self.free).pop();
+        popped.unwrap_or_else(|| Box::new(Block([0u8; BLOCK_LEN])))
     }
 
     fn recycle(&self, b: Box<Block>) {

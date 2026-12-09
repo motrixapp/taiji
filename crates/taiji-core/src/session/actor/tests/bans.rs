@@ -43,6 +43,9 @@ async fn manual_ban_roundtrip_survives_restart() {
             other => panic!("banAddr accepted, got {other:?}"),
         }
     }
+    // The actor stamps the deadline when it handles the command, which
+    // is somewhere between the two clock samples.
+    let after = crate::session::bans::now_epoch();
     // List hot update (changeGlobalOption client-ban-prefixes).
     let mut patch = BTreeMap::new();
     patch.insert("client-ban-prefixes".to_string(), "-XL".to_string());
@@ -70,8 +73,8 @@ async fn manual_ban_roundtrip_survives_restart() {
     let (ip_target, _, _, timed_until) = &rows[1];
     assert_eq!(ip_target, "192.0.2.9");
     assert!(
-        *timed_until > now && *timed_until <= now + 30 * 60,
-        "timed until ~= now + 30min"
+        now + 30 * 60 <= *timed_until && *timed_until <= after + 30 * 60,
+        "timed until = 30min from the handled ban command (clock {now}..={after})"
     );
 
     // ---- restart: peer_ban reason=manual read-back + kv list recovery

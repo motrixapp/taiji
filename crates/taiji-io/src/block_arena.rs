@@ -421,18 +421,19 @@ impl BlockArena {
         // None = the main bucket could not grow a fresh mapping (the
         // exhausted-resource degrade; see `main_block_mapping`) — the
         // caller rolls the budget back and takes the fallback lease.
-        let leased_opt = {
+        let popped = {
             let mut state = crate::lock(&self.state);
             match bucket {
-                Bucket::Small => Some(match state.free_small.pop() {
-                    Some(b) => (Leased::Small(b), true),
-                    None => (Leased::Small(Box::new([0u8; SMALL])), false),
-                }),
-                Bucket::Main => match state.free_main.pop() {
-                    Some(b) => Some((Leased::Main(b), true)),
-                    None => main_block_mapping().map(|m| (Leased::Main(m), false)),
-                },
+                Bucket::Small => state.free_small.pop().map(Leased::Small),
+                Bucket::Main => state.free_main.pop().map(Leased::Main),
             }
+        };
+        let leased_opt = match popped {
+            Some(buf) => Some((buf, true)),
+            None => match bucket {
+                Bucket::Small => Some((Leased::Small(Box::new([0u8; SMALL])), false)),
+                Bucket::Main => main_block_mapping().map(|m| (Leased::Main(m), false)),
+            },
         };
         let Some((leased, hit)) = leased_opt else {
             self.outstanding_bytes
@@ -483,29 +484,35 @@ impl BlockArena {
     /// bounds the free list — a dropped main mapping munmaps back to the
     /// OS, so cap overflow during churn leaves no resident residue).
     fn checkin(&self, buf: Leased) {
-        let mut state = crate::lock(&self.state);
-        match buf {
+        // Any overflow buffer is returned out of the critical section so
+        // munmap/free never executes while holding the arena mutex.
+        let _overflow: Option<Leased> = match buf {
             Leased::Small(b) => {
                 self.outstanding_blocks.fetch_sub(1, Ordering::Relaxed);
                 self.outstanding_bytes
                     .fetch_sub(SMALL as u64, Ordering::Relaxed);
+                let mut state = crate::lock(&self.state);
                 if state.free_small.len() < self.cap_blocks_small {
                     state.free_small.push(b);
+                    None
+                } else {
+                    Some(Leased::Small(b))
                 }
             }
             Leased::Main(b) => {
                 self.outstanding_blocks.fetch_sub(1, Ordering::Relaxed);
                 self.outstanding_bytes
                     .fetch_sub(BLOCK_SIZE as u64, Ordering::Relaxed);
+                let mut state = crate::lock(&self.state);
                 if state.free_main.len() < self.cap_blocks_main {
                     state.free_main.push(b);
+                    None
+                } else {
+                    Some(Leased::Main(b))
                 }
             }
-            // Non-pooled fallbacks (no budget claimed at lease, no
-            // outstanding accounting): drop = munmap (mapping form) /
-            // allocator-owned (heap form).
-            Leased::ScratchMain(_) | Leased::Heap(_) => {}
-        }
+            other @ (Leased::ScratchMain(_) | Leased::Heap(_)) => Some(other),
+        };
     }
 
     /// Release idle (free-list resident) memory back to the OS — the

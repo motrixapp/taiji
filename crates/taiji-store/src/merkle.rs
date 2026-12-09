@@ -40,11 +40,12 @@ pub fn block_hash(block: &[u8]) -> [u8; 32] {
 
 /// Interior node: `SHA256(left || right)`, no prefix bytes (see module
 /// docs).
+#[inline]
 pub fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(left);
-    h.update(right);
-    h.finalize().into()
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(left);
+    buf[32..].copy_from_slice(right);
+    Sha256::digest(buf).into()
 }
 
 /// Root of a block-hash sequence: zero-pad the leaf count to the next power
@@ -56,8 +57,13 @@ pub fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 /// added).
 pub fn root_from_block_hashes(block_hashes: &[[u8; 32]]) -> [u8; 32] {
     debug_assert!(!block_hashes.is_empty());
-    let mut layer = block_hashes.to_vec();
-    layer.resize(next_pow2(layer.len()), ZERO_HASH);
+    if block_hashes.len() == 1 {
+        return block_hashes[0];
+    }
+    let padded = next_pow2(block_hashes.len());
+    let mut layer = Vec::with_capacity(padded);
+    layer.extend_from_slice(block_hashes);
+    layer.resize(padded, ZERO_HASH);
     fold_pow2(layer)
 }
 
@@ -176,7 +182,8 @@ pub fn piece_root_from_block_hashes(
         return root_from_block_hashes(block_hashes);
     }
     debug_assert!(block_hashes.len() < blocks_per_piece);
-    let mut leaves = block_hashes.to_vec();
+    let mut leaves = Vec::with_capacity(blocks_per_piece);
+    leaves.extend_from_slice(block_hashes);
     leaves.resize(blocks_per_piece, ZERO_HASH);
     fold_pow2(leaves)
 }
@@ -190,21 +197,28 @@ pub fn piece_root_from_block_hashes(
 /// tree by padding with zero hashes").
 pub fn empty_piece_root(blocks_per_piece: usize) -> [u8; 32] {
     debug_assert!(blocks_per_piece.is_power_of_two() && blocks_per_piece >= 1);
-    // The leaf count is a power of two, so no padding is needed — just fold.
-    fold_pow2(vec![ZERO_HASH; blocks_per_piece])
+    // All leaves are identical ZERO_HASH, so every node at level k is identical:
+    // O(log N) hashes with zero heap allocations instead of O(N).
+    let mut h = ZERO_HASH;
+    let mut n = blocks_per_piece;
+    while n > 1 {
+        h = node_hash(&h, &h);
+        n >>= 1;
+    }
+    h
 }
 
-/// Pairwise fold down to the root; the caller guarantees len >= 1 and a
-/// power of two (BEP-52 tree shape).
+/// Pairwise fold down to the root in-place (zero intermediate Vec allocations);
+/// the caller guarantees len >= 1 and a power of two (BEP-52 tree shape).
 fn fold_pow2(mut layer: Vec<[u8; 32]>) -> [u8; 32] {
     debug_assert!(layer.len().is_power_of_two() && !layer.is_empty());
-    while layer.len() > 1 {
-        layer = layer
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| node_hash(&pair[0], &pair[1]))
-            .collect();
+    let mut len = layer.len();
+    while len > 1 {
+        let half = len >> 1;
+        for i in 0..half {
+            layer[i] = node_hash(&layer[2 * i], &layer[2 * i + 1]);
+        }
+        len = half;
     }
     layer[0]
 }

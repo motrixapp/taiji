@@ -56,7 +56,7 @@ pub(super) type BlockMsg = (u32, u32, Bytes);
 /// channel = backpressure on the peer read loop). Denominator terms for
 /// the hash-pool queue-depth gauge (occupancy = capacity - available
 /// permits).
-pub(super) const BLOCK_CHANNEL_CAPACITY: usize = 256;
+pub(super) const BLOCK_CHANNEL_CAPACITY: usize = 512;
 
 /// Upper bound on blocks buffered per `spawn_blocking` batch -
 /// amortizes the per-block blocking hop overhead; <= 32 blocks per
@@ -64,7 +64,7 @@ pub(super) const BLOCK_CHANNEL_CAPACITY: usize = 256;
 /// semantics. Also the upper bound on completed-piece jobs per batch
 /// (<= 32 blocks implies <= 32 pieces) - the basis of the verify_pool
 /// verdict-channel capacity exemption from deadlock.
-pub(super) const BUFFER_BATCH_BLOCKS: usize = 32;
+pub(super) const BUFFER_BATCH_BLOCKS: usize = 64;
 
 /// Upper bound on pieces grouped per write: the pipeline flushes a
 /// pending group once it reaches this many pieces (no unbounded
@@ -77,7 +77,7 @@ pub(super) const BUFFER_BATCH_BLOCKS: usize = 32;
 /// [`crate::verify_pool`]'s deadlock-exemption argument - after
 /// grouping, one channel slot can carry several jobs, so capacity must
 /// be re-budgeted in pieces, not single-job slots).
-pub(super) const PIECE_GROUP_MAX: usize = 4;
+pub(super) const PIECE_GROUP_MAX: usize = 8;
 
 /// Block sender attribution bookkeeping ((wire piece, begin) -> cuid;
 /// feeds hash-failure attribution). Shared within a face: the attach

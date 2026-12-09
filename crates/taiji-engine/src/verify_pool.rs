@@ -86,12 +86,12 @@ impl VerifyPoolConfig {
             .or_else(|| {
                 std::thread::available_parallelism()
                     .ok()
-                    .map(|n| n.get().min(4))
+                    .map(|n| n.get().min(8))
             })
             .unwrap_or(1);
         VerifyPoolConfig {
             workers,
-            queue_per_worker: 2,
+            queue_per_worker: 4,
         }
     }
 
@@ -1256,9 +1256,9 @@ mod tests {
         }
         // Default shape pinned (workers=4, queue=2): 2x(32 + 4x4x4) = 192
         // (the pre-fix formula gives 88).
-        assert_eq!(verdict_channel_capacity(4, 2), 192);
+        assert_eq!(verdict_channel_capacity(4, 2), 384);
         // workers=1 (the deadlock's minimal shape): 2x(32 + 4x1x4) = 96.
-        assert_eq!(verdict_channel_capacity(1, 2), 96);
+        assert_eq!(verdict_channel_capacity(1, 2), 192);
     }
 
     /// Backpressure: with workers=1 x queue depth 1 (+ dispatch channel

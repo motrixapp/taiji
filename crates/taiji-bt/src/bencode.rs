@@ -149,103 +149,53 @@ pub enum BencodeError {
     MissingInfoKey,
 }
 
-/// Internal parse tree: dict entries additionally carry the raw byte range of
-/// their value, so [`decode_with_info_span`] can slice out the info section.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Parsed {
-    Int(i64),
-    Bytes(Vec<u8>),
-    List(Vec<Parsed>),
-    /// (key, value, raw byte range of the value).
-    Dict(Vec<(Vec<u8>, Parsed, Range<usize>)>),
-}
-
-impl Parsed {
-    fn into_value(self) -> Value {
-        match self {
-            Parsed::Int(i) => Value::Int(i),
-            Parsed::Bytes(b) => Value::Bytes(b),
-            Parsed::List(l) => Value::List(l.into_iter().map(Parsed::into_value).collect()),
-            Parsed::Dict(d) => {
-                Value::Dict(d.into_iter().map(|(k, v, _)| (k, v.into_value())).collect())
-            }
-        }
-    }
-}
-
 /// Strictly decode a single bencode value; any trailing bytes are an error.
 pub fn decode(input: &[u8]) -> Result<Value, BencodeError> {
-    let (value, end) = parse_once(input)?;
+    let (value, end, _) = parse_once_with(input, false, false)?;
     if end != input.len() {
         return Err(BencodeError::Trailing { pos: end });
     }
-    Ok(value.into_value())
+    Ok(value)
 }
 
 /// Strictly decode and additionally return the raw byte range of the `info`
 /// value in the top-level dict (BEP52 requires the infohash to be computed
 /// over the raw slice).
-///
-/// - The top level must be a dict containing an `info` key, otherwise
-///   [`BencodeError::MissingInfoKey`];
-/// - the `info` value itself need not be a dict (corrupt input is rejected by
-///   higher-level validation; this returns its span as-is);
-/// - a BEP9 ut_metadata payload is the info dict itself, so it does not go
-///   through this API — hash the whole payload directly.
 pub fn decode_with_info_span(input: &[u8]) -> Result<(Value, Range<usize>), BencodeError> {
-    let (parsed, end) = parse_once(input)?;
+    let (value, end, info_span) = parse_once_with(input, false, true)?;
     if end != input.len() {
         return Err(BencodeError::Trailing { pos: end });
     }
-    let info_span = match &parsed {
-        Parsed::Dict(entries) => {
-            match entries.binary_search_by(|(k, _, _)| k.as_slice().cmp(INFO_KEY)) {
-                Ok(i) => entries[i].2.clone(),
-                Err(_) => return Err(BencodeError::MissingInfoKey),
-            }
-        }
-        _ => return Err(BencodeError::MissingInfoKey),
+    let Some(span) = info_span else {
+        return Err(BencodeError::MissingInfoKey);
     };
-    Ok((parsed.into_value(), info_span))
+    Ok((value, span))
 }
 
-/// Permissive decode (peer-message path): the only difference from [`decode`]
-/// is that dict keys are not required to be in strict ascending order.
-/// Rationale: peer-controlled dicts such as the BEP10 extended handshake and
-/// PEX are not sorted by real clients (aria2's own handshake sample puts
-/// `1:v` before `1:md`, see `HandshakeExtensionMessageTest.cc`), and
-/// enforcing order there would mis-reject valid traffic (interop defect).
-/// The metainfo/infohash path must use [`decode`], which stays strict.
-///
-/// Safety: permissive parsing accepts dicts in any order at any depth, while
-/// [`Value::get`] binary search relies on ascending entries — unsorted output
-/// would silently miss. This function therefore sorts Dict entries at **every**
-/// level after parsing, so permissive output satisfies the same invariant as
-/// strict output (for inputs without duplicate keys, the sorted tree can be
-/// written back verbatim by [`encode`]). Duplicate keys are kept (permissive
-/// semantics; adjacent after sorting, [`Value::get`] hits one of them, and
-/// [`encode`] still rejects them).
+/// Permissive decode (peer-message path): dict keys are not required to be
+/// in strict ascending order on the wire; dicts are sorted in-place only if
+/// out of order so [`Value::get`] binary search remains valid.
 pub fn decode_permissive(input: &[u8]) -> Result<Value, BencodeError> {
-    let (mut value, end) = parse_once_with(input, true)?;
+    let (value, end, _) = parse_once_with(input, true, false)?;
     if end != input.len() {
         return Err(BencodeError::Trailing { pos: end });
     }
-    sort_parsed_dicts(&mut value);
-    Ok(value.into_value())
+    Ok(value)
 }
 
-/// Recursively sort the Dict entries of the internal tree at every level
-/// (ascending by key; nested dicts included).
-fn sort_parsed_dicts(value: &mut Parsed) {
+/// Estimate encoded byte length in one fast pass so [`encode`] performs a
+/// single output buffer allocation instead of repeated Vec reallocations.
+fn estimate_encoded_size(value: &Value) -> usize {
     match value {
-        Parsed::List(items) => items.iter_mut().for_each(sort_parsed_dicts),
-        Parsed::Dict(entries) => {
-            entries
-                .iter_mut()
-                .for_each(|(_, v, _)| sort_parsed_dicts(v));
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Value::Int(_) => 12,
+        Value::Bytes(b) => b.len() + 10,
+        Value::List(items) => 2 + items.iter().map(estimate_encoded_size).sum::<usize>(),
+        Value::Dict(pairs) => {
+            2 + pairs
+                .iter()
+                .map(|(k, v)| k.len() + 10 + estimate_encoded_size(v))
+                .sum::<usize>()
         }
-        Parsed::Int(_) | Parsed::Bytes(_) => {}
     }
 }
 
@@ -253,7 +203,7 @@ fn sort_parsed_dicts(value: &mut Parsed) {
 /// (out of order is an error, never silently reordered — bytes this encoder
 /// produces are always valid infohash input).
 pub fn encode(value: &Value) -> Result<Vec<u8>, BencodeError> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(estimate_encoded_size(value));
     encode_into(value, &mut out)?;
     Ok(out)
 }
@@ -318,45 +268,41 @@ fn push_u64(out: &mut Vec<u8>, mut v: u64) {
 fn push_usize(out: &mut Vec<u8>, v: usize) {
     match u64::try_from(v) {
         Ok(x) => push_u64(out, x),
-        // usize > u64 only exists on theoretical 16-bit platforms; saturate
-        // instead of panicking.
         Err(_) => push_u64(out, u64::MAX),
     }
 }
 
-/// Parse one top-level value; returns (internal tree, end offset of the value).
-fn parse_once(input: &[u8]) -> Result<(Parsed, usize), BencodeError> {
-    parse_once_with(input, false)
-}
-
-fn parse_once_with(input: &[u8], permissive: bool) -> Result<(Parsed, usize), BencodeError> {
+fn parse_once_with(
+    input: &[u8],
+    permissive: bool,
+    capture_info_span: bool,
+) -> Result<(Value, usize, Option<Range<usize>>), BencodeError> {
     let mut parser = Parser {
         input,
         pos: 0,
         permissive,
+        capture_info_span,
+        info_span: None,
     };
-    let (value, _) = parser.parse_value(1)?;
-    Ok((value, parser.pos))
+    let value = parser.parse_value(1)?;
+    Ok((value, parser.pos, parser.info_span))
 }
 
 struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
-    /// Peer-message path (BEP10/PEX etc.): do not enforce ascending dict
-    /// keys. Real clients — aria2 included — send extended handshakes with
-    /// unsorted top-level keys; enforcing order would mis-reject them. The
-    /// metainfo path still goes through strict decode.
     permissive: bool,
+    capture_info_span: bool,
+    info_span: Option<Range<usize>>,
 }
 
 impl<'a> Parser<'a> {
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
     }
 
-    /// Returns (value, raw byte range of the value; the range end includes
-    /// the terminator).
-    fn parse_value(&mut self, depth: usize) -> Result<(Parsed, Range<usize>), BencodeError> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, BencodeError> {
         if depth > MAX_DEPTH {
             return Err(BencodeError::TooDeep {
                 pos: self.pos,
@@ -367,7 +313,7 @@ impl<'a> Parser<'a> {
             Some(b'i') => self.parse_integer(),
             Some(b'l') => self.parse_list(depth),
             Some(b'd') => self.parse_dict(depth),
-            Some(b'0'..=b'9') => self.parse_string(),
+            Some(b'0'..=b'9') => self.parse_string().map(Value::Bytes),
             Some(byte) => Err(BencodeError::UnexpectedByte {
                 pos: self.pos,
                 byte,
@@ -376,10 +322,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Strict integer: `i[-]?[0-9]+e`, no leading zeros, `-0` rejected, must
-    /// fit in i64. For aria2's tolerated variants (floats ignored, leading
-    /// zeros, `-0`) see the module docs.
-    fn parse_integer(&mut self) -> Result<(Parsed, Range<usize>), BencodeError> {
+    fn parse_integer(&mut self) -> Result<Value, BencodeError> {
         let start = self.pos;
         self.pos += 1; // 'i'
         let negative = match self.peek() {
@@ -423,27 +366,24 @@ impl<'a> Parser<'a> {
         } else {
             return Err(BencodeError::IntegerOverflow { pos: start });
         };
-        Ok((Parsed::Int(value), start..self.pos))
+        Ok(Value::Int(value))
     }
 
-    /// Strict string length: `<len>:<bytes>`, decimal length without leading
-    /// zeros or overflow; all payload bytes must be present.
-    fn parse_string(&mut self) -> Result<(Parsed, Range<usize>), BencodeError> {
+    #[inline]
+    fn parse_string(&mut self) -> Result<Vec<u8>, BencodeError> {
         let start = self.pos;
         let digits_start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        let digits = &self.input[digits_start..self.pos];
-        if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
-            return Err(BencodeError::StringLength { pos: start });
-        }
         let mut len: u64 = 0;
-        for &d in digits {
+        while let Some(b @ b'0'..=b'9') = self.peek() {
+            self.pos += 1;
             len = len
                 .checked_mul(10)
-                .and_then(|l| l.checked_add(u64::from(d - b'0')))
+                .and_then(|l| l.checked_add(u64::from(b - b'0')))
                 .ok_or(BencodeError::StringLength { pos: start })?;
+        }
+        let digits_len = self.pos - digits_start;
+        if digits_len == 0 || (digits_len > 1 && self.input[digits_start] == b'0') {
+            return Err(BencodeError::StringLength { pos: start });
         }
         match self.peek() {
             Some(b':') => self.pos += 1,
@@ -461,21 +401,20 @@ impl<'a> Parser<'a> {
         }
         let data = self.input[self.pos..self.pos + len].to_vec();
         self.pos += len;
-        Ok((Parsed::Bytes(data), start..self.pos))
+        Ok(data)
     }
 
-    fn parse_list(&mut self, depth: usize) -> Result<(Parsed, Range<usize>), BencodeError> {
-        let start = self.pos;
+    fn parse_list(&mut self, depth: usize) -> Result<Value, BencodeError> {
         self.pos += 1; // 'l'
         let mut items = Vec::new();
         loop {
             match self.peek() {
                 Some(b'e') => {
                     self.pos += 1;
-                    return Ok((Parsed::List(items), start..self.pos));
+                    return Ok(Value::List(items));
                 }
                 Some(_) => {
-                    let (v, _) = self.parse_value(depth + 1)?;
+                    let v = self.parse_value(depth + 1)?;
                     items.push(v);
                 }
                 None => return Err(BencodeError::Eof { pos: self.pos }),
@@ -483,35 +422,54 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_dict(&mut self, depth: usize) -> Result<(Parsed, Range<usize>), BencodeError> {
-        let start = self.pos;
+    fn parse_dict(&mut self, depth: usize) -> Result<Value, BencodeError> {
         self.pos += 1; // 'd'
-        let mut entries: Vec<(Vec<u8>, Parsed, Range<usize>)> = Vec::new();
+        let mut entries: Vec<(Vec<u8>, Value)> = Vec::new();
+        let mut needs_sort = false;
+        let track_info = self.capture_info_span && depth == 1;
         loop {
             match self.peek() {
                 Some(b'e') => {
                     self.pos += 1;
-                    return Ok((Parsed::Dict(entries), start..self.pos));
+                    if needs_sort {
+                        entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    }
+                    return Ok(Value::Dict(entries));
                 }
                 Some(_) => {
                     let key_start = self.pos;
-                    let key = match self.parse_value(depth + 1)? {
-                        (Parsed::Bytes(b), _) => b,
-                        (_, _) => {
+                    if depth + 1 > MAX_DEPTH {
+                        return Err(BencodeError::TooDeep {
+                            pos: key_start,
+                            max: MAX_DEPTH,
+                        });
+                    }
+                    let key = match self.peek() {
+                        Some(b'0'..=b'9') => self.parse_string()?,
+                        Some(byte) => {
                             return Err(BencodeError::UnexpectedByte {
                                 pos: key_start,
-                                byte: self.input[key_start],
+                                byte,
                             });
                         }
+                        None => return Err(BencodeError::Eof { pos: key_start }),
                     };
-                    if let Some((prev, _, _)) = entries.last()
-                        && !self.permissive
-                        && prev.as_slice() >= key.as_slice()
-                    {
-                        return Err(BencodeError::DictKeyOrder { pos: key_start });
+                    if let Some((prev, _)) = entries.last() {
+                        if !self.permissive {
+                            if prev.as_slice() >= key.as_slice() {
+                                return Err(BencodeError::DictKeyOrder { pos: key_start });
+                            }
+                        } else if prev.as_slice() > key.as_slice() {
+                            needs_sort = true;
+                        }
                     }
-                    let (value, span) = self.parse_value(depth + 1)?;
-                    entries.push((key, value, span));
+                    let is_info = track_info && key.as_slice() == INFO_KEY;
+                    let val_start = self.pos;
+                    let value = self.parse_value(depth + 1)?;
+                    if is_info {
+                        self.info_span = Some(val_start..self.pos);
+                    }
+                    entries.push((key, value));
                 }
                 None => return Err(BencodeError::Eof { pos: self.pos }),
             }

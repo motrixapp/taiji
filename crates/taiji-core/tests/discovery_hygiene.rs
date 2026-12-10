@@ -295,6 +295,7 @@ async fn tracker_arm_hygiene_rejects_bogon_and_dials_legit() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 

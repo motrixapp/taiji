@@ -420,6 +420,7 @@ fn engine_cfg(
         nat: None,
         stats,
         webseeds: Vec::new(),
+        webseed_name: None,
     }
 }
 

@@ -275,6 +275,7 @@ async fn select_file_downloads_only_selection() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     // Controlled spawn + the BEP 53 selection face (only file 0).
     let (engine, join) = DownloadEngine::spawn_controlled(
@@ -327,6 +328,7 @@ async fn select_file_downloads_only_selection() {
                 nat: None,
                 stats: None,
                 webseeds: Vec::new(),
+                webseed_name: None,
             };
             c.faces.push(FaceConfig {
                 kind: FaceKind::V1,
@@ -688,6 +690,7 @@ async fn select_file_v2_only_downloads_only_selection() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     // Controlled spawn + the BEP 53 selection face (v2-only, only the
     // middle file part1).

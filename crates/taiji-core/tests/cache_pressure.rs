@@ -316,6 +316,7 @@ async fn pressure_run(pieces: usize, timeout: Duration) -> EngineEnd {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
     let end = tokio::time::timeout(timeout, engine).await;

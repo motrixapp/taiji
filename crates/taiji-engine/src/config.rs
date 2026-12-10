@@ -201,6 +201,14 @@ pub struct EngineConfig {
     /// activation chain calls `clear()` (the url-list original stays in
     /// the metainfo, so toggling loses nothing).
     pub webseeds: Vec<String>,
+    /// The name a BEP 19 directory-form webseed entry resolves against: a
+    /// [`Self::webseeds`] entry that ends in `/` is a folder, and the
+    /// engine fetches from that entry plus this name. `Some` for a
+    /// single-file torrent (its `name`, BEP 3 `info.name`); `None`
+    /// otherwise — a multi-file torrent addresses each file by `name` +
+    /// `path`, which one Range stream cannot do, so its entries are
+    /// requested as given — and for metadata that carries no name.
+    pub webseed_name: Option<String>,
     /// Peer-exchange gate (`--enable-peer-exchange` semantics, aria2
     /// default true, `OptionHandlerFactory.cc` PREF_ENABLE_PEER_EXCHANGE):
     /// combined with [`Self::private`] through `bt::pex::pex_offered` into
@@ -333,6 +341,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("dht", &self.dht)
             .field("private", &self.private)
             .field("webseeds", &self.webseeds)
+            .field("webseed_name", &self.webseed_name)
             .field("peer_exchange", &self.peer_exchange)
             .field("metadata_serve", &self.metadata_serve.is_some())
             .field("limiter", &self.limiter.is_some())
@@ -547,6 +556,10 @@ pub fn engine_config(
         // clear it in the assembly/activation chain, so this always
         // projects the original value — switch round-trips are lossless).
         webseeds: meta.url_list.clone(),
+        // The directory-form name: the metadata's own `name` for a
+        // single-file torrent (where the file lands on disk plays no part
+        // in the HTTP source's layout).
+        webseed_name: meta.name.clone().filter(|_| !meta.multi_file),
         // Peer exchange: aria2 `--enable-peer-exchange` defaults true
         // (OptionHandlerFactory.cc); private torrents are gated again in
         // the engine via pex_offered (BEP 27 forbids PEX).

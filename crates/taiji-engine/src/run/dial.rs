@@ -693,8 +693,14 @@ pub(super) fn handle_inbound_utp(
 /// the ban face books by cuid, the synthetic ip only feeds getPeers display
 /// and hash-fail attribution); port = the URL port (default 80/443,
 /// `webseed::url_endpoint_port`).
+///
+/// The fetch URL of each entry is [`webseed::webseed_fetch_url`]: with a
+/// `name` (a single-file torrent's) an entry that ends in `/` is resolved
+/// to the file inside that folder (the BEP 19 directory form); every
+/// other shape is requested as given.
 pub(super) fn attach_webseeds(
     urls: &[String],
+    name: Option<&str>,
     state: &mut EngineLoop,
     dial: &DialCtx,
     token: &CancellationToken,
@@ -711,6 +717,7 @@ pub(super) fn attach_webseeds(
             "webseeds skipped: no v1 face (v2-only torrent, BEP19 face out of scope)");
         return;
     };
+    let append = webseed::webseed_name_append();
     // Dedup order-preserving + cap truncation.
     let mut seen = std::collections::HashSet::new();
     let urls: Vec<&String> = urls
@@ -780,9 +787,15 @@ pub(super) fn attach_webseeds(
             }
         };
         let (local, remote) = tokio::io::duplex(webseed::WEBSEED_DUPLEX_BUF);
+        // The URL this source is fetched from (a trailing-slash entry of a
+        // single-file torrent resolves to the file inside the folder).
+        let fetch_url = webseed::webseed_fetch_url(url, name, append);
+        info!(target: "taiji::core::engine::webseed",
+            url = %taiji_bt::tracker::redact_url_for_log(&fetch_url), face = fi, cuid,
+            peer_addr = %addr, "webseed pseudo-peer attached (duplex wire responder)");
         // Responder (the remote half speaks wire; a child of the engine token).
         let wire =
-            webseed::WebseedResponder::new(fetch, (*url).clone(), info_hash, peer_id, goffs, lens);
+            webseed::WebseedResponder::new(fetch, fetch_url, info_hash, peer_id, goffs, lens);
         let wire_token = token.child_token();
         tokio::spawn(wire.run(remote, wire_token));
         // Local half: outbound handshake (info_hash check) → the full
@@ -798,9 +811,6 @@ pub(super) fn attach_webseeds(
         let ext = dial.ext.clone();
         let limiter = dial.limiter.clone();
         let parent = token.clone();
-        info!(target: "taiji::core::engine::webseed",
-            url = %taiji_bt::tracker::redact_url_for_log(url), face = fi, cuid,
-            peer_addr = %addr, "webseed pseudo-peer attached (duplex wire responder)");
         state.tasks.spawn(async move {
             match handshake_exchange(local, &info_hash, &my_pid, reserved, MSE_HANDSHAKE_TIMEOUT)
                 .await

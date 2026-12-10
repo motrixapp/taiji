@@ -910,7 +910,9 @@ fn private_trackerless_dht_on_intake_accepts_bep27_gate_stays_in_engine() {
 /// never fabricated). Projection: the `url_list` original values (order
 /// preserved) go into `EngineConfig.webseeds` (switch clearing happens
 /// in the assembly/activation chain; the parse face always keeps the
-/// original values).
+/// original values). The BEP19 directory-form name goes into
+/// `EngineConfig.webseed_name`: a single-file torrent's `name`, none for
+/// a multi-file torrent.
 #[test]
 fn url_list_decision_table_and_engine_config_projection() {
     let info = || {
@@ -1016,6 +1018,72 @@ fn url_list_decision_table_and_engine_config_projection() {
         cfg.webseeds,
         vec!["http://proj.invalid/f", "https://proj.invalid/g"],
         "the url-list original values project into EngineConfig.webseeds"
+    );
+    // The directory-form name projects next to them (a single-file
+    // torrent's `name`), and the entries are left as given — the engine
+    // resolves a trailing-slash entry at assembly, so a folder entry is
+    // still a folder entry here.
+    assert_eq!(
+        cfg.webseed_name.as_deref(),
+        Some("x"),
+        "a single-file torrent projects its name"
+    );
+    let m = parse_with(Some(Value::Bytes(b"http://proj.invalid/dir/".to_vec())))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let cfg = m
+        .engine_config(
+            PathBuf::from("/tmp/x"),
+            0,
+            [0u8; 20],
+            CompletionMode::ReturnOnComplete,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        cfg.webseeds,
+        vec!["http://proj.invalid/dir/"],
+        "a directory-form entry projects unchanged"
+    );
+    // A multi-file torrent brings no name: its folder entries address
+    // each file by name + path, which one Range stream cannot do.
+    let multi = dict(vec![
+        (
+            b"files",
+            Value::List(vec![
+                dict(vec![
+                    (b"length", Value::Int(1)),
+                    (b"path", Value::List(vec![Value::Bytes(b"a".to_vec())])),
+                ]),
+                dict(vec![
+                    (b"length", Value::Int(1)),
+                    (b"path", Value::List(vec![Value::Bytes(b"b".to_vec())])),
+                ]),
+            ]),
+        ),
+        (b"name", Value::Bytes(b"x".to_vec())),
+        (b"piece length", Value::Int(16384)),
+        (b"pieces", Value::Bytes(vec![0u8; 20])),
+    ]);
+    let raw = bencode::encode(&Value::Dict(vec![
+        (b"info".to_vec(), multi),
+        (
+            b"url-list".to_vec(),
+            Value::Bytes(b"http://proj.invalid/dir/".to_vec()),
+        ),
+    ]))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let m = Metainfo::parse(&raw).unwrap_or_else(|e| panic!("{e}"));
+    assert!(m.multi_file, "the fixture is the multi-file form");
+    let cfg = m
+        .engine_config(
+            PathBuf::from("/tmp/x"),
+            0,
+            [0u8; 20],
+            CompletionMode::ReturnOnComplete,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        cfg.webseed_name, None,
+        "a multi-file torrent projects no name for the directory form"
     );
 }
 

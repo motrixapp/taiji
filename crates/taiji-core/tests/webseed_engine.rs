@@ -12,7 +12,13 @@
 //! minimal HTTP/1.1 Range server (206 + Content-Range; the mock-server
 //! shape in the in-repo taiji-http tests is not reusable across crates,
 //! so an equivalent is written here).
+//!
+//! Two url-list shapes are covered. The full-file form (the entry is the
+//! file's own URL) and the BEP 19 directory form (the entry ends in `/`:
+//! the client adds the torrent's `name` to make the full URL).
 
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha1::{Digest as _, Sha1};
@@ -39,6 +45,27 @@ fn test_content() -> Vec<u8> {
     }
     out.truncate(TOTAL as usize);
     out
+}
+
+/// The per-piece SHA-1 roots of `content` at [`PIECE_LEN`].
+fn piece_roots(content: &[u8]) -> Vec<ExpectedPieceHash> {
+    content
+        .chunks(PIECE_LEN as usize)
+        .map(|c| ExpectedPieceHash::V1(Sha1::digest(c).into()))
+        .collect()
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let tmp = std::env::temp_dir().join(format!(
+        "taiji-webseed-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&tmp).unwrap_or_else(|e| panic!("{e}"));
+    tmp
 }
 
 /// v1-only single-face config (engine_loop shape; linear goffs + a short
@@ -69,20 +96,32 @@ fn v1_face_config(
 
 /// Local HTTP/1.1 Range server (206 + Content-Range; a keep-alive loop
 /// per connection — matching the HttpClient connection-pool reuse
-/// shape). Request line + headers parsed up to the blank line; a GET
-/// without a Range header = 200 full body (this engine surface always
-/// sends Range; kept only for defensive completeness).
-async fn spawn_range_server(content: Vec<u8>) -> String {
+/// shape). Serves `file_path` only; any other request target — a folder,
+/// a missing file — is a 404, as a mirror would answer (the target is
+/// percent-decoded first, the way a server resolves its path). Request
+/// line + headers parsed up to the blank line; a GET without a Range header =
+/// 200 full body (this engine surface always sends Range; kept only for
+/// defensive completeness).
+///
+/// Returns the origin (`http://127.0.0.1:<port>`) and the log of request
+/// targets, one entry per request received.
+async fn spawn_range_server(
+    content: Vec<u8>,
+    file_path: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("bind: {e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let logged = Arc::clone(&targets);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
             let content = content.clone();
+            let logged = Arc::clone(&logged);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -101,6 +140,26 @@ async fn spawn_range_server(content: Vec<u8>) -> String {
                         }
                     }
                     let text = String::from_utf8_lossy(&buf).into_owned();
+                    let target = text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split(' ').nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    logged
+                        .lock()
+                        .unwrap_or_else(|e| panic!("{e}"))
+                        .push(target.clone());
+                    if percent_decode(&target) != file_path.as_bytes() {
+                        let body = &b"not found\n"[..];
+                        let head = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
                     // Range: bytes=s-e (both ends inclusive).
                     let range = text.lines().find_map(|l| {
                         let (name, value) = l.split_once(':')?;
@@ -147,41 +206,56 @@ async fn spawn_range_server(content: Vec<u8>) -> String {
             });
         }
     });
-    format!("http://{addr}/payload.bin")
+    (format!("http://{addr}"), targets)
 }
 
-/// Criterion: purely webseed supply (empty announce = no tracker, no
-/// DHT, no inbound peers) -> all 8MiB / 16 pieces delivered via HTTP
-/// Range fetches -> the engine completes + on-disk content matches byte
-/// for byte (the store pipeline's SHA-1 verification surface comes for
-/// free).
-#[tokio::test]
-async fn engine_downloads_from_webseed_only() {
-    let content = test_content();
-    let tmp = std::env::temp_dir().join(format!(
-        "taiji-webseed-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&tmp).unwrap_or_else(|e| panic!("{e}"));
+/// Percent-decode a request target (`%20` -> space, `%2F` -> `/`).
+fn percent_decode(target: &str) -> Vec<u8> {
+    let bytes = target.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        if bytes[i] == b'%' {
+            if let Some(v) = hex {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
 
+/// The request targets the server has logged so far.
+fn logged_targets(targets: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    targets.lock().unwrap_or_else(|e| panic!("{e}")).clone()
+}
+
+/// The engine under test: a v1-only single-file torrent (`blob.bin` on
+/// disk), an empty announce (no tracker, no DHT, no inbound peers —
+/// webseeds are the only possible source), and the given url-list.
+fn webseed_engine(
+    dest: PathBuf,
+    roots: Vec<ExpectedPieceHash>,
+    content_len: u64,
+    webseeds: Vec<String>,
+    webseed_name: Option<&str>,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<EngineEnd>,
+) {
     let entries = vec![PlanEntry {
-        path: std::path::PathBuf::from("blob.bin"),
-        length: content.len() as u64,
+        path: PathBuf::from("blob.bin"),
+        length: content_len,
         padding: false,
     }];
     let layout = Layout::plan_v1_padded(&entries, PIECE_LEN).unwrap_or_else(|e| panic!("{e}"));
-    let mut roots = Vec::new();
-    for c in content.chunks(PIECE_LEN as usize) {
-        roots.push(ExpectedPieceHash::V1(Sha1::digest(c).into()));
-    }
-
-    // Start the HTTP source first (the url is then known).
-    let url = spawn_range_server(content.clone()).await;
-
     let root = tokio_util::sync::CancellationToken::new();
     let cfg = EngineConfig {
         // Determinism seams: real clock / OS entropy defaults (zero behavior difference).
@@ -193,19 +267,16 @@ async fn engine_downloads_from_webseed_only() {
         egress: None,
         listen_interfaces: Vec::new(),
         peer_id: *b"-TJ0001-ENGINEENGIN1",
-        // Empty announce = no tracker: the minimal isolation for
-        // pure-webseed supply — zero BT peers is this acceptance's
-        // precondition.
         announce: String::new(),
         listen_port: 0,
         piece_len: PIECE_LEN,
         layout,
-        dest: tmp.clone(),
+        dest,
         seed_after_complete: false,
         seed: taiji_core::seed::SeedPolicy::default(),
         writer_factory: None,
         disk_policy: taiji_store::disk_policy::DiskPolicy::default(),
-        faces: vec![v1_face_config([7u8; 20], roots, content.len() as u64)],
+        faces: vec![v1_face_config([7u8; 20], roots, content_len)],
         crypto: taiji_bt::mse::CryptoPolicy::optional(),
         dht: taiji_core::engine::DhtWireConfig::default(),
         private: false,
@@ -215,10 +286,21 @@ async fn engine_downloads_from_webseed_only() {
         hook: None,
         nat: None,
         stats: None,
-        // The spec's core acceptance payload: a single-URL url-list.
-        webseeds: vec![url],
+        webseeds,
+        webseed_name: webseed_name.map(str::to_string),
     };
     let engine = DownloadEngine::spawn(cfg, &root);
+    (root, engine)
+}
+
+/// Runs the engine to its end and checks the on-disk product byte for
+/// byte (the store pipeline's SHA-1 verification surface comes for free).
+async fn complete_and_verify(
+    root: &tokio_util::sync::CancellationToken,
+    engine: tokio::task::JoinHandle<EngineEnd>,
+    tmp: &std::path::Path,
+    content: &[u8],
+) {
     let end = tokio::time::timeout(Duration::from_secs(60), engine)
         .await
         .unwrap_or_else(|_| panic!("engine timed out (webseed-only download)"));
@@ -229,5 +311,121 @@ async fn engine_downloads_from_webseed_only() {
     // piece-level SHA-1s pass).
     let got = std::fs::read(tmp.join("blob.bin")).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(got, content, "the download must match the HTTP source");
+}
+
+/// Criterion: purely webseed supply (empty announce = no tracker, no
+/// DHT, no inbound peers) -> all 8MiB / 16 pieces delivered via HTTP
+/// Range fetches -> the engine completes + on-disk content matches byte
+/// for byte. The url-list entry is the file's own URL.
+#[tokio::test]
+async fn engine_downloads_from_webseed_only() {
+    let content = test_content();
+    let tmp = scratch("full-file");
+    // Start the HTTP source first (the url is then known).
+    let (origin, _) = spawn_range_server(content.clone(), "/payload.bin").await;
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/payload.bin")],
+        None,
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// BEP 19 directory form: the url-list entry is a folder ("If the
+/// url-list URL ends in a slash, "/" the client must add the "name" from
+/// the torrent to make the full URL"). The engine asks for the file
+/// inside the folder — the folder itself is never requested.
+#[tokio::test]
+async fn engine_downloads_from_directory_form_webseed() {
+    let content = test_content();
+    let tmp = scratch("dir-form");
+    let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/pub/")],
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let targets = logged_targets(&targets);
+    assert!(!targets.is_empty(), "the HTTP source saw no request");
+    assert!(
+        targets.iter().all(|t| t == "/pub/blob.bin"),
+        "every request must be for the file inside the folder, got {targets:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The name added is the torrent's, as one percent-encoded path segment
+/// — not the name the file lands under on disk.
+#[tokio::test]
+async fn directory_form_webseed_uses_the_torrent_name_percent_encoded() {
+    let content = test_content();
+    let tmp = scratch("dir-form-encoded");
+    let (origin, targets) = spawn_range_server(content.clone(), "/pub/my blob (1).iso").await;
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/pub/")],
+        Some("my blob (1).iso"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let targets = logged_targets(&targets);
+    assert!(
+        targets
+            .iter()
+            .all(|t| percent_decode(t) == b"/pub/my blob (1).iso"),
+        "every request must resolve to the file inside the folder, got {targets:?}"
+    );
+    assert!(
+        targets.iter().all(|t| !t.contains(' ')),
+        "the name's spaces cannot travel raw in a request line, got {targets:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A folder entry with no name to add (no torrent name given) is
+/// requested as given: the mirror answers 404 for the folder, and with
+/// no other source nothing can complete.
+#[tokio::test]
+async fn directory_form_webseed_without_a_name_fetches_the_folder() {
+    let content = test_content();
+    let tmp = scratch("dir-form-nameless");
+    let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
+    let (root, mut engine) = webseed_engine(
+        tmp.clone(),
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/pub/")],
+        None,
+    );
+    // The fetch of a piece is five tries; wait for a full piece's worth.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let seen = logged_targets(&targets).len();
+        if seen >= 5 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut engine)
+            .await
+            .is_err(),
+        "a 404 folder cannot complete a download"
+    );
+    root.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), engine).await;
+    let targets = logged_targets(&targets);
+    assert!(!targets.is_empty(), "the HTTP source saw no request");
+    assert!(
+        targets.iter().all(|t| t == "/pub/"),
+        "the entry is requested as given, got {targets:?}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

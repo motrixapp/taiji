@@ -260,6 +260,7 @@ async fn dual_tier_failover_then_stop_sequence_persists_tracker_rows() {
         nat: None,   // no NAT on the test face (EngineConfig::nat default unchanged)
         stats: None, // no metrics fed on the test face (EngineConfig::stats default unchanged)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let tracker = TrackerWireConfig {
         tiers: vec![(0, bad.url()), (1, good.url())],

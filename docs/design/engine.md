@@ -422,6 +422,12 @@ unit tests never sleep (the silent.rs / redial.rs style).
   libtorrent web_seed retries/fails directly on 200. The prefetch cache and
   its caps are local-shape companions (aria2 Segments have no explicit cap;
   libtorrent web seeds have no piece cache).
+- Directory-form entries (BEP 19: "If the "url-list" URL ends in a slash,
+  "/" the client must add the "name" from the torrent to make the full
+  URL"): `webseed_fetch_url` fetches from the entry plus the torrent's
+  `name` — percent-encoded as one path segment — for a single-file torrent
+  (`EngineConfig.webseed_name`). Every other shape is requested as given.
+  `BH_WEBSEED_NAME=0` turns the resolution off.
 - v2 coverage: aria2 has no v2 support; libtorrent's per-file v2 url seeds
   are a separate design — v2-only torrents get no webseed face here.
 

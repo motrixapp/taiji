@@ -43,6 +43,7 @@
 //! | `BH_VERIFY_WORKERS` | auto | usize after trim, fail/<1 = no override (core-count floor) |
 //! | `BH_WEBSEED` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_MAX` | 8 | usize after trim, fail/0->default |
+//! | `BH_WEBSEED_NAME` | on | exactly `"0"` = off; else on |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
 //! | `BH_WR_CACHE_BYTES` | cache value | usize after trim, fail/<min->default; caller max()es |
@@ -566,6 +567,17 @@ pub fn webseed_max(default_max: usize) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v >= 1)
         .unwrap_or(default_max)
+}
+
+/// `BH_WEBSEED_NAME` (registry in the module docs): exactly `"0"` = off (a
+/// webseed URL is requested exactly as given); anything else (including
+/// unset) = on — a single-file torrent's URL that ends in `/` gets the
+/// torrent `name` appended (the BEP 19 directory form).
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point.
+pub fn webseed_name_append() -> bool {
+    std::env::var("BH_WEBSEED_NAME").as_deref() != Ok("0")
 }
 
 /// `BH_BLOCK_ARENA` (registry in the module docs): after trim, exactly
@@ -1809,6 +1821,10 @@ pub const REGISTRY: &[KnobSpec] = &[
     },
     KnobSpec {
         name: "BH_WEBSEED_MAX",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_NAME",
         deprecated: None,
     },
     KnobSpec {

@@ -191,6 +191,7 @@ async fn engine_cfg(port: u16, crypto: CryptoPolicy, seeder: Option<SocketAddr>)
         nat: None,   // no NAT face in tests (EngineConfig::nat default)
         stats: None, // no metrics fed in tests (EngineConfig::stats default)
         webseeds: Vec::new(),
+        webseed_name: None,
     }
 }
 

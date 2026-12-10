@@ -231,6 +231,7 @@ async fn multi_listen_faces_serve_handshake_per_face() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 
@@ -349,6 +350,7 @@ async fn egress_bind_rejects_and_counts_off_allowlist_inbound() {
         nat: None,
         stats: Some(std::sync::Arc::clone(&metrics)),
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 

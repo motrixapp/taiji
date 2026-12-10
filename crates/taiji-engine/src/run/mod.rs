@@ -470,8 +470,10 @@ pub(super) async fn run(
         // Recovery delivery-seam receiver (the main-loop event channel
         // convention — locally bound so select! arms borrow separately).
         mut recovery_deliver_rx,
-        // The BEP19 webseed set (engine-face assembly input).
+        // The BEP19 webseed set (engine-face assembly input) and the
+        // torrent name a directory-form entry resolves against.
         webseeds,
+        webseed_name,
     } = parts;
 
     // Webseed pseudo-peer assembly (engine face): with the BH_WEBSEED
@@ -479,7 +481,13 @@ pub(super) async fn run(
     // URL (v1 faces only; wired once before the main loop starts;
     // register events flow through the leave/avail/reg arms on the
     // first round — see the webseed module docs).
-    dial::attach_webseeds(&webseeds, &mut state, &dial, &token);
+    dial::attach_webseeds(
+        &webseeds,
+        webseed_name.as_deref(),
+        &mut state,
+        &dial,
+        &token,
+    );
 
     // Resume-as-complete: tasks whose restored bitmap is already
     // complete (finished in a previous session; this session resumes

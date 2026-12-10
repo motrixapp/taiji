@@ -250,6 +250,7 @@ async fn engine_download_respects_per_torrent_download_limit() {
         nat: None,   // no NAT on the test face (EngineConfig::nat default unchanged)
         stats: None, // no metrics fed on the test face (EngineConfig::stats default unchanged)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
     let started = Instant::now();

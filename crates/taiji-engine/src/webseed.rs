@@ -56,8 +56,10 @@
 //! predates BEP-52 and has no v2 semantics to lean on — aria2 has no v2
 //! support; libtorrent's per-file v2 url seeds are a separate design).
 //! - Single-URL global-offset semantics: Range addresses the synthetic
-//! stream of one url-list URL (the canonical BEP-19 single-file form). The
-//! per-file path form for multi-file torrents ("GET {url}/{file_path}") is
+//! stream of one url-list URL (the canonical BEP-19 single-file form). An
+//! entry that ends in `/` is a folder: [`webseed_fetch_url`] makes the
+//! full URL by adding the torrent's `name` (a single-file torrent only).
+//! The per-file path form for multi-file torrents ("GET {url}/{file_path}") is
 //! out of scope — multi-file url-list tasks send global-offset requests,
 //! the server's 404/416 takes the failure path, and the BT face is
 //! unaffected.
@@ -150,6 +152,52 @@ pub(super) fn webseed_enabled() -> bool {
 /// Assembly cap read (`BH_WEBSEED_MAX`; a parse failure or zero falls back to the default 8).
 pub(super) fn webseed_max_urls() -> usize {
     taiji_io::knobs::webseed_max(WEBSEED_DEFAULT_MAX)
+}
+
+/// `BH_WEBSEED_NAME` read (`false` = every webseed URL is requested exactly
+/// as given — a trailing-slash entry is not resolved to the file).
+pub(super) fn webseed_name_append() -> bool {
+    taiji_io::knobs::webseed_name_append()
+}
+
+/// The URL a webseed's bytes are fetched from. BEP 19: "If the url-list URL
+/// ends in a slash, "/" the client must add the "name" from the torrent to
+/// make the full URL." Such an entry is a folder, and a request aimed at
+/// the folder itself gets its listing page (200, or 416 once the piece
+/// offset passes the page's length) — never the file. A single-file torrent
+/// passes its `name` (`Some`); the name is appended as one percent-encoded
+/// path segment, so a file name cannot alter the URL's structure. A
+/// multi-file torrent passes `None`: BEP 19 addresses each of its files by
+/// `name` + `path`, which a single-stream Range fetch cannot do, so its
+/// entries stay as given.
+pub(crate) fn webseed_fetch_url(entry: &str, name: Option<&str>, append: bool) -> String {
+    match name {
+        Some(name) if append && entry.ends_with('/') => {
+            let mut url = String::with_capacity(entry.len() + name.len());
+            url.push_str(entry);
+            encode_path_segment(name, &mut url);
+            url
+        }
+        _ => entry.to_string(),
+    }
+}
+
+/// Append `name` percent-encoded as one URL path segment: a byte outside
+/// the unreserved set (`A-Z a-z 0-9 - . _ ~`, RFC 3986 §2.3) becomes
+/// `%XX` (the UTF-8 bytes of a non-ASCII character one by one).
+fn encode_path_segment(name: &str, out: &mut String) {
+    for &b in name.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => {
+                out.push('%');
+                out.push(b"0123456789ABCDEF"[(b >> 4) as usize] as char);
+                out.push(b"0123456789ABCDEF"[(b & 0xf) as usize] as char);
+            }
+        }
+    }
 }
 
 /// Range fetch seam (the test injection point: simulate success/failure/
@@ -1003,6 +1051,45 @@ mod tests {
             "an over-cap single piece is not cached"
         );
         assert_eq!(c3.held, 0);
+    }
+
+    /// Fetch-URL decision table: the BEP 19 directory form (a trailing-slash
+    /// entry + a single-file torrent's name -> the file inside the folder)
+    /// against every shape that stays as given.
+    #[test]
+    fn webseed_fetch_url_decision_table() {
+        const DIR: &str = "https://cdn.test/pub/2026.12.01/";
+        const FILE: &str = "https://cdn.test/pub/2026.12.01/iso.iso";
+        assert_eq!(
+            webseed_fetch_url(DIR, Some("iso.iso"), true),
+            FILE,
+            "directory form: the name is added to a trailing-slash entry"
+        );
+        assert_eq!(
+            webseed_fetch_url(FILE, Some("iso.iso"), true),
+            FILE,
+            "full-file form: the entry already is the fetch URL"
+        );
+        assert_eq!(
+            webseed_fetch_url(DIR, Some("iso.iso"), false),
+            DIR,
+            "switch off: the entry is requested as given"
+        );
+        assert_eq!(
+            webseed_fetch_url(DIR, None, true),
+            DIR,
+            "multi-file torrent: the entry is requested as given"
+        );
+        assert_eq!(
+            webseed_fetch_url("https://cdn.test/pub/", Some("my iso (x86_64)#1.iso"), true),
+            "https://cdn.test/pub/my%20iso%20%28x86_64%29%231.iso",
+            "reserved characters in a file name are percent-encoded"
+        );
+        assert_eq!(
+            webseed_fetch_url("https://cdn.test/pub/", Some("中文.iso"), true),
+            "https://cdn.test/pub/%E4%B8%AD%E6%96%87.iso",
+            "a non-ASCII name is encoded as its UTF-8 bytes"
+        );
     }
 
     /// URL port extraction decision table: http/https defaults / explicit

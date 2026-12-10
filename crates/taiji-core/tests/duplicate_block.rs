@@ -292,6 +292,7 @@ async fn cross_peer_duplicate_block_is_dropped_and_download_completes() {
         nat: None,
         stats: Some(Arc::clone(&metrics)),
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let root = tokio_util::sync::CancellationToken::new();
     let engine = DownloadEngine::spawn(cfg, &root);

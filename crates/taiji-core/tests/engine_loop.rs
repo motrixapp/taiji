@@ -267,6 +267,7 @@ async fn engine_downloads_from_local_seeder() {
         nat: None,   // no NAT on the test face (EngineConfig::nat default unchanged)
         stats: None, // no metrics fed on the test face (EngineConfig::stats default unchanged)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
     let end = tokio::time::timeout(Duration::from_secs(30), engine)

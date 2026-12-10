@@ -223,6 +223,7 @@ async fn streaming_dispatch_playhead_drives_request_order() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let root = CancellationToken::new();
     let (engine, _join) = DownloadEngine::spawn_controlled(

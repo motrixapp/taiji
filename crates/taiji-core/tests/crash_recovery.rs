@@ -221,6 +221,7 @@ fn engine_config(fx: &Fixture, dest: std::path::PathBuf, announce: String) -> En
         nat: None,   // no NAT on the test face (EngineConfig::nat default unchanged)
         stats: None, // no metrics fed on the test face (EngineConfig::stats default unchanged)
         webseeds: Vec::new(),
+        webseed_name: None,
     }
 }
 

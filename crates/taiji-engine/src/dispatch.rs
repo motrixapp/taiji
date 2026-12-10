@@ -282,6 +282,85 @@ pub(super) fn chain_start(
     next_adjacent_supply_piece(face, front, done, claimed, peer_i)
 }
 
+/// `BH_WEBSEED_WHOLE_GROUPS`: whether a mirror asked for whole groups is
+/// started on whole groups ([`whole_group_start`], [`supply_group_pieces`]).
+/// Read once per process.
+pub(super) fn whole_groups() -> bool {
+    taiji_io::knobs::webseed_whole_groups()
+}
+
+/// Where a mirror's group starts when the round would start it at `from`
+/// and a group is `pieces` pieces: where the stretch of free pieces around
+/// `from` is a whole group long, so that the group is one range request.
+/// A group grown across held pieces is not one request — pieces that do
+/// not lie next to each other are fetched separately — and neither is one
+/// that stops at the first held piece.
+///
+/// - free from `from` for a whole group: `from`;
+/// - else, when the free pieces before `from` make the stretch a group
+///   long: the start of that stretch (`from` stays inside the group);
+/// - else `from`, and the group is whatever is free from there. The piece
+///   the strategy picked is never left for another stretch: it is the
+///   rarest piece it could find, and what other sources have is not this
+///   function's to weigh.
+///
+/// `free` judges one piece, and answers false past the end of the
+/// torrent. A group of one piece has nothing to line up.
+pub(super) fn whole_group_start(from: u64, pieces: u64, free: impl Fn(u64) -> bool) -> u64 {
+    if pieces <= 1 || !free(from) {
+        return from;
+    }
+    if (from + 1..from + pieces).all(&free) {
+        return from;
+    }
+    // Back to the start of the stretch the pick lies in, then forward
+    // until the stretch is a group long or ends.
+    let mut lo = from;
+    while from - lo < pieces - 1 && lo > 0 && free(lo - 1) {
+        lo -= 1;
+    }
+    let mut hi = from;
+    while hi + 1 - lo < pieces && free(hi + 1) {
+        hi += 1;
+    }
+    if hi + 1 - lo == pieces { lo } else { from }
+}
+
+/// [`whole_group_start`] on the face: a piece is free for the peer at
+/// `peer_i` as [`next_adjacent_supply_piece`] judges the piece after
+/// another — not done, claimed by nobody, advertised — and lies right
+/// after the piece before it in the file.
+fn whole_group_start_on(
+    face: &FaceState,
+    from: u64,
+    group: crate::webseed::RequestGroup,
+    done: &[bool],
+    claimed: &ClaimedSet,
+    peer_i: usize,
+) -> u64 {
+    let avail = face
+        .peer_cuids
+        .get(peer_i)
+        .and_then(|c| face.peer_avail.get(c));
+    let free = |p: u64| {
+        p < face.piece_count as u64
+            && (p == 0 || {
+                match (
+                    face.piece_goffs.get(p as usize - 1),
+                    face.piece_bytes.get(p as usize - 1),
+                    face.piece_goffs.get(p as usize),
+                ) {
+                    (Some(&g_prev), Some(&len), Some(&g)) => Some(g) == g_prev.checked_add(len),
+                    _ => false,
+                }
+            })
+            && !done.get(p as usize).copied().unwrap_or(true)
+            && !claimed.contains(p)
+            && avail.is_some_and(|a| a.get(p as usize))
+    };
+    whole_group_start(from, u64::from(group.pieces), free)
+}
+
 /// [`supply_cap`] for a mirror asked for whole groups
 /// ([`crate::webseed::RequestGroup`]): with nothing in flight the cap
 /// stands — the first group goes out at once, as far as the command
@@ -4494,6 +4573,35 @@ pub(super) fn dispatch_face_selected_with_stream(
             }
             _ => None,
         };
+        // The strategy's pick for this peer this round (the selection face
+        // of the spread round); a mirror asked for a whole group is started
+        // on it when its chain does not continue.
+        let strategy_pick = || {
+            let avail = face
+                .peer_cuids
+                .get(peer_i)
+                .and_then(|c| face.peer_avail.get(c));
+            avail.and_then(|avail| {
+                strategy.select_piece(&SelectionCtx {
+                    advertised: Some(avail),
+                    done,
+                    stats: &face.stat_man,
+                    // Non-endgame spread round: claimed exclusivity (endgame
+                    // does not pass this arm — its selection face is the
+                    // cursor above).
+                    claimed: if endgame_rf { &empty_claimed } else { claimed },
+                    // The partial hard-gate round's partial-piece table
+                    // (non-gate rounds = an empty table — verdicts
+                    // unchanged; endgame rounds are also empty, their
+                    // selection face being the cursor arm).
+                    preferred: partial_preferred,
+                    stream: stream_ctx.as_ref(),
+                    // The file multi-level priority piece table (None = the
+                    // default face, unchanged).
+                    priority: prio,
+                })
+            })
+        };
         let pick = if endgame_rf && unheld.is_none() {
             // Cursor pick (the funnel fix; table semantics in the
             // endgame_pieces docs): the strategy object is consumed only
@@ -4602,30 +4710,7 @@ pub(super) fn dispatch_face_selected_with_stream(
             // "parole peers barred from endgame" the same way).
             parole_pick_piece(face, peer_i, done, claimed)
         } else {
-            let avail = face
-                .peer_cuids
-                .get(peer_i)
-                .and_then(|c| face.peer_avail.get(c));
-            avail.and_then(|avail| {
-                strategy.select_piece(&SelectionCtx {
-                    advertised: Some(avail),
-                    done,
-                    stats: &face.stat_man,
-                    // Non-endgame spread round: claimed exclusivity (endgame
-                    // does not pass this arm — its selection face is the
-                    // cursor above).
-                    claimed: if endgame_rf { &empty_claimed } else { claimed },
-                    // The partial hard-gate round's partial-piece table
-                    // (non-gate rounds = an empty table — verdicts
-                    // unchanged; endgame rounds are also empty, their
-                    // selection face being the cursor arm).
-                    preferred: partial_preferred,
-                    stream: stream_ctx.as_ref(),
-                    // The file multi-level priority piece table (None = the
-                    // default face, unchanged).
-                    priority: prio,
-                })
-            })
+            strategy_pick()
         };
         // The cross-piece supply flag: the non-endgame rarest_first
         // primary selection face (the continuation arm / spread round —
@@ -4640,6 +4725,17 @@ pub(super) fn dispatch_face_selected_with_stream(
         // adjacent pieces, one request each, instead of a primary landing
         // somewhere else and cutting both in two.
         let pick = match group {
+            Some(g) if whole_groups() => {
+                // Only a whole group is one range request, so the start
+                // moves to where one lies free ([`whole_group_start`]):
+                // after the chain while it continues, else where the
+                // strategy's pick is — not the piece the mirror is still
+                // sending, which has nothing left to ask for.
+                chain_start(face, my_cuid, done, claimed, peer_i)
+                    .or(unheld)
+                    .or_else(strategy_pick)
+                    .map(|from| whole_group_start_on(face, from, g, done, claimed, peer_i))
+            }
             Some(_) => chain_start(face, my_cuid, done, claimed, peer_i).or(pick),
             None => pick,
         };
@@ -5192,7 +5288,7 @@ pub(super) fn supply_adjacent_pieces_with(
     soft: bool,
     max_skip: u64,
 ) {
-    supply_adjacent_pieces_inner(face, ctx, primary, done, soft, max_skip, true);
+    supply_adjacent_pieces_inner(face, ctx, primary, done, soft, max_skip, Supply::Ordinary)
 }
 
 /// [`supply_adjacent_pieces`] for a url-list mirror asked for whole
@@ -5201,6 +5297,9 @@ pub(super) fn supply_adjacent_pieces_with(
 /// service, so the rate gate has no cause; and one group of small pieces
 /// is already the checkout cap's worth of pieces, so the cap would hold
 /// the mirror to a group where its request window has room for four.
+/// With `BH_WEBSEED_WHOLE_GROUPS` the group grows from the primary — which
+/// the round put where a whole group is free — instead of from the end of
+/// the mirror's earlier chain.
 pub(super) fn supply_group_pieces(
     face: &mut FaceState,
     ctx: &mut PieceIssueCtx<'_>,
@@ -5214,12 +5313,23 @@ pub(super) fn supply_group_pieces(
         done,
         checkout_soft_accounting(),
         adjacent_skip_n(),
-        false,
+        Supply::Group {
+            whole: whole_groups(),
+        },
     );
 }
 
-/// The append arm behind the two entry points above; `gated` = the two
-/// cross-piece limits apply (the rate gate and the checkout cap).
+/// Whom the append arm behind the two entry points above serves.
+#[derive(Clone, Copy)]
+enum Supply {
+    /// An ordinary peer: the two cross-piece limits apply (the rate gate
+    /// and the checkout cap).
+    Ordinary,
+    /// A mirror asked for whole groups: neither limit; `whole` = the
+    /// group grows from the primary ([`whole_group_start`]).
+    Group { whole: bool },
+}
+
 fn supply_adjacent_pieces_inner(
     face: &mut FaceState,
     ctx: &mut PieceIssueCtx<'_>,
@@ -5227,8 +5337,12 @@ fn supply_adjacent_pieces_inner(
     done: &[bool],
     soft: bool,
     max_skip: u64,
-    gated: bool,
+    supply: Supply,
 ) {
+    let (gated, whole) = match supply {
+        Supply::Ordinary => (true, false),
+        Supply::Group { whole } => (false, whole),
+    };
     let Some(cuid) = ctx.my_cuid else {
         return;
     };
@@ -5317,6 +5431,15 @@ fn supply_adjacent_pieces_inner(
     // counts only actually enqueued pieces — the selection-side-only red
     // line).
     let mut frontier = continuable.last().copied().unwrap_or(primary);
+    // A mirror's group grows from its primary: with `BH_WEBSEED_WHOLE_GROUPS`
+    // the primary was moved to where a whole group is free
+    // ([`whole_group_start`]), and that is the stretch to append in — the
+    // mirror's chain when the primary continues it. Appending after the
+    // end of its earlier chain instead would stop at the first piece held
+    // there and leave a primary elsewhere a request on its own.
+    if whole {
+        frontier = primary;
+    }
     let mut appended = 0u64;
     let mut skip_budget = max_skip;
     while *ctx.supply_cap > 0 && (checked_out < cap || !gated) {

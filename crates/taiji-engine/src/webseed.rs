@@ -99,7 +99,9 @@
 //! measure ([`request_group`]): a mirror whose pieces are small enough
 //! gets a fixed request window of four groups and is asked for whole
 //! groups of adjacent pieces, so that the runs above are the rule and
-//! not what a burst happens to contain.
+//! not what a burst happens to contain. The group is the stretch of free
+//! pieces around the piece the strategy picks, when that stretch is a
+//! group long ([`dispatch::whole_group_start`]).
 //!
 //! In scope: the BT wire responder (`WebseedResponder`), the piece prefetch
 //! cache and failure semantics, the fetch seam ([`RangeFetch`]), and the

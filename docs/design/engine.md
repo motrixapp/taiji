@@ -468,10 +468,20 @@ unit tests never sleep (the silent.rs / redial.rs style).
   request window of four groups, where an ordinary peer's window follows
   its rate. The window fills round after round as soon as the mirror
   attaches instead of with its first block, each group starts where the
-  mirror's last group ended, and neither cross-piece limit of ordinary
-  supply (the rate gate and the 16-piece checkout cap) applies to it.
-  Four connections then each carry a whole megabyte instead of a quarter
-  of one. The reissue window is left as it is for any peer: a mirror's
+  mirror's last group ended while that stretch is free, and neither
+  cross-piece limit of ordinary supply (the rate gate and the 16-piece
+  checkout cap) applies to it. Four connections then each carry a whole
+  megabyte instead of a quarter of one. Where the stretch is cut — other
+  sources hold the next piece — the next group starts at the strategy's
+  pick, and the group is the stretch of free pieces around the pick once
+  that stretch is a group long: the pick stays inside the group, and what
+  the mirror is still sending is not asked for again
+  (`BH_WEBSEED_WHOLE_GROUPS`; `0` is the form before it, where the group
+  grew on from wherever the round landed and held pieces were skipped).
+  Measured against sixteen mirrors that wait a quarter of a second for
+  every request's first byte: 28 of a hundred range requests carried a
+  whole group before, 70 after, and the download took a fifth less time.
+  The reissue window is left as it is for any peer: a mirror's
   arrival samples spread over its whole request, and mean + 4 sigma of
   them covers the last piece of a group. The endgame that the ETA
   switches on (thirty seconds left at the going rate) does not change

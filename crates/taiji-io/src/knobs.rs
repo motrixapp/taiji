@@ -50,6 +50,7 @@
 //! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
 //! | `BH_WEBSEED_RUN_BYTES` | 1048576 | u64 after trim, fail->1048576, clamp [0, 67108864]; 0 = a piece per request |
+//! | `BH_WEBSEED_WHOLE_GROUPS` | on | exactly `"0"` = off; else on |
 //! | `BH_NOFILE_RAISE` | on | exactly `"0"` = off; else on |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
@@ -692,6 +693,30 @@ fn webseed_run_bytes_of_raw(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(WEBSEED_RUN_BYTES_DEFAULT)
         .min(64 * 1024 * 1024)
+}
+
+/// `BH_WEBSEED_WHOLE_GROUPS` (registry in the module docs): exactly `"0"`
+/// = off — a mirror asked for whole groups is sent whatever group grows
+/// from where the dispatch round starts it, held pieces and all; anything
+/// else (including unset) = on — such a mirror's group starts where the
+/// stretch of free pieces around the strategy's pick is a whole group
+/// long (the pick itself stays inside the group), its next group starts
+/// where the strategy sends it when the mirror's chain does not continue,
+/// and the group grows from its primary. Only read with the run requests
+/// on ([`webseed_run_bytes`]).
+///
+/// Read timing: **once per process** (lazily, in the first dispatch round
+/// that asks a mirror for a group).
+pub fn webseed_whole_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        webseed_whole_groups_of_raw(std::env::var("BH_WEBSEED_WHOLE_GROUPS").ok().as_deref())
+    })
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_whole_groups_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
 }
 
 /// `BH_NOFILE_RAISE` (registry in the module docs): exactly `"0"` = off
@@ -1999,6 +2024,10 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_WHOLE_GROUPS",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_NOFILE_RAISE",
         deprecated: None,
     },
@@ -2503,6 +2532,20 @@ mod tests {
             64 * 1024 * 1024,
             "clamped to 64 MiB"
         );
+
+        // Exactly "0" leaves a mirror's group as it grows from the picked
+        // piece; anything else starts it where a whole group is free.
+        assert!(
+            !webseed_whole_groups_of_raw(Some("0")),
+            "0 = the group as it grows"
+        );
+        assert!(
+            webseed_whole_groups_of_raw(Some("0 ")),
+            "only the exact value counts"
+        );
+        assert!(webseed_whole_groups_of_raw(Some("off")));
+        assert!(webseed_whole_groups_of_raw(Some("")));
+        assert!(webseed_whole_groups_of_raw(None), "unset = on");
     }
 
     /// `BH_REISSUE_CEIL_SECS` parse table: default/invalid -> 5 (the

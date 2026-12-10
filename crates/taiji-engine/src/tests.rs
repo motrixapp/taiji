@@ -24,7 +24,7 @@
 
     use crate::ban::{BanBook, SmartBanLedger, client_v_deny_check, client_violation};
     use crate::choke::{budget_derived_slots, choke_round, leecher_choke_round, preemptive_unchoke};
-    use crate::dispatch::{BlockState, ClaimedSet, DISPATCH_REISSUE_WINDOW, DispatchReply, ENDGAME_MAX_COPIES, NO_OWNER, PieceIssueCtx, PieceSentLedger, REISSUE_WINDOW_CEIL, STORE_PENDING_GUARD, checkout_occupancy, checkout_weight, chain_start, dispatch_face, dispatch_face_selected, dispatch_face_selected_with_stream, drain_dispatch_replies_core, endgame_busy_admitted, endgame_busy_admitted_dispatch, endgame_busy_admitted_tiered, endgame_cursor_pick, endgame_fast_tier, endgame_inflight_copies, endgame_lastmile_active, endgame_lastmile_copies_limit, endgame_lastmile_peer_order, endgame_peer_busy_pieces, endgame_peer_inflight, endgame_peer_order, endgame_piece_holders, endgame_piece_holders_face, endgame_piece_overdue, endgame_tail_active, endgame_tail_window_floor, endgame_triggered, group_refill, grouped_supply_cap, multi_piece_supply_budget, multi_piece_supply_budget_floored, multi_piece_supply_enabled, next_adjacent_supply_piece, next_adjacent_supply_piece_skipping, note_peer_bitfield, note_peer_have, note_peer_have_all, note_peer_have_none, on_block_arrived, parole_pick_piece, peer_holds_missing_piece, peer_with_piece, priority_mask, rates_median, peer_request_group, rebuild_claimed, reissue_window, reissue_window_ceiled, release_failed_piece, release_left_mirror, remove_peer_avail, select_advertised_piece, select_advertised_piece_spread, selection_mask, store_pending_guard_scan, supply_adjacent_pieces, supply_adjacent_pieces_with, supply_cap};
+    use crate::dispatch::{BlockState, ClaimedSet, DISPATCH_REISSUE_WINDOW, DispatchReply, ENDGAME_MAX_COPIES, NO_OWNER, PieceIssueCtx, PieceSentLedger, REISSUE_WINDOW_CEIL, STORE_PENDING_GUARD, checkout_occupancy, checkout_weight, chain_start, dispatch_face, dispatch_face_selected, dispatch_face_selected_with_stream, drain_dispatch_replies_core, endgame_busy_admitted, endgame_busy_admitted_dispatch, endgame_busy_admitted_tiered, endgame_cursor_pick, endgame_fast_tier, endgame_inflight_copies, endgame_lastmile_active, endgame_lastmile_copies_limit, endgame_lastmile_peer_order, endgame_peer_busy_pieces, endgame_peer_inflight, endgame_peer_order, endgame_piece_holders, endgame_piece_holders_face, endgame_piece_overdue, endgame_tail_active, endgame_tail_window_floor, endgame_triggered, group_refill, grouped_supply_cap, multi_piece_supply_budget, multi_piece_supply_budget_floored, multi_piece_supply_enabled, next_adjacent_supply_piece, next_adjacent_supply_piece_skipping, note_peer_bitfield, note_peer_have, note_peer_have_all, note_peer_have_none, on_block_arrived, parole_pick_piece, peer_holds_missing_piece, peer_with_piece, priority_mask, rates_median, peer_request_group, rebuild_claimed, reissue_window, reissue_window_ceiled, release_failed_piece, release_left_mirror, remove_peer_avail, select_advertised_piece, select_advertised_piece_spread, selection_mask, store_pending_guard_scan, supply_adjacent_pieces, supply_adjacent_pieces_with, supply_cap, whole_group_start};
     use crate::faces::{FaceState, FaceView, PeerMeta, PeerRate, PeerState, PexCandidates, SwarmSnapshot, XorShift, on_piece_verified, on_piece_written, pex_note_left, pex_note_registered, pex_snapshot, recheck_face_completion};
     use crate::pipeline::DataFlushState;
     use crate::progress::{encode_v2_file_bits, restore_progress_bits};
@@ -2020,6 +2020,45 @@
         );
     }
 
+    /// [`whole_group_start`]: a mirror's group starts where the stretch of
+    /// free pieces around the pick is a whole group long — at the pick, or
+    /// at the start of the stretch once the pieces before the pick count;
+    /// the pick never gives way to another stretch.
+    #[test]
+    fn whole_group_start_decision_table() {
+        fn start(from: u64, pieces: u64, free: impl Fn(u64) -> bool) -> u64 {
+            whole_group_start(from, pieces, free)
+        }
+        assert_eq!(start(10, 4, |p| p <= 20), 10, "free from the pick: the pick");
+        assert_eq!(
+            start(10, 1, |p| p <= 20),
+            10,
+            "a group of one has nothing to line up"
+        );
+        assert_eq!(
+            start(12, 4, |p| (9..=14).contains(&p)),
+            9,
+            "the pick's stretch is a group long with what lies before it: as far back as a whole group reaches"
+        );
+        assert_eq!(
+            start(12, 4, |p| (10..=14).contains(&p)),
+            10,
+            "a stretch longer than a group: the group leans back, the pick stays inside"
+        );
+        assert_eq!(
+            start(12, 4, |p| p <= 13),
+            9,
+            "the last stretch of the torrent counts the same"
+        );
+        assert_eq!(
+            start(12, 4, |p| (11..=13).contains(&p) || p >= 17),
+            12,
+            "too short on both sides: the pick stays, whatever lies after it"
+        );
+        assert_eq!(start(12, 4, |p| p >= 13), 12, "a held pick: the pick stays");
+        assert_eq!(start(12, 4, |_| false), 12, "nothing free: the pick stays");
+    }
+
     /// [`PinStrategy`] on the grouped face: the name the group dispatch
     /// is keyed to, and a run that starts at piece 0 whatever the shuffle.
     struct RunFromZero;
@@ -2134,6 +2173,159 @@
             "every block of pieces 0..64 asked once"
         );
         assert_eq!(tracked(&face), 256, "the window, and nothing past it");
+        root.cancel();
+    }
+
+    /// A strategy with the name the group dispatch is keyed to that picks
+    /// one given piece wherever the claims are — the piece a rarity order
+    /// lands on in a file other sources are fetching.
+    struct PinPick(u64);
+    impl PieceSelectionStrategy for PinPick {
+        fn name(&self) -> &'static str {
+            "rarest_first"
+        }
+        fn select_piece(&self, _ctx: &SelectionCtx<'_>) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    /// A grouped mirror on a fresh face: `pieces` pieces of four blocks,
+    /// the mirror attached, unchoked and asked for whole groups of
+    /// sixteen, nothing asked for yet; each piece of `held` is in flight
+    /// at another peer (owner 1).
+    async fn grouped_face_with_held(
+        pieces: u64,
+        held: &[u64],
+    ) -> (FaceState, tokio::io::DuplexStream, CancellationToken) {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let root = CancellationToken::new();
+        let mut face = adv_face(pieces as usize);
+        face.piece_bytes = vec![4 * blk; pieces as usize].into();
+        face.piece_goffs = Arc::new((0..pieces).map(|k| k * 4 * blk).collect());
+        face.progress = ProgressModel::from_lengths(&[4 * blk * pieces], (4 * blk) as u32);
+        let config = taiji_bt::peer::PeerConfig {
+            request_window: Some(256),
+            ..taiji_bt::peer::PeerConfig::flat()
+        };
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+        remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.is_choking_us() {
+            assert!(
+                Instant::now() < deadline,
+                "the unchoke mirror did not flip within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &vec![0xFF; (pieces / 8) as usize]);
+        face.peer_state_row(1).request_group = Some(crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        });
+        let now = face.clock.now();
+        for &piece in held {
+            let mut ledger = PieceSentLedger::new(4, now);
+            for bi in 0..4 {
+                ledger.set_inflight((bi as u64 * blk) as u32, Some(1), now);
+            }
+            face.blocks_sent.insert(piece, ledger);
+        }
+        // The stream's other end stays open for as long as the test
+        // holds it: dropped, the peer task sees a closed connection.
+        (face, remote, root)
+    }
+
+    /// The pieces the mirror (peer 0) has been asked for, with the count
+    /// of its blocks still tracked for each, in piece order.
+    fn asked_pieces(face: &FaceState) -> Vec<(u64, usize)> {
+        let mut asked: Vec<(u64, usize)> = (0..face.piece_count as u64)
+            .filter_map(|p| face.blocks_sent.get(&p).map(|ledger| (p, ledger)))
+            .filter(|(_, ledger)| {
+                ledger
+                    .slots()
+                    .iter()
+                    .any(|slot| slot.owner == 0 && slot.state != BlockState::None)
+            })
+            .map(|(p, ledger)| (p, ledger.tracked_count()))
+            .collect();
+        asked.sort_unstable();
+        asked
+    }
+
+    /// Waits until the mirror's peer task has taken everything the last
+    /// round queued: its book counts the requests and its command channel
+    /// is empty again.
+    async fn wait_requests_taken(face: &mut FaceState, in_flight: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while face.peers[0].in_flight() != in_flight || face.peers[0].command_capacity() != 64 {
+            assert!(
+                Instant::now() < deadline,
+                "the peer task did not take the round's requests (in flight {}, room {})",
+                face.peers[0].in_flight(),
+                face.peers[0].command_capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A grouped mirror in a file other sources are fetching pieces of:
+    /// its group is the stretch of free pieces the strategy's pick lies
+    /// in, once that stretch is a group long. Held pieces follow the pick
+    /// here, so a group grown from the pick would stop at them — or,
+    /// skipping them, spread over pieces that do not lie next to each
+    /// other, which is one range request each. The group starts where the
+    /// stretch begins instead: sixteen pieces in a row with the pick
+    /// inside, and the held pieces are left alone.
+    #[tokio::test]
+    async fn a_grouped_mirrors_group_is_the_free_stretch_its_pick_lies_in() {
+        let (mut face, _remote, root) = grouped_face_with_held(64, &[15, 40]).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(30));
+        let expected: Vec<(u64, usize)> = (16..32).map(|p| (p, 4)).collect();
+        assert_eq!(
+            asked_pieces(&face),
+            expected,
+            "the whole stretch around the picked piece, and nothing held"
+        );
+        assert_eq!(
+            face.peers[0].in_flight() + (64 - face.peers[0].command_capacity()) as u64,
+            64,
+            "one group's worth of blocks queued"
+        );
+        root.cancel();
+    }
+
+    /// A grouped mirror whose chain is cut — the piece after the last one
+    /// it is still sending is held by another peer — does not sit on that
+    /// chain: its next group starts where the strategy sends it, whole.
+    #[tokio::test]
+    async fn a_grouped_mirror_whose_chain_is_cut_starts_a_whole_group_elsewhere() {
+        let (mut face, _remote, root) = grouped_face_with_held(64, &[16]).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(0));
+        assert_eq!(
+            asked_pieces(&face),
+            (0..16).map(|p| (p, 4)).collect::<Vec<_>>(),
+            "the first group: the picked piece and the fifteen after it"
+        );
+        wait_requests_taken(&mut face, 64).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(40));
+        let after: Vec<u64> = asked_pieces(&face)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|&p| p >= 16)
+            .collect();
+        assert_eq!(
+            after,
+            (40..56).collect::<Vec<u64>>(),
+            "the next group starts at the picked piece, not at the cut chain"
+        );
         root.cancel();
     }
 

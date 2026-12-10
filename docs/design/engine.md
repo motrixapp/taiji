@@ -428,6 +428,15 @@ unit tests never sleep (the silent.rs / redial.rs style).
   `name` — percent-encoded as one path segment — for a single-file torrent
   (`EngineConfig.webseed_name`). Every other shape is requested as given.
   `BH_WEBSEED_NAME=0` turns the resolution off.
+- Long url-lists: aria2 and libtorrent use the whole list; this engine
+  attaches the first `BH_WEBSEED_MAX` entries at once and probes the rest
+  with one small range request each (`webseed.rs` `scout_webseeds`). An
+  entry that answers joins as a webseed: the nearest ones
+  (`BH_WEBSEED_SCOUT_FAST_MS`) the moment their probe completes, the other
+  alive ones once probing is over, nearest first. At most
+  `BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_EXTRA` are attached at once; past
+  that the alive entries wait and take the slot of a webseed that is
+  closed. `BH_WEBSEED_SCOUT=0` turns the probing off.
 - v2 coverage: aria2 has no v2 support; libtorrent's per-file v2 url seeds
   are a separate design — v2-only torrents get no webseed face here.
 

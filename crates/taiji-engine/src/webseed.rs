@@ -81,10 +81,12 @@
 //! grace, request_book.rs).
 //!
 //! In scope: the BT wire responder (`WebseedResponder`), the piece prefetch
-//! cache and failure semantics, the fetch seam ([`RangeFetch`]). Out of
-//! scope: url-list parsing/option chain (the metainfo/session config face),
-//! pseudo-peer assembly (`run::dial::attach_webseeds`), multi-URL health
-//! arbitration, the HTTP transport itself (taiji-http).
+//! cache and failure semantics, the fetch seam ([`RangeFetch`]), and the
+//! probe-and-rank of a long url-list ([`scout_webseeds`]: which entries
+//! past the cap are alive and which answered nearest). Out of scope:
+//! url-list parsing/option chain (the metainfo/session config face),
+//! pseudo-peer assembly and the live-slot bookkeeping
+//! (`run::dial::attach_webseeds`), the HTTP transport itself (taiji-http).
 //!
 //! Upstream anchor mapping: docs/design/engine.md
 
@@ -107,11 +109,11 @@ use taiji_bt::peer_wire::Reserved;
 /// fixtures/engine attach surface: 64 KiB ≈ 4 16 KiB block frames, so the
 /// write-side backpressure granularity is block-level).
 pub(super) const WEBSEED_DUPLEX_BUF: usize = 64 * 1024;
-/// Default cap on the webseeds assembled by the engine face (excess
-/// truncated; `BH_WEBSEED_MAX` overrides). 8 is a conservative local choice —
-/// aria2/libtorrent have no such cap and use the whole url-list — protecting
-/// the connection table from very long url-lists (each webseed occupies a
-/// peer slot).
+/// Default cap on the webseeds the engine face attaches up front (the
+/// entries past it go to the scout, [`scout_webseeds`]; `BH_WEBSEED_MAX`
+/// overrides). 8 is a conservative local choice — aria2/libtorrent have no
+/// such cap and use the whole url-list — protecting the connection table
+/// from very long url-lists (each webseed occupies a peer slot).
 pub(super) const WEBSEED_DEFAULT_MAX: usize = 8;
 /// Piece prefetch cache byte cap (32 MiB ≈ 8 4 MiB or 128 256 KiB pieces).
 /// Magnitude anchors: aria2 webseed Segments have no explicit cap (fetched
@@ -198,6 +200,218 @@ fn encode_path_segment(name: &str, out: &mut String) {
             }
         }
     }
+}
+
+/// The loopback address of a webseed's pseudo-peer: `127.0.0.(2 + index)`
+/// for the first 254 entries of the deduplicated url-list, then on through
+/// `127.0.1.x` and up — never `127.0.0.1`, the common real-peer loopback
+/// form. It feeds getPeers display only (the ban face books by cuid).
+pub(crate) fn webseed_loopback_ip(index: usize) -> std::net::Ipv4Addr {
+    let n = u32::try_from(index).unwrap_or(u32::MAX).saturating_add(2) & 0x00ff_ffff;
+    std::net::Ipv4Addr::from(0x7f00_0000 | n)
+}
+
+/// How many url-list entries beyond the attached `cap` are probed
+/// (`BH_WEBSEED_SCOUT`, `BH_WEBSEED_SCOUT_PROBES`): 0 = none.
+pub(super) fn webseed_scout_count(total: usize, cap: usize) -> usize {
+    let beyond = total.saturating_sub(cap);
+    if !taiji_io::knobs::webseed_scout_enabled() {
+        return 0;
+    }
+    beyond.min(taiji_io::knobs::webseed_scout_probes())
+}
+
+/// One url-list entry the scout found alive, with the time its probe took.
+#[derive(Debug, Clone)]
+pub(crate) struct ScoutedWebseed {
+    /// Position of the entry in the deduplicated url-list (its pseudo-peer's
+    /// loopback address derives from it).
+    pub(crate) index: usize,
+    /// The url-list entry, as given.
+    pub(crate) entry: String,
+    /// How long the probe range took (connect, TLS, the first bytes): the
+    /// ranking key — shorter is nearer.
+    pub(crate) probe: std::time::Duration,
+}
+
+/// Which probed entries are handed over when, decided one probe at a
+/// time: an alive entry whose probe is at or under `fast` is handed over
+/// the moment it completes; the other alive entries wait for the end of
+/// the probing and are then handed over shortest probe first. The main
+/// loop attaches what fits under the ceiling and keeps the rest for
+/// webseeds that leave ([`scout_slot`]).
+pub(crate) struct ScoutSelect {
+    /// A probe at or under this is handed over without waiting.
+    fast: std::time::Duration,
+    /// Alive entries waiting for the end of the probing, shortest probe
+    /// first.
+    held: Vec<ScoutedWebseed>,
+}
+
+impl ScoutSelect {
+    fn new(fast: std::time::Duration) -> Self {
+        Self {
+            fast,
+            held: Vec::new(),
+        }
+    }
+
+    /// Feed one alive entry: it comes back when it is to be handed over
+    /// now; `None` when it waits for the end of the probing.
+    fn healthy(&mut self, scouted: ScoutedWebseed) -> Option<ScoutedWebseed> {
+        if scouted.probe <= self.fast {
+            return Some(scouted);
+        }
+        let at = self.held.partition_point(|h| h.probe <= scouted.probe);
+        self.held.insert(at, scouted);
+        None
+    }
+
+    /// Probing is over: the waiting entries, shortest probe first.
+    fn finish(self) -> Vec<ScoutedWebseed> {
+        self.held
+    }
+}
+
+/// Probed entries kept for webseeds that leave (beyond this the scout's
+/// leftovers are dropped).
+pub(crate) const WEBSEED_SPARE_MAX: usize = 16;
+
+/// Where a probed entry goes while webseeds are attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScoutSlot {
+    /// Attach it now.
+    Attach,
+    /// Keep it for a webseed that leaves.
+    Spare,
+    /// No slot and no room among the spares.
+    Drop,
+}
+
+/// The slot of one probed entry while `live` webseeds are attached out of
+/// a `ceiling` and `spares` are already waiting: under the ceiling it is
+/// attached at once; at the ceiling it waits (up to [`WEBSEED_SPARE_MAX`]);
+/// past that it is dropped.
+pub(crate) fn scout_slot(live: usize, ceiling: usize, spares: usize) -> ScoutSlot {
+    if live < ceiling {
+        ScoutSlot::Attach
+    } else if spares < WEBSEED_SPARE_MAX {
+        ScoutSlot::Spare
+    } else {
+        ScoutSlot::Drop
+    }
+}
+
+/// How many spares are attached once a webseed has left `live` attached:
+/// as many as fill the ceiling, as many as are waiting.
+pub(crate) fn scout_backfill(live: usize, ceiling: usize, spares: usize) -> usize {
+    ceiling.saturating_sub(live).min(spares)
+}
+
+/// How long the scout waits for probes before it ranks what it has.
+const SCOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// Probes in flight at once (a handful of TLS handshakes at a time; a mirror
+/// sees one small request).
+const SCOUT_CONCURRENCY: usize = 16;
+/// One probe's whole budget (connect, TLS, the range): a mirror that cannot
+/// answer this fast is not near.
+const SCOUT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// The probe reads the first 64 KiB of the file (less for a shorter file)
+/// through the webseed's own client, so the connection stays pooled for
+/// the fetches that follow.
+const SCOUT_PROBE_BYTES: u64 = 64 * 1024;
+
+/// What the scout did, for its closing log line.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScoutSummary {
+    pub(crate) probed: usize,
+    pub(crate) alive: usize,
+}
+
+/// Probe `candidates` (list order; position in the deduplicated url-list,
+/// the entry, its fetch URL) and hand the alive ones to `attach`
+/// ([`ScoutSelect`] decides when). A probe is one range at the start of
+/// the `content_len`-byte file through `fetch`; the entry is alive when
+/// exactly that many bytes come back within the probe timeout.
+pub(crate) async fn scout_webseeds(
+    fetch: Arc<dyn RangeFetch>,
+    candidates: Vec<(usize, String, String)>,
+    content_len: u64,
+    fast: std::time::Duration,
+    attach: mpsc::Sender<ScoutedWebseed>,
+) -> ScoutSummary {
+    let probe_len = SCOUT_PROBE_BYTES.min(content_len);
+    // Every probe is spawned at once and takes its turn on the gate
+    // inside the task; the result buffer holds them all, so a probe never
+    // waits on a reader (the results are read once the spawning is done).
+    let (results_tx, mut results_rx) =
+        mpsc::channel::<Result<ScoutedWebseed, ()>>(candidates.len());
+    let gates = Arc::new(Semaphore::new(SCOUT_CONCURRENCY));
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, entry, fetch_url) in candidates {
+        let gates = Arc::clone(&gates);
+        let fetch = Arc::clone(&fetch);
+        let results_tx = results_tx.clone();
+        probes.spawn(async move {
+            let Ok(gate) = gates.acquire().await else {
+                return;
+            };
+            let _gate = gate;
+            let started = std::time::Instant::now();
+            let got = tokio::time::timeout(
+                SCOUT_PROBE_TIMEOUT,
+                fetch.fetch_range(&fetch_url, 0, probe_len - 1),
+            )
+            .await;
+            let scouted = ScoutedWebseed {
+                index,
+                entry,
+                probe: started.elapsed(),
+            };
+            let alive = matches!(got, Ok(Ok(ref data)) if data.len() as u64 == probe_len);
+            debug!(target: "taiji::core::engine::webseed",
+                url = %taiji_bt::tracker::redact_url_for_log(&fetch_url),
+                probe_ms = scouted.probe.as_millis() as u64, alive,
+                "webseed probe");
+            let _ = results_tx
+                .send(if alive { Ok(scouted) } else { Err(()) })
+                .await;
+        });
+    }
+    drop(results_tx);
+    let deadline = tokio::time::Instant::now() + SCOUT_BUDGET;
+    let mut select = ScoutSelect::new(fast);
+    let mut summary = ScoutSummary {
+        probed: 0,
+        alive: 0,
+    };
+    loop {
+        // Past the budget the probes still in flight are given up on.
+        let got = tokio::time::timeout_at(deadline, results_rx.recv())
+            .await
+            .unwrap_or(None);
+        let Some(result) = got else {
+            break;
+        };
+        summary.probed += 1;
+        if let Ok(scouted) = result {
+            summary.alive += 1;
+            let handed_now = select.healthy(scouted);
+            if let Some(now) = handed_now
+                && attach.send(now).await.is_err()
+            {
+                return summary;
+            }
+        }
+    }
+    drop(results_rx);
+    probes.abort_all();
+    for held in select.finish() {
+        if attach.send(held).await.is_err() {
+            break;
+        }
+    }
+    summary
 }
 
 /// Range fetch seam (the test injection point: simulate success/failure/
@@ -1090,6 +1304,356 @@ mod tests {
             "https://cdn.test/pub/%E4%B8%AD%E6%96%87.iso",
             "a non-ASCII name is encoded as its UTF-8 bytes"
         );
+    }
+
+    /// Loopback address table: the first 254 entries stay on `127.0.0.x`
+    /// (from .2 upward), then `127.0.1.x` and on; `127.0.0.1` never.
+    #[test]
+    fn webseed_loopback_ip_decision_table() {
+        let ip = |a: u8, b: u8, c: u8, d: u8| std::net::Ipv4Addr::new(a, b, c, d);
+        assert_eq!(webseed_loopback_ip(0), ip(127, 0, 0, 2), "the first entry");
+        assert_eq!(webseed_loopback_ip(7), ip(127, 0, 0, 9), "the eighth entry");
+        assert_eq!(
+            webseed_loopback_ip(253),
+            ip(127, 0, 0, 255),
+            "the last one on the fourth octet"
+        );
+        assert_eq!(
+            webseed_loopback_ip(254),
+            ip(127, 0, 1, 0),
+            "then on to 127.0.1.x"
+        );
+        assert_eq!(webseed_loopback_ip(509), ip(127, 0, 1, 255));
+        assert_eq!(webseed_loopback_ip(510), ip(127, 0, 2, 0));
+        assert_eq!(
+            webseed_loopback_ip(usize::MAX),
+            ip(127, 255, 255, 255),
+            "any index stays inside the loopback block"
+        );
+        for index in [0usize, 1, 253, 254, 1000, usize::MAX] {
+            assert_ne!(webseed_loopback_ip(index), ip(127, 0, 0, 1));
+        }
+    }
+
+    /// Scout selection table: a probe at or under the fast line is handed
+    /// over at once; a longer alive one waits and comes out at the end,
+    /// shortest probe first; every alive entry is handed over.
+    #[test]
+    fn scout_select_decision_table() {
+        let entry = |index: usize, ms: u64| ScoutedWebseed {
+            index,
+            entry: format!("https://m{index}/"),
+            probe: Duration::from_millis(ms),
+        };
+        let mut select = ScoutSelect::new(Duration::from_millis(400));
+        assert!(
+            select.healthy(entry(0, 900)).is_none(),
+            "an alive entry over the fast line waits"
+        );
+        assert_eq!(
+            select.healthy(entry(1, 100)).map(|s| s.index),
+            Some(1),
+            "a probe at or under the fast line is handed over at once"
+        );
+        assert_eq!(
+            select.healthy(entry(2, 400)).map(|s| s.index),
+            Some(2),
+            "the fast line itself is at it"
+        );
+        assert!(select.healthy(entry(3, 700)).is_none());
+        assert!(select.healthy(entry(4, 1500)).is_none());
+        let got: Vec<usize> = select.finish().into_iter().map(|s| s.index).collect();
+        assert_eq!(
+            got,
+            vec![3, 0, 4],
+            "the waiting entries, shortest probe first"
+        );
+
+        // A fast line of zero holds everything until the end.
+        let mut select = ScoutSelect::new(Duration::ZERO);
+        assert!(select.healthy(entry(9, 5)).is_none());
+        assert_eq!(select.finish().len(), 1);
+    }
+
+    /// Slot table: under the ceiling a probed entry is attached at once;
+    /// at the ceiling it waits as a spare, up to the spare bound, past it
+    /// it is dropped. A webseed leaving lets as many spares in as the
+    /// ceiling has room for.
+    #[test]
+    fn scout_slot_decision_table() {
+        use ScoutSlot::{Attach, Drop, Spare};
+        assert_eq!(scout_slot(7, 16, 0), Attach, "under the ceiling");
+        assert_eq!(
+            scout_slot(15, 16, 3),
+            Attach,
+            "the last slot, whatever is already waiting"
+        );
+        assert_eq!(scout_slot(16, 16, 0), Spare, "at the ceiling");
+        assert_eq!(scout_slot(16, 16, WEBSEED_SPARE_MAX - 1), Spare);
+        assert_eq!(scout_slot(16, 16, WEBSEED_SPARE_MAX), Drop, "spares full");
+        assert_eq!(
+            scout_slot(20, 16, 0),
+            Spare,
+            "over the ceiling (a lowered cap) waits as well"
+        );
+
+        assert_eq!(scout_backfill(15, 16, 2), 1, "one freed slot");
+        assert_eq!(scout_backfill(10, 16, 2), 2, "more room than spares");
+        assert_eq!(scout_backfill(10, 16, 9), 6, "more spares than room");
+        assert_eq!(scout_backfill(16, 16, 9), 0, "no room");
+        assert_eq!(scout_backfill(20, 16, 9), 0, "over the ceiling");
+    }
+
+    /// Probe-count table (knobs at their defaults): the entries past the
+    /// cap, up to the probe limit.
+    #[test]
+    fn webseed_scout_count_decision_table() {
+        assert_eq!(webseed_scout_count(8, 8), 0, "nothing past the cap");
+        assert_eq!(webseed_scout_count(17, 8), 9);
+        assert_eq!(
+            webseed_scout_count(458, 8),
+            taiji_io::knobs::webseed_scout_probes(),
+            "a long url-list stops at the probe limit"
+        );
+        assert_eq!(webseed_scout_count(0, 0), 0);
+    }
+
+    /// A fetch for the scout tests: the delay is the second-to-last path
+    /// segment (`/<ms>/f`). Only a host containing `ok.` has the range,
+    /// answered with exactly the bytes asked for; a `short.` host answers
+    /// one byte fewer; a `len<N>.` host holds an N-byte file (a range past
+    /// its end fails).
+    struct ProbeFetch;
+
+    impl RangeFetch for ProbeFetch {
+        fn fetch_range<'a>(
+            &'a self,
+            url: &'a str,
+            start: u64,
+            end_inclusive: u64,
+        ) -> RangeFetchFuture<'a> {
+            Box::pin(async move {
+                let ms: u64 = url
+                    .rsplit('/')
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let file_len = url
+                    .split_once("len")
+                    .and_then(|(_, rest)| rest.split('.').next())
+                    .and_then(|n| n.parse::<u64>().ok());
+                if !url.contains("ok.") || file_len.is_some_and(|n| end_inclusive >= n) {
+                    return Err("no such range".to_string());
+                }
+                let want = (end_inclusive - start + 1) as usize;
+                let short = usize::from(url.contains("short."));
+                Ok(Bytes::from(vec![0u8; want - short]))
+            })
+        }
+    }
+
+    /// The next handed-over entry within `ms` (`None` = nothing came).
+    async fn handed_within(
+        handed: &mut mpsc::Receiver<ScoutedWebseed>,
+        ms: u64,
+    ) -> Option<ScoutedWebseed> {
+        tokio::time::timeout(Duration::from_millis(ms), handed.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// A probe at or under the fast line is handed over the moment it
+    /// completes — while slower probes are still running — and an alive
+    /// entry over the line waits for the end of the probing.
+    #[tokio::test]
+    async fn scout_hands_over_fast_entries_as_they_complete() {
+        let candidates = vec![
+            (
+                8,
+                "https://dead.a/".to_string(),
+                "https://dead.a/10/f".to_string(),
+            ),
+            (
+                9,
+                "https://ok.b/".to_string(),
+                "https://ok.b/300/f".to_string(),
+            ),
+            (
+                10,
+                "https://ok.c/".to_string(),
+                "https://ok.c/1500/f".to_string(),
+            ),
+            (
+                11,
+                "https://ok.d/".to_string(),
+                "https://ok.d/100/f".to_string(),
+            ),
+        ];
+        let (attach, mut handed) = mpsc::channel(16);
+        let scout = tokio::spawn(scout_webseeds(
+            Arc::new(ProbeFetch),
+            candidates,
+            64 * 1024,
+            Duration::from_millis(400),
+            attach,
+        ));
+        // Both fast probes, in the order they completed: long before the
+        // 1500ms one is done.
+        let first = handed_within(&mut handed, 700)
+            .await
+            .unwrap_or_else(|| panic!("nothing handed over while a probe is still running"));
+        assert_eq!(first.index, 11, "the shortest probe comes first");
+        let second = handed_within(&mut handed, 400)
+            .await
+            .unwrap_or_else(|| panic!("the second fast probe was held back"));
+        assert_eq!(second.index, 9);
+        // The 1500ms entry is alive but not fast: it is not handed over
+        // before the probing is over.
+        assert!(
+            handed_within(&mut handed, 500).await.is_none(),
+            "an entry over the fast line was handed over early"
+        );
+        let third = handed_within(&mut handed, 2000)
+            .await
+            .unwrap_or_else(|| panic!("the waiting entry never came"));
+        assert_eq!(third.index, 10);
+        let summary = scout.await.unwrap_or_else(|e| panic!("scout: {e}"));
+        assert_eq!((summary.probed, summary.alive), (4, 3));
+        assert!(
+            handed.try_recv().is_err(),
+            "the dead entry is never handed over"
+        );
+    }
+
+    /// With no probe under the fast line nothing is handed over until the
+    /// probing is over; then every alive entry is, shortest probe first.
+    #[tokio::test]
+    async fn scout_hands_the_waiting_entries_over_at_the_end() {
+        let candidates = vec![
+            (
+                8,
+                "https://ok.a/".to_string(),
+                "https://ok.a/400/f".to_string(),
+            ),
+            (
+                9,
+                "https://ok.b/".to_string(),
+                "https://ok.b/300/f".to_string(),
+            ),
+            (
+                10,
+                "https://ok.c/".to_string(),
+                "https://ok.c/900/f".to_string(),
+            ),
+        ];
+        let (attach, mut handed) = mpsc::channel(16);
+        let scout = tokio::spawn(scout_webseeds(
+            Arc::new(ProbeFetch),
+            candidates,
+            64 * 1024,
+            Duration::from_millis(50),
+            attach,
+        ));
+        assert!(
+            handed_within(&mut handed, 300).await.is_none(),
+            "an entry was handed over before the probing was over"
+        );
+        let summary = scout.await.unwrap_or_else(|e| panic!("scout: {e}"));
+        assert_eq!((summary.probed, summary.alive), (3, 3));
+        let mut got = Vec::new();
+        while let Some(s) = handed.recv().await {
+            got.push(s.index);
+        }
+        assert_eq!(got, vec![9, 8, 10], "shortest probe first");
+    }
+
+    /// More candidates than probe slots: every probe still runs and every
+    /// alive entry is still handed over, while the handed-over side is read
+    /// concurrently (the spawning never waits on a result).
+    #[tokio::test]
+    async fn scout_drains_a_candidate_list_longer_than_its_slots() {
+        let candidates = (0..80)
+            .map(|k| {
+                (
+                    k,
+                    format!("https://ok.m{k}/"),
+                    format!("https://ok.m{k}/5/f"),
+                )
+            })
+            .collect();
+        let (attach, mut handed) = mpsc::channel::<ScoutedWebseed>(16);
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drain = {
+            let got = Arc::clone(&got);
+            tokio::spawn(async move {
+                while let Some(s) = handed.recv().await {
+                    got.lock().unwrap_or_else(|e| panic!("{e}")).push(s.index);
+                }
+            })
+        };
+        let summary = tokio::time::timeout(
+            Duration::from_secs(10),
+            scout_webseeds(
+                Arc::new(ProbeFetch),
+                candidates,
+                64 * 1024,
+                Duration::from_millis(400),
+                attach,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the scout did not finish"));
+        drain.await.unwrap_or_else(|e| panic!("drain: {e}"));
+        let mut got = got.lock().unwrap_or_else(|e| panic!("{e}")).clone();
+        got.sort_unstable();
+        assert_eq!((summary.probed, summary.alive), (80, 80));
+        assert_eq!(
+            got,
+            (0..80).collect::<Vec<_>>(),
+            "every alive entry is handed over"
+        );
+    }
+
+    /// A mirror is alive only when the whole probe range comes back: an
+    /// error and a short answer are both dead. The range asked for ends
+    /// at the file's end when the file is shorter than the probe (the
+    /// third host holds a 4 KiB file and fails a range past it).
+    #[tokio::test]
+    async fn scout_takes_only_a_complete_probe_as_alive() {
+        let candidates = vec![
+            (
+                8,
+                "https://dead.a/".to_string(),
+                "https://dead.a/10/f".to_string(),
+            ),
+            (
+                9,
+                "https://short.ok.b/".to_string(),
+                "https://short.ok.b/10/f".to_string(),
+            ),
+            (
+                10,
+                "https://len4096.ok.c/".to_string(),
+                "https://len4096.ok.c/10/f".to_string(),
+            ),
+        ];
+        let (attach, mut handed) = mpsc::channel(16);
+        let summary = scout_webseeds(
+            Arc::new(ProbeFetch),
+            candidates,
+            4096,
+            Duration::from_millis(400),
+            attach,
+        )
+        .await;
+        assert_eq!((summary.probed, summary.alive), (3, 1));
+        let mut got = Vec::new();
+        while let Some(s) = handed.recv().await {
+            got.push(s.index);
+        }
+        assert_eq!(got, vec![10], "only the complete answer is alive");
     }
 
     /// URL port extraction decision table: http/https defaults / explicit

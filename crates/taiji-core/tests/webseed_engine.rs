@@ -16,8 +16,14 @@
 //! Two url-list shapes are covered. The full-file form (the entry is the
 //! file's own URL) and the BEP 19 directory form (the entry ends in `/`:
 //! the client adds the torrent's `name` to make the full URL).
+//!
+//! A long url-list is covered as well: the first `BH_WEBSEED_MAX` entries
+//! are attached without asking, the rest are probed (`webseed.rs`
+//! `scout_webseeds`) and the alive ones join — up to a ceiling at once,
+//! past it as a webseed leaves.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,25 +38,39 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const PIECE_LEN: u32 = 512 * 1024;
 const TOTAL: u64 = 8 * 1024 * 1024;
 
+/// The scout's probe: one range this long at the start of the file (the
+/// engine's own limit for a file at least this big).
+const PROBE_LEN: u64 = 64 * 1024;
+
 /// Deterministic pseudo-random payload (xorshift64* — no external
-/// dependencies, reproducible).
+/// dependencies, reproducible), [`TOTAL`] bytes.
 fn test_content() -> Vec<u8> {
+    test_content_of(TOTAL as usize)
+}
+
+/// [`test_content`] of any length.
+fn test_content_of(len: usize) -> Vec<u8> {
     let mut state = 0x9E3779B97F4A7C15u64;
-    let mut out = Vec::with_capacity(TOTAL as usize);
-    while out.len() < TOTAL as usize {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         out.extend_from_slice(&state.to_le_bytes());
     }
-    out.truncate(TOTAL as usize);
+    out.truncate(len);
     out
 }
 
 /// The per-piece SHA-1 roots of `content` at [`PIECE_LEN`].
 fn piece_roots(content: &[u8]) -> Vec<ExpectedPieceHash> {
+    piece_roots_at(content, PIECE_LEN)
+}
+
+/// The per-piece SHA-1 roots of `content` at a piece length of `piece_len`.
+fn piece_roots_at(content: &[u8], piece_len: u32) -> Vec<ExpectedPieceHash> {
     content
-        .chunks(PIECE_LEN as usize)
+        .chunks(piece_len as usize)
         .map(|c| ExpectedPieceHash::V1(Sha1::digest(c).into()))
         .collect()
 }
@@ -74,6 +94,7 @@ fn v1_face_config(
     info_hash: [u8; 20],
     expected: Vec<ExpectedPieceHash>,
     content_len: u64,
+    piece_len: u32,
 ) -> FaceConfig {
     FaceConfig {
         kind: FaceKind::V1,
@@ -81,10 +102,10 @@ fn v1_face_config(
         reserved: Reserved::aria2_default(),
         addressing: Addressing::Flat,
         piece_goffs: (0..expected.len() as u64)
-            .map(|k| k * u64::from(PIECE_LEN))
+            .map(|k| k * u64::from(piece_len))
             .collect(),
         piece_bytes: (0..expected.len() as u64)
-            .map(|k| (content_len - k * u64::from(PIECE_LEN)).min(u64::from(PIECE_LEN)))
+            .map(|k| (content_len - k * u64::from(piece_len)).min(u64::from(piece_len)))
             .collect(),
         expected,
         plan_file_lengths: vec![content_len],
@@ -94,27 +115,64 @@ fn v1_face_config(
     }
 }
 
+/// What one mirror holds of the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// The whole file.
+    All,
+    /// Nothing (every request is a missing target).
+    Nothing,
+}
+
+/// The mirror behind a request target: what it holds, the pause before
+/// each of its answers (a probe-sized range may answer at another pace),
+/// and a flag it sets once it has answered (`trips`).
+#[derive(Clone)]
+struct Mirror {
+    holds: Holds,
+    pause: Duration,
+    /// The pause before a probe-sized answer; `None` = `pause`.
+    probe_pause: Option<Duration>,
+    /// Set every time this mirror answers.
+    trips: Option<Arc<AtomicBool>>,
+}
+
+impl Mirror {
+    fn new(holds: Holds, pause: Duration) -> Self {
+        Self {
+            holds,
+            pause,
+            probe_pause: None,
+            trips: None,
+        }
+    }
+}
+
 /// Local HTTP/1.1 Range server (206 + Content-Range; a keep-alive loop
 /// per connection — matching the HttpClient connection-pool reuse
-/// shape). Serves `file_path` only; any other request target — a folder,
-/// a missing file — is a 404, as a mirror would answer (the target is
-/// percent-decoded first, the way a server resolves its path). Request
-/// line + headers parsed up to the blank line; a GET without a Range header =
-/// 200 full body (this engine surface always sends Range; kept only for
-/// defensive completeness).
+/// shape). `route` maps a request target to the mirror behind it (the
+/// target is percent-decoded first, the way a server resolves its path).
+/// A request for what that mirror does not hold — a folder, a missing
+/// file, a range past its part — is a 404, as a mirror would answer; a
+/// target with no mirror behind it is a 404 at once. Every other answer
+/// comes after the mirror's pause. Request line + headers parsed up to
+/// the blank line; a GET without a Range header = 200 full body (this
+/// engine surface always sends Range; kept only for defensive
+/// completeness).
 ///
 /// Returns the origin (`http://127.0.0.1:<port>`) and the log of request
 /// targets, one entry per request received.
-async fn spawn_range_server(
-    content: Vec<u8>,
-    file_path: &'static str,
-) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn spawn_mirrors<F>(content: Vec<u8>, route: F) -> (String, Arc<Mutex<Vec<String>>>)
+where
+    F: Fn(&[u8]) -> Option<Mirror> + Send + Sync + 'static,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("bind: {e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let targets = Arc::new(Mutex::new(Vec::new()));
     let logged = Arc::clone(&targets);
+    let route = Arc::new(route);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -122,6 +180,7 @@ async fn spawn_range_server(
             };
             let content = content.clone();
             let logged = Arc::clone(&logged);
+            let route = Arc::clone(&route);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -150,7 +209,52 @@ async fn spawn_range_server(
                         .lock()
                         .unwrap_or_else(|e| panic!("{e}"))
                         .push(target.clone());
-                    if percent_decode(&target) != file_path.as_bytes() {
+                    let mirror = route(&percent_decode(&target))
+                        .unwrap_or(Mirror::new(Holds::Nothing, Duration::ZERO));
+                    // Range: bytes=s-e (both ends inclusive).
+                    let range = text.lines().find_map(|l| {
+                        let (name, value) = l.split_once(':')?;
+                        if !name.trim().eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        value.trim().strip_prefix("bytes=")
+                    });
+                    let range = range.and_then(|r| r.split_once('-')).and_then(|(s, e)| {
+                        Some((s.trim().parse::<u64>().ok()?, e.trim().parse::<u64>().ok()?))
+                    });
+                    let len = content.len() as u64;
+                    let inside = |s: u64, e: u64| {
+                        s <= e
+                            && e < len
+                            && match mirror.holds {
+                                Holds::All => true,
+                                Holds::Nothing => false,
+                            }
+                    };
+                    let probe = matches!(range, Some((_, e)) if e < PROBE_LEN);
+                    tokio::time::sleep(if probe {
+                        mirror.probe_pause.unwrap_or(mirror.pause)
+                    } else {
+                        mirror.pause
+                    })
+                    .await;
+                    if let Some(trip) = &mirror.trips {
+                        trip.store(true, Ordering::SeqCst);
+                    }
+                    let answer = match range {
+                        Some((s, e)) if inside(s, e) => Some((
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {s}-{e}/{len}\r\n"),
+                            &content[s as usize..=e as usize],
+                        )),
+                        None if mirror.holds == Holds::All => Some((
+                            "200 OK",
+                            format!("Content-Range: bytes 0-{}/{}\r\n", len - 1, len),
+                            &content[..],
+                        )),
+                        _ => None,
+                    };
+                    let Some((status, head_extra, body)) = answer else {
                         let body = &b"not found\n"[..];
                         let head = format!(
                             "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -159,38 +263,6 @@ async fn spawn_range_server(
                         let _ = sock.write_all(head.as_bytes()).await;
                         let _ = sock.write_all(body).await;
                         return;
-                    }
-                    // Range: bytes=s-e (both ends inclusive).
-                    let range = text.lines().find_map(|l| {
-                        let (name, value) = l.split_once(':')?;
-                        if !name.trim().eq_ignore_ascii_case("range") {
-                            return None;
-                        }
-                        value.trim().strip_prefix("bytes=").map(|r| r.to_string())
-                    });
-                    let (status, head_extra, body): (&str, String, &[u8]) = match range
-                        .as_deref()
-                        .and_then(|r| r.split_once('-'))
-                        .and_then(|(s, e)| {
-                            Some((s.trim().parse::<u64>().ok()?, e.trim().parse::<u64>().ok()?))
-                        }) {
-                        Some((s, e)) if s <= e && e < content.len() as u64 => {
-                            let body = &content[s as usize..=e as usize];
-                            (
-                                "206 Partial Content",
-                                format!("Content-Range: bytes {s}-{e}/{}\r\n", content.len()),
-                                body,
-                            )
-                        }
-                        _ => (
-                            "200 OK",
-                            format!(
-                                "Content-Range: bytes 0-{}/{}\r\n",
-                                content.len() - 1,
-                                content.len()
-                            ),
-                            &content,
-                        ),
                     };
                     let head = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{head_extra}\r\n",
@@ -207,6 +279,18 @@ async fn spawn_range_server(
         }
     });
     (format!("http://{addr}"), targets)
+}
+
+/// One mirror holding the whole file at `file_path`; every other target
+/// is a 404 at once.
+async fn spawn_range_server(
+    content: Vec<u8>,
+    file_path: &'static str,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    spawn_mirrors(content, move |path| {
+        (path == file_path.as_bytes()).then(|| Mirror::new(Holds::All, Duration::ZERO))
+    })
+    .await
 }
 
 /// Percent-decode a request target (`%20` -> space, `%2F` -> `/`).
@@ -242,6 +326,7 @@ fn logged_targets(targets: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 /// webseeds are the only possible source), and the given url-list.
 fn webseed_engine(
     dest: PathBuf,
+    piece_len: u32,
     roots: Vec<ExpectedPieceHash>,
     content_len: u64,
     webseeds: Vec<String>,
@@ -255,7 +340,7 @@ fn webseed_engine(
         length: content_len,
         padding: false,
     }];
-    let layout = Layout::plan_v1_padded(&entries, PIECE_LEN).unwrap_or_else(|e| panic!("{e}"));
+    let layout = Layout::plan_v1_padded(&entries, piece_len).unwrap_or_else(|e| panic!("{e}"));
     let root = tokio_util::sync::CancellationToken::new();
     let cfg = EngineConfig {
         // Determinism seams: real clock / OS entropy defaults (zero behavior difference).
@@ -269,14 +354,14 @@ fn webseed_engine(
         peer_id: *b"-TJ0001-ENGINEENGIN1",
         announce: String::new(),
         listen_port: 0,
-        piece_len: PIECE_LEN,
+        piece_len,
         layout,
         dest,
         seed_after_complete: false,
         seed: taiji_core::seed::SeedPolicy::default(),
         writer_factory: None,
         disk_policy: taiji_store::disk_policy::DiskPolicy::default(),
-        faces: vec![v1_face_config([7u8; 20], roots, content_len)],
+        faces: vec![v1_face_config([7u8; 20], roots, content_len, piece_len)],
         crypto: taiji_bt::mse::CryptoPolicy::optional(),
         dht: taiji_core::engine::DhtWireConfig::default(),
         private: false,
@@ -325,6 +410,7 @@ async fn engine_downloads_from_webseed_only() {
     let (origin, _) = spawn_range_server(content.clone(), "/payload.bin").await;
     let (root, engine) = webseed_engine(
         tmp.clone(),
+        PIECE_LEN,
         piece_roots(&content),
         content.len() as u64,
         vec![format!("{origin}/payload.bin")],
@@ -345,6 +431,7 @@ async fn engine_downloads_from_directory_form_webseed() {
     let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
     let (root, engine) = webseed_engine(
         tmp.clone(),
+        PIECE_LEN,
         piece_roots(&content),
         content.len() as u64,
         vec![format!("{origin}/pub/")],
@@ -369,6 +456,7 @@ async fn directory_form_webseed_uses_the_torrent_name_percent_encoded() {
     let (origin, targets) = spawn_range_server(content.clone(), "/pub/my blob (1).iso").await;
     let (root, engine) = webseed_engine(
         tmp.clone(),
+        PIECE_LEN,
         piece_roots(&content),
         content.len() as u64,
         vec![format!("{origin}/pub/")],
@@ -399,6 +487,7 @@ async fn directory_form_webseed_without_a_name_fetches_the_folder() {
     let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
     let (root, mut engine) = webseed_engine(
         tmp.clone(),
+        PIECE_LEN,
         piece_roots(&content),
         content.len() as u64,
         vec![format!("{origin}/pub/")],
@@ -426,6 +515,110 @@ async fn directory_form_webseed_without_a_name_fetches_the_folder() {
     assert!(
         targets.iter().all(|t| t == "/pub/"),
         "the entry is requested as given, got {targets:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A long url-list: the first `BH_WEBSEED_MAX` entries are attached
+/// without asking, the rest are probed, and an alive one is attached too.
+/// The first eight entries are folders the mirror does not have; the ninth
+/// has the file — without the probe nothing could complete.
+#[tokio::test]
+async fn scout_attaches_a_mirror_beyond_the_assembly_cap() {
+    let content = test_content();
+    let tmp = scratch("scout");
+    let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
+    let mut url_list: Vec<String> = (0..8).map(|k| format!("{origin}/missing-{k}/")).collect();
+    url_list.push(format!("{origin}/pub/"));
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        url_list,
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let targets = logged_targets(&targets);
+    assert!(
+        targets.iter().any(|t| t == "/pub/blob.bin"),
+        "the ninth entry must be attached, got {targets:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A probed entry past the ceiling (the cap plus the scout's extra) waits
+/// as a spare and takes the slot of the first webseed that leaves. The
+/// ceiling is eight assembled mirrors plus eight probed ones; the ninth
+/// probed entry finds it reached. The first assembled mirror serves
+/// everything until the ninth entry's probe is answered and fails
+/// everything after — a webseed is closed for three failed pieces — and
+/// the ninth entry then fetches pieces: nothing but a freed slot lets it.
+#[tokio::test]
+async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
+    // Small pieces, many of them: a webseed is given at most one new
+    // piece per dispatch round, so the download has to keep running while
+    // the slot is freed and taken (a round every 100ms, 512 pieces).
+    const PIECE: u32 = 64 * 1024;
+    let content = test_content_of(512 * PIECE as usize);
+    let tmp = scratch("scout-spare");
+    let turned = Arc::new(AtomicBool::new(false));
+    let trip = Arc::clone(&turned);
+    let full = b"/all/blob.bin".as_slice();
+    let (origin, targets) = spawn_mirrors(content.clone(), move |path| {
+        let mirror = if path == full {
+            // The ninth probed entry: 200ms on every answer, so it is
+            // always handed over last; answering its probe turns the
+            // first mirror bad.
+            Mirror {
+                trips: Some(Arc::clone(&trip)),
+                ..Mirror::new(Holds::All, Duration::from_millis(200))
+            }
+        } else if path == b"/x/blob.bin".as_slice() && turned.load(Ordering::SeqCst) {
+            Mirror::new(Holds::Nothing, Duration::ZERO)
+        } else {
+            // The others: a probe answered at once (the entry is near), a
+            // piece 100ms later — fast enough for rounds, slow enough for
+            // the work to outlast them.
+            Mirror {
+                probe_pause: Some(Duration::ZERO),
+                ..Mirror::new(Holds::All, Duration::from_millis(100))
+            }
+        };
+        Some(mirror)
+    })
+    .await;
+    let mut url_list: Vec<String> = vec![format!("{origin}/x/")];
+    url_list.extend((0..15).map(|k| format!("{origin}/m{k}/")));
+    url_list.push(format!("{origin}/all/"));
+    let (root, mut engine) = webseed_engine(
+        tmp.clone(),
+        PIECE,
+        piece_roots_at(&content, PIECE),
+        content.len() as u64,
+        url_list,
+        Some("blob.bin"),
+    );
+    // The engine asks for the probe (64 KiB) at once; a whole piece is
+    // only ever asked by an attached webseed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut piece_fetches = 0;
+    while tokio::time::Instant::now() < deadline {
+        piece_fetches = logged_targets(&targets)
+            .iter()
+            .filter(|t| t.as_str() == "/all/blob.bin")
+            .count();
+        if piece_fetches > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    root.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), &mut engine).await;
+    assert!(
+        piece_fetches > 1,
+        "the waiting entry must fetch pieces once a webseed left, got {} request(s) for it",
+        piece_fetches
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }

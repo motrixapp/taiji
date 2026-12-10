@@ -1291,9 +1291,12 @@ pub(super) async fn assemble_engine(
             // session start — the process-level atomics share that origin;
             // the 1s seed tick feeds deltas in tick.rs).
             hp_obs_prev: super::holepunch::HolepunchObs::default(),
-            // Webseed pseudo-peer cuid book (starts empty; pre-registered at
-            // assembly by dial::attach_webseeds before run() starts).
+            // Webseed pseudo-peer book (starts empty; filled by
+            // dial::attach_webseeds before run() starts and by the scout
+            // arm while run() turns).
             webseed_cuids: std::collections::HashSet::new(),
+            webseed_live: 0,
+            webseed_spare: std::collections::VecDeque::new(),
         },
         // The delivery seam receiver leaves with the state (select! arms
         // borrow separately — like the other event channels it is a run()

@@ -51,6 +51,13 @@ tokio = { workspace = true, features = ["io-std"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# : the startup raise of the open-files soft limit (`fd_limit`): the
+# `rustix::process::{getrlimit, setrlimit}` surface. rustix is an existing
+# workspace dependency (taiji-http / taiji-media / taiji-store already
+# consume it); the `process` feature adds no crate of its own, so the
+# lock gains only this package's dependency edge (no new crate, no
+# version change).
+rustix = { workspace = true, features = ["process"] }
 
 [features]
 default = ["metalink"]

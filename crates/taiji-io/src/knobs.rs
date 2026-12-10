@@ -49,6 +49,7 @@
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
 //! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
+//! | `BH_NOFILE_RAISE` | on | exactly `"0"` = off; else on |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
 //! | `BH_WR_CACHE_BYTES` | cache value | usize after trim, fail/<min->default; caller max()es |
@@ -656,6 +657,21 @@ fn webseed_scout_parallel_of_raw(raw: Option<&str>) -> usize {
         .filter(|n| *n > 0)
         .unwrap_or(WEBSEED_SCOUT_PARALLEL_DEFAULT)
         .min(1024)
+}
+
+/// `BH_NOFILE_RAISE` (registry in the module docs): exactly `"0"` = off
+/// — the process keeps the open-files soft limit it started with (on
+/// macOS, 256 for a process started from a terminal or the Finder);
+/// anything else (including unset) = on — the executable raises the soft
+/// limit before it opens its first socket (the `taiji` binary's
+/// `fd_limit` module). Only the executable reads it, once at startup.
+pub fn nofile_raise_enabled() -> bool {
+    nofile_raise_enabled_of_raw(std::env::var("BH_NOFILE_RAISE").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn nofile_raise_enabled_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
 }
 
 /// `BH_WEBSEED_SCOUT_FIRST` (registry in the module docs): exactly `"0"`
@@ -1944,6 +1960,10 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_NOFILE_RAISE",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_BLOCK_ARENA",
         deprecated: None,
     },
@@ -2404,6 +2424,20 @@ mod tests {
         assert!(webseed_scout_first_of_raw(Some("off")));
         assert!(webseed_scout_first_of_raw(Some("")));
         assert!(webseed_scout_first_of_raw(None), "unset = on");
+
+        // Exactly "0" keeps the open-files limit as it started; anything
+        // else raises it.
+        assert!(
+            !nofile_raise_enabled_of_raw(Some("0")),
+            "0 = keep the limit"
+        );
+        assert!(
+            nofile_raise_enabled_of_raw(Some("0 ")),
+            "only the exact value counts"
+        );
+        assert!(nofile_raise_enabled_of_raw(Some("off")));
+        assert!(nofile_raise_enabled_of_raw(Some("")));
+        assert!(nofile_raise_enabled_of_raw(None), "unset = raise");
     }
 
     /// `BH_REISSUE_CEIL_SECS` parse table: default/invalid -> 5 (the

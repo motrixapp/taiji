@@ -347,7 +347,8 @@ pub(super) struct EngineLoop {
     /// Webseeds attached and not yet left (the slot count the scout arm
     /// and the leave backfill decide against).
     pub(super) webseed_live: usize,
-    /// Probed entries waiting for a webseed to leave, shortest probe first.
+    /// Probed entries waiting for a webseed to leave, in the order their
+    /// probes completed (the nearest first).
     pub(super) webseed_spare: std::collections::VecDeque<crate::webseed::ScoutedWebseed>,
     /// In-flight dial count (data source for the 30s pool-curve `dial_ifl`
     /// line): incremented synchronously at spawn (counted even before the

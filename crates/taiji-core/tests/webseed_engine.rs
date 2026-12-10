@@ -17,10 +17,11 @@
 //! file's own URL) and the BEP 19 directory form (the entry ends in `/`:
 //! the client adds the torrent's `name` to make the full URL).
 //!
-//! A long url-list is covered as well: the first `BH_WEBSEED_MAX` entries
-//! are attached without asking, the rest are probed (`webseed.rs`
-//! `scout_webseeds`) and the alive ones join — up to a ceiling at once,
-//! past it as a webseed leaves.
+//! A long url-list is covered as well: every entry is probed first
+//! (`webseed.rs` `scout_webseeds`) and only the ones that answer are
+//! attached, the nearest first — up to a ceiling at once, past it as a
+//! webseed leaves. An entry that fails its probe, or does not answer it,
+//! is never attached.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,6 +116,12 @@ fn v1_face_config(
     }
 }
 
+/// A log the test server appends to: one entry per request.
+type Log<T> = Arc<Mutex<Vec<T>>>;
+/// A logged request: its target and the range it asked for (`None` = no
+/// Range header).
+type Asked = (String, Option<(u64, u64)>);
+
 /// What one mirror holds of the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Holds {
@@ -160,9 +167,13 @@ impl Mirror {
 /// engine surface always sends Range; kept only for defensive
 /// completeness).
 ///
-/// Returns the origin (`http://127.0.0.1:<port>`) and the log of request
-/// targets, one entry per request received.
-async fn spawn_mirrors<F>(content: Vec<u8>, route: F) -> (String, Arc<Mutex<Vec<String>>>)
+/// Returns the origin (`http://127.0.0.1:<port>`), the log of request
+/// targets, one entry per request received, and the same log with the
+/// range each request asked for (`None` = no Range header).
+async fn spawn_mirrors_with_ranges<F>(
+    content: Vec<u8>,
+    route: F,
+) -> (String, Log<String>, Log<Asked>)
 where
     F: Fn(&[u8]) -> Option<Mirror> + Send + Sync + 'static,
 {
@@ -172,6 +183,8 @@ where
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let targets = Arc::new(Mutex::new(Vec::new()));
     let logged = Arc::clone(&targets);
+    let ranges: Log<Asked> = Arc::new(Mutex::new(Vec::new()));
+    let range_log = Arc::clone(&ranges);
     let route = Arc::new(route);
     tokio::spawn(async move {
         loop {
@@ -181,6 +194,7 @@ where
             let content = content.clone();
             let logged = Arc::clone(&logged);
             let route = Arc::clone(&route);
+            let range_log = Arc::clone(&range_log);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -222,6 +236,10 @@ where
                     let range = range.and_then(|r| r.split_once('-')).and_then(|(s, e)| {
                         Some((s.trim().parse::<u64>().ok()?, e.trim().parse::<u64>().ok()?))
                     });
+                    range_log
+                        .lock()
+                        .unwrap_or_else(|e| panic!("{e}"))
+                        .push((target.clone(), range));
                     let len = content.len() as u64;
                     let inside = |s: u64, e: u64| {
                         s <= e
@@ -278,7 +296,16 @@ where
             });
         }
     });
-    (format!("http://{addr}"), targets)
+    (format!("http://{addr}"), targets, ranges)
+}
+
+/// [`spawn_mirrors_with_ranges`] without the range log.
+async fn spawn_mirrors<F>(content: Vec<u8>, route: F) -> (String, Arc<Mutex<Vec<String>>>)
+where
+    F: Fn(&[u8]) -> Option<Mirror> + Send + Sync + 'static,
+{
+    let (origin, targets, _) = spawn_mirrors_with_ranges(content, route).await;
+    (origin, targets)
 }
 
 /// One mirror holding the whole file at `file_path`; every other target
@@ -314,6 +341,11 @@ fn percent_decode(target: &str) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// The request targets and ranges the server has logged so far.
+fn logged_ranges(ranges: &Log<Asked>) -> Vec<Asked> {
+    ranges.lock().unwrap_or_else(|e| panic!("{e}")).clone()
 }
 
 /// The request targets the server has logged so far.
@@ -519,12 +551,11 @@ async fn directory_form_webseed_without_a_name_fetches_the_folder() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// A long url-list: the first `BH_WEBSEED_MAX` entries are attached
-/// without asking, the rest are probed, and an alive one is attached too.
-/// The first eight entries are folders the mirror does not have; the ninth
-/// has the file — without the probe nothing could complete.
+/// A long url-list: every entry is probed, and the one that answers is
+/// attached. The first eight entries are folders the mirror does not
+/// have; the ninth has the file.
 #[tokio::test]
-async fn scout_attaches_a_mirror_beyond_the_assembly_cap() {
+async fn scout_attaches_the_one_entry_of_a_long_list_that_answers() {
     let content = test_content();
     let tmp = scratch("scout");
     let (origin, targets) = spawn_range_server(content.clone(), "/pub/blob.bin").await;
@@ -548,12 +579,13 @@ async fn scout_attaches_a_mirror_beyond_the_assembly_cap() {
 }
 
 /// A probed entry past the ceiling (the cap plus the scout's extra) waits
-/// as a spare and takes the slot of the first webseed that leaves. The
-/// ceiling is eight assembled mirrors plus eight probed ones; the ninth
-/// probed entry finds it reached. The first assembled mirror serves
-/// everything until the ninth entry's probe is answered and fails
-/// everything after — a webseed is closed for three failed pieces — and
-/// the ninth entry then fetches pieces: nothing but a freed slot lets it.
+/// as a spare and takes the slot of the first webseed that leaves.
+/// Seventeen mirrors answer; the full one answers slowest (200ms on every
+/// answer), so sixteen others have filled the ceiling when it is handed
+/// over. The first of those sixteen serves everything until the full
+/// one's probe is answered and fails everything after — a webseed is
+/// closed for three failed pieces — and the full one then fetches pieces:
+/// nothing but a freed slot lets it.
 #[tokio::test]
 async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
     // Small pieces, many of them: a webseed is given at most one new
@@ -567,9 +599,9 @@ async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
     let full = b"/all/blob.bin".as_slice();
     let (origin, targets) = spawn_mirrors(content.clone(), move |path| {
         let mirror = if path == full {
-            // The ninth probed entry: 200ms on every answer, so it is
-            // always handed over last; answering its probe turns the
-            // first mirror bad.
+            // The full mirror: 200ms on every answer, so it is always
+            // handed over last; answering its probe turns the first
+            // mirror bad.
             Mirror {
                 trips: Some(Arc::clone(&trip)),
                 ..Mirror::new(Holds::All, Duration::from_millis(200))
@@ -619,6 +651,96 @@ async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
         piece_fetches > 1,
         "the waiting entry must fetch pieces once a webseed left, got {} request(s) for it",
         piece_fetches
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Probing first: an entry that fails its probe is never attached. Two
+/// folders the mirror does not have sit ahead of the one that has the
+/// file; both are asked for their probe only — never for a piece — and
+/// the download is carried by the third alone.
+#[tokio::test]
+async fn an_entry_that_fails_its_probe_is_never_attached() {
+    let content = test_content();
+    let tmp = scratch("probe-first-dead");
+    let (origin, targets, ranges) = spawn_mirrors_with_ranges(content.clone(), |path| {
+        (path == b"/pub/blob.bin".as_slice()).then(|| Mirror::new(Holds::All, Duration::ZERO))
+    })
+    .await;
+    let url_list = vec![
+        format!("{origin}/missing-0/"),
+        format!("{origin}/missing-1/"),
+        format!("{origin}/pub/"),
+    ];
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        url_list,
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let targets = logged_targets(&targets);
+    assert!(
+        targets.iter().any(|t| t == "/pub/blob.bin"),
+        "the mirror that answers must be attached, got {targets:?}"
+    );
+    let asked = logged_ranges(&ranges);
+    for (target, range) in &asked {
+        if target.starts_with("/missing-") {
+            let end = range.map(|(_, e)| e).unwrap_or(u64::MAX);
+            assert!(
+                end < PROBE_LEN,
+                "{target} was asked for {range:?}: an entry that failed its probe is not attached"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A mirror that does not answer at all: it is asked once — for its
+/// probe, which is given up on — and never attached, while the download
+/// is carried by the mirror that answers.
+#[tokio::test]
+async fn a_mirror_that_does_not_answer_is_asked_once_and_never_attached() {
+    let content = test_content();
+    let tmp = scratch("probe-first-silent");
+    let (origin, _, ranges) = spawn_mirrors_with_ranges(content.clone(), |path| {
+        if path == b"/pub/blob.bin".as_slice() {
+            Some(Mirror::new(Holds::All, Duration::ZERO))
+        } else if path == b"/hang/blob.bin".as_slice() {
+            // Far longer than the probe timeout.
+            Some(Mirror::new(Holds::All, Duration::from_secs(60)))
+        } else {
+            None
+        }
+    })
+    .await;
+    let url_list = vec![format!("{origin}/hang/"), format!("{origin}/pub/")];
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        url_list,
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let asked = logged_ranges(&ranges);
+    let asked_of_hang: Vec<_> = asked
+        .iter()
+        .filter(|(target, _)| target == "/hang/blob.bin")
+        .collect();
+    assert_eq!(
+        asked_of_hang.len(),
+        1,
+        "a silent mirror is asked for its probe only, got {asked:?}"
+    );
+    assert_eq!(
+        asked_of_hang[0].1,
+        Some((0, PROBE_LEN - 1)),
+        "the one request is the probe"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }

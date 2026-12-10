@@ -45,9 +45,9 @@
 //! | `BH_WEBSEED_MAX` | 8 | usize after trim, fail/0->default |
 //! | `BH_WEBSEED_NAME` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_SCOUT` | on | exactly `"0"` = off; else on |
+//! | `BH_WEBSEED_SCOUT_FIRST` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
-//! | `BH_WEBSEED_SCOUT_FAST_MS` | 400 | u64 after trim, fail->400, clamp [1, 10000] |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
 //! | `BH_WR_CACHE_BYTES` | cache value | usize after trim, fail/<min->default; caller max()es |
@@ -586,9 +586,10 @@ pub fn webseed_name_append() -> bool {
 
 /// `BH_WEBSEED_SCOUT` (registry in the module docs): exactly `"0"` = off
 /// (only the first `BH_WEBSEED_MAX` url-list entries are assembled and no
-/// other entry is probed); anything else (including unset) = on — the
-/// entries beyond the assembly cap are probed, and the alive ones with the
-/// shortest probe time are attached while a webseed slot is free.
+/// entry is probed); anything else (including unset) = on — the url-list
+/// entries are probed (which ones: [`webseed_scout_first`]) and every
+/// entry that answers is attached while a webseed slot is free, the
+/// nearest first.
 ///
 /// Read timing: **construction** — evaluated at the webseed assembly
 /// point.
@@ -613,9 +614,10 @@ fn webseed_scout_probes_of_raw(raw: Option<&str>) -> usize {
 }
 
 /// `BH_WEBSEED_SCOUT_EXTRA` (registry in the module docs): how many
-/// webseeds the probed entries may add beyond the assembly cap; `usize`
-/// parse after trim; parse failure/unset -> 8; 0 = probed entries only
-/// refill slots that assembled webseeds left.
+/// webseeds may be attached at once beyond `BH_WEBSEED_MAX` (that sum is
+/// the ceiling the probed entries fill); `usize` parse after trim; parse
+/// failure/unset -> 8; 0 = at most `BH_WEBSEED_MAX` webseeds, probed
+/// entries only refill the slot of one that left.
 ///
 /// Read timing: **construction** — evaluated at the webseed assembly
 /// point (and read again by each promotion, same value).
@@ -630,24 +632,22 @@ fn webseed_scout_extra_of_raw(raw: Option<&str>) -> usize {
         .min(64)
 }
 
-/// `BH_WEBSEED_SCOUT_FAST_MS` (registry in the module docs): `u64`
-/// milliseconds after trim; parse failure/unset -> 400; a probe at or
-/// under it is attached the moment it completes, the other alive entries
-/// wait for the end of the probing; clamped to [1, 10000].
+/// `BH_WEBSEED_SCOUT_FIRST` (registry in the module docs): exactly `"0"`
+/// = off — the first `BH_WEBSEED_MAX` url-list entries are attached at
+/// once and only the rest is probed; anything else (including unset) = on
+/// — no entry is attached before it answered a probe (a mirror that is
+/// down, or does not answer in time, never takes a slot). Only read while
+/// probing is on ([`webseed_scout_enabled`]).
 ///
 /// Read timing: **construction** — evaluated at the webseed assembly
 /// point.
-pub fn webseed_scout_fast() -> std::time::Duration {
-    webseed_scout_fast_of_raw(std::env::var("BH_WEBSEED_SCOUT_FAST_MS").ok().as_deref())
+pub fn webseed_scout_first() -> bool {
+    webseed_scout_first_of_raw(std::env::var("BH_WEBSEED_SCOUT_FIRST").ok().as_deref())
 }
 
 /// Pure parse function for the above (decision-table tested).
-fn webseed_scout_fast_of_raw(raw: Option<&str>) -> std::time::Duration {
-    std::time::Duration::from_millis(
-        raw.and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(400)
-            .clamp(1, 10000),
-    )
+fn webseed_scout_first_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
 }
 
 /// `BH_BLOCK_ARENA` (registry in the module docs): after trim, exactly
@@ -1902,15 +1902,15 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_SCOUT_FIRST",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_WEBSEED_SCOUT_EXTRA",
         deprecated: None,
     },
     KnobSpec {
         name: "BH_WEBSEED_SCOUT_PROBES",
-        deprecated: None,
-    },
-    KnobSpec {
-        name: "BH_WEBSEED_SCOUT_FAST_MS",
         deprecated: None,
     },
     KnobSpec {
@@ -2316,8 +2316,8 @@ mod tests {
         assert_eq!(req_window_init_of_raw(Some("1024")), 256);
     }
 
-    /// Webseed scout parse tables: defaults, invalid input, trimming and
-    /// the clamps.
+    /// Webseed scout parse tables: defaults, invalid input, trimming,
+    /// the clamps, and the exact-"0" switch of probing first.
     #[test]
     fn webseed_scout_parse_tables() {
         assert_eq!(webseed_scout_extra_of_raw(None), 8, "unset = 8 extra slots");
@@ -2344,28 +2344,18 @@ mod tests {
             "clamped to 1024"
         );
 
-        assert_eq!(
-            webseed_scout_fast_of_raw(None),
-            std::time::Duration::from_millis(400)
+        // Exactly "0" turns probing first off; anything else keeps it on.
+        assert!(
+            !webseed_scout_first_of_raw(Some("0")),
+            "0 = the first entries at once"
         );
-        assert_eq!(
-            webseed_scout_fast_of_raw(Some("nope")),
-            std::time::Duration::from_millis(400)
+        assert!(
+            webseed_scout_first_of_raw(Some("0 ")),
+            "only the exact value counts"
         );
-        assert_eq!(
-            webseed_scout_fast_of_raw(Some(" 250 ")),
-            std::time::Duration::from_millis(250)
-        );
-        assert_eq!(
-            webseed_scout_fast_of_raw(Some("0")),
-            std::time::Duration::from_millis(1),
-            "floor 1ms"
-        );
-        assert_eq!(
-            webseed_scout_fast_of_raw(Some("999999")),
-            std::time::Duration::from_millis(10000),
-            "ceiling 10s"
-        );
+        assert!(webseed_scout_first_of_raw(Some("off")));
+        assert!(webseed_scout_first_of_raw(Some("")));
+        assert!(webseed_scout_first_of_raw(None), "unset = on");
     }
 
     /// `BH_REISSUE_CEIL_SECS` parse table: default/invalid -> 5 (the

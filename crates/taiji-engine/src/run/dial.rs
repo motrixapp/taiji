@@ -667,7 +667,7 @@ pub(super) fn handle_inbound_utp(
 
 /// BEP-19 webseed pseudo-peer assembly (called once before the `run()` main
 /// loop starts): `BH_WEBSEED` on ∧ `urls` non-empty → per URL (dedup,
-/// order-preserving, the first `BH_WEBSEED_MAX` attached at once) spawn a
+/// order-preserving) spawn a
 /// `tokio::io::duplex` pseudo-peer — the remote half is the wire responder
 /// ([`webseed::WebseedResponder`]: Request → HTTP Range fetch → Piece), the
 /// local half runs the outbound handshake + the full [`attach_peer`] chain
@@ -700,13 +700,16 @@ pub(super) fn handle_inbound_utp(
 /// to the file inside that folder (the BEP 19 directory form); every
 /// other shape is requested as given.
 ///
-/// The entries past the cap go to the scout ([`webseed::scout_webseeds`]):
-/// each is probed with one small range request, and the alive ones are
-/// handed to the main loop's [`promote_webseed`] arm — one with a short
-/// enough probe without waiting for the rest, the others shortest probe
-/// first once probing is over. The scout is a child of the engine token
-/// and never holds up the loop: the first `BH_WEBSEED_MAX` entries are
-/// attached before it starts.
+/// Which entries are attached here and which go to the scout is
+/// [`webseed::webseed_probe_plan`]: by default nothing is attached before
+/// it answered a probe ([`webseed::scout_webseeds`]: one small range
+/// request per entry — a mirror that is down, or does not answer in time,
+/// never takes a slot); every entry that answers is handed to the main
+/// loop's [`promote_webseed`] arm the moment its probe completes, the
+/// nearest first. `BH_WEBSEED_SCOUT=0` attaches the first `BH_WEBSEED_MAX`
+/// entries at once and probes nothing; `BH_WEBSEED_SCOUT_FIRST=0` attaches
+/// them at once and probes only the rest. The scout is a child of the
+/// engine token and never holds up the loop.
 pub(super) fn attach_webseeds(
     urls: &[String],
     name: Option<&str>,
@@ -726,8 +729,8 @@ pub(super) fn attach_webseeds(
     // Dedup, order preserved.
     let mut seen = std::collections::HashSet::new();
     let urls: Vec<&String> = urls.iter().filter(|u| seen.insert(u.as_str())).collect();
-    let cap = webseed::webseed_max_urls().min(urls.len());
-    for (index, url) in urls.iter().enumerate().take(cap) {
+    let plan = webseed::webseed_probe_plan(urls.len(), webseed::webseed_max_urls());
+    for (index, url) in urls.iter().enumerate().take(plan.blind) {
         attach_webseed(
             WebseedAttach {
                 index,
@@ -740,20 +743,19 @@ pub(super) fn attach_webseeds(
             token,
         );
     }
-    let to_probe = webseed::webseed_scout_count(urls.len(), cap);
     // The probe is one range at the start of the file: nothing to ask for
     // from an empty one.
     let content_len: u64 = state.faces[fi].piece_bytes.iter().sum();
-    if to_probe == 0 || content_len == 0 {
+    if plan.probed == 0 || content_len == 0 {
         return;
     }
     let append = webseed::webseed_name_append();
-    let candidates: Vec<(usize, String, String)> = urls[cap..cap + to_probe]
+    let candidates: Vec<(usize, String, String)> = urls[plan.blind..plan.blind + plan.probed]
         .iter()
         .enumerate()
         .map(|(k, url)| {
             (
-                cap + k,
+                plan.blind + k,
                 (*url).clone(),
                 webseed::webseed_fetch_url(url, name, append),
             )
@@ -768,17 +770,13 @@ pub(super) fn attach_webseeds(
         }
     };
     let ceiling = webseed_ceiling();
-    let fast = taiji_io::knobs::webseed_scout_fast();
     info!(target: "taiji::core::engine::webseed",
-        candidates = candidates.len(), ceiling, fast_ms = fast.as_millis() as u64,
-        "webseed scout started");
+        candidates = candidates.len(), ceiling, "webseed scout started");
     let wire_token = token.child_token();
     tokio::spawn(async move {
         let summary = tokio::select! {
             _ = wire_token.cancelled() => None,
-            r = webseed::scout_webseeds(fetch, candidates, content_len, fast, scouted_tx) => {
-                Some(r)
-            }
+            r = webseed::scout_webseeds(fetch, candidates, content_len, scouted_tx) => Some(r),
         };
         if let Some(s) = summary {
             info!(target: "taiji::core::engine::webseed",

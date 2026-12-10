@@ -109,11 +109,11 @@ use taiji_bt::peer_wire::Reserved;
 /// fixtures/engine attach surface: 64 KiB ≈ 4 16 KiB block frames, so the
 /// write-side backpressure granularity is block-level).
 pub(super) const WEBSEED_DUPLEX_BUF: usize = 64 * 1024;
-/// Default cap on the webseeds the engine face attaches up front (the
-/// entries past it go to the scout, [`scout_webseeds`]; `BH_WEBSEED_MAX`
-/// overrides). 8 is a conservative local choice — aria2/libtorrent have no
-/// such cap and use the whole url-list — protecting the connection table
-/// from very long url-lists (each webseed occupies a peer slot).
+/// Default cap on the webseeds attached without a probe, and the base of
+/// the probe limit ([`webseed_probe_plan`]; `BH_WEBSEED_MAX` overrides).
+/// 8 is a conservative local choice — aria2/libtorrent have no such cap
+/// and use the whole url-list — protecting the connection table from very
+/// long url-lists (each webseed occupies a peer slot).
 pub(super) const WEBSEED_DEFAULT_MAX: usize = 8;
 /// Piece prefetch cache byte cap (32 MiB ≈ 8 4 MiB or 128 256 KiB pieces).
 /// Magnitude anchors: aria2 webseed Segments have no explicit cap (fetched
@@ -211,14 +211,63 @@ pub(crate) fn webseed_loopback_ip(index: usize) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::from(0x7f00_0000 | n)
 }
 
-/// How many url-list entries beyond the attached `cap` are probed
-/// (`BH_WEBSEED_SCOUT`, `BH_WEBSEED_SCOUT_PROBES`): 0 = none.
-pub(super) fn webseed_scout_count(total: usize, cap: usize) -> usize {
-    let beyond = total.saturating_sub(cap);
-    if !taiji_io::knobs::webseed_scout_enabled() {
-        return 0;
+/// Which url-list entries are attached without asking and which are
+/// probed first ([`scout_webseeds`]), decided by the knobs:
+///
+/// | probing | first | attached at once | probed                   |
+/// |---------|-------|------------------|--------------------------|
+/// | off     | —     | the first `cap`  | none                     |
+/// | on      | off   | the first `cap`  | the next `probes`        |
+/// | on      | on    | none             | the first `cap + probes` |
+///
+/// `BH_WEBSEED_SCOUT=0` turns probing off; `BH_WEBSEED_SCOUT_FIRST=0`
+/// keeps the first `BH_WEBSEED_MAX` entries attached at once and probes
+/// only the rest. With probing first a probe limit of zero would attach
+/// nothing, so it falls back to the first `cap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbePlan {
+    /// Entries attached without a probe, in list order.
+    pub(crate) blind: usize,
+    /// Entries probed after them, in list order.
+    pub(crate) probed: usize,
+}
+
+/// The plan for a deduplicated url-list of `total` entries under a cap
+/// of `cap` (the knobs are read here).
+pub(super) fn webseed_probe_plan(total: usize, cap: usize) -> ProbePlan {
+    probe_plan_of(
+        total,
+        cap,
+        taiji_io::knobs::webseed_scout_enabled(),
+        taiji_io::knobs::webseed_scout_first(),
+        taiji_io::knobs::webseed_scout_probes(),
+    )
+}
+
+/// The pure decision surface of [`webseed_probe_plan`] (decision-table
+/// tested).
+pub(crate) fn probe_plan_of(
+    total: usize,
+    cap: usize,
+    probing: bool,
+    first: bool,
+    probes: usize,
+) -> ProbePlan {
+    let blind = cap.min(total);
+    if !probing || (first && probes == 0) {
+        return ProbePlan { blind, probed: 0 };
     }
-    beyond.min(taiji_io::knobs::webseed_scout_probes())
+    if first {
+        ProbePlan {
+            blind: 0,
+            probed: total.min(cap.saturating_add(probes)),
+        }
+    } else {
+        ProbePlan {
+            blind,
+            probed: total.saturating_sub(blind).min(probes),
+        }
+    }
 }
 
 /// One url-list entry the scout found alive, with the time its probe took.
@@ -232,45 +281,6 @@ pub(crate) struct ScoutedWebseed {
     /// How long the probe range took (connect, TLS, the first bytes): the
     /// ranking key — shorter is nearer.
     pub(crate) probe: std::time::Duration,
-}
-
-/// Which probed entries are handed over when, decided one probe at a
-/// time: an alive entry whose probe is at or under `fast` is handed over
-/// the moment it completes; the other alive entries wait for the end of
-/// the probing and are then handed over shortest probe first. The main
-/// loop attaches what fits under the ceiling and keeps the rest for
-/// webseeds that leave ([`scout_slot`]).
-pub(crate) struct ScoutSelect {
-    /// A probe at or under this is handed over without waiting.
-    fast: std::time::Duration,
-    /// Alive entries waiting for the end of the probing, shortest probe
-    /// first.
-    held: Vec<ScoutedWebseed>,
-}
-
-impl ScoutSelect {
-    fn new(fast: std::time::Duration) -> Self {
-        Self {
-            fast,
-            held: Vec::new(),
-        }
-    }
-
-    /// Feed one alive entry: it comes back when it is to be handed over
-    /// now; `None` when it waits for the end of the probing.
-    fn healthy(&mut self, scouted: ScoutedWebseed) -> Option<ScoutedWebseed> {
-        if scouted.probe <= self.fast {
-            return Some(scouted);
-        }
-        let at = self.held.partition_point(|h| h.probe <= scouted.probe);
-        self.held.insert(at, scouted);
-        None
-    }
-
-    /// Probing is over: the waiting entries, shortest probe first.
-    fn finish(self) -> Vec<ScoutedWebseed> {
-        self.held
-    }
 }
 
 /// Probed entries kept for webseeds that leave (beyond this the scout's
@@ -308,7 +318,7 @@ pub(crate) fn scout_backfill(live: usize, ceiling: usize, spares: usize) -> usiz
     ceiling.saturating_sub(live).min(spares)
 }
 
-/// How long the scout waits for probes before it ranks what it has.
+/// How long the scout waits for the last probe before it gives up on it.
 const SCOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 /// Probes in flight at once (a handful of TLS handshakes at a time; a mirror
 /// sees one small request).
@@ -329,15 +339,15 @@ pub(crate) struct ScoutSummary {
 }
 
 /// Probe `candidates` (list order; position in the deduplicated url-list,
-/// the entry, its fetch URL) and hand the alive ones to `attach`
-/// ([`ScoutSelect`] decides when). A probe is one range at the start of
-/// the `content_len`-byte file through `fetch`; the entry is alive when
+/// the entry, its fetch URL) and hand every entry that answers to
+/// `attach` the moment its probe completes — the nearest first, none
+/// waiting for the rest. A probe is one range at the start of the
+/// `content_len`-byte file through `fetch`; the entry is alive when
 /// exactly that many bytes come back within the probe timeout.
 pub(crate) async fn scout_webseeds(
     fetch: Arc<dyn RangeFetch>,
     candidates: Vec<(usize, String, String)>,
     content_len: u64,
-    fast: std::time::Duration,
     attach: mpsc::Sender<ScoutedWebseed>,
 ) -> ScoutSummary {
     let probe_len = SCOUT_PROBE_BYTES.min(content_len);
@@ -380,7 +390,6 @@ pub(crate) async fn scout_webseeds(
     }
     drop(results_tx);
     let deadline = tokio::time::Instant::now() + SCOUT_BUDGET;
-    let mut select = ScoutSelect::new(fast);
     let mut summary = ScoutSummary {
         probed: 0,
         alive: 0,
@@ -396,21 +405,13 @@ pub(crate) async fn scout_webseeds(
         summary.probed += 1;
         if let Ok(scouted) = result {
             summary.alive += 1;
-            let handed_now = select.healthy(scouted);
-            if let Some(now) = handed_now
-                && attach.send(now).await.is_err()
-            {
+            if attach.send(scouted).await.is_err() {
                 return summary;
             }
         }
     }
     drop(results_rx);
     probes.abort_all();
-    for held in select.finish() {
-        if attach.send(held).await.is_err() {
-            break;
-        }
-    }
     summary
 }
 
@@ -1335,44 +1336,60 @@ mod tests {
         }
     }
 
-    /// Scout selection table: a probe at or under the fast line is handed
-    /// over at once; a longer alive one waits and comes out at the end,
-    /// shortest probe first; every alive entry is handed over.
+    /// Probe plan table: probing off; probing on with the first entries
+    /// attached at once; probing first — nothing is attached before it
+    /// answered and the probe limit covers the cap's worth too; a zero
+    /// probe limit under probing first falls back to the first entries.
     #[test]
-    fn scout_select_decision_table() {
-        let entry = |index: usize, ms: u64| ScoutedWebseed {
-            index,
-            entry: format!("https://m{index}/"),
-            probe: Duration::from_millis(ms),
-        };
-        let mut select = ScoutSelect::new(Duration::from_millis(400));
-        assert!(
-            select.healthy(entry(0, 900)).is_none(),
-            "an alive entry over the fast line waits"
+    fn probe_plan_decision_table() {
+        let plan = |blind: usize, probed: usize| ProbePlan { blind, probed };
+        assert_eq!(
+            probe_plan_of(17, 8, false, true, 64),
+            plan(8, 0),
+            "probing off: the first entries, nothing probed"
         );
         assert_eq!(
-            select.healthy(entry(1, 100)).map(|s| s.index),
-            Some(1),
-            "a probe at or under the fast line is handed over at once"
+            probe_plan_of(17, 8, true, false, 64),
+            plan(8, 9),
+            "the first entries at once, the rest probed"
         );
         assert_eq!(
-            select.healthy(entry(2, 400)).map(|s| s.index),
-            Some(2),
-            "the fast line itself is at it"
+            probe_plan_of(458, 8, true, false, 64),
+            plan(8, 64),
+            "no more than the probe limit"
         );
-        assert!(select.healthy(entry(3, 700)).is_none());
-        assert!(select.healthy(entry(4, 1500)).is_none());
-        let got: Vec<usize> = select.finish().into_iter().map(|s| s.index).collect();
         assert_eq!(
-            got,
-            vec![3, 0, 4],
-            "the waiting entries, shortest probe first"
+            probe_plan_of(3, 8, true, false, 64),
+            plan(3, 0),
+            "nothing past the cap"
         );
-
-        // A fast line of zero holds everything until the end.
-        let mut select = ScoutSelect::new(Duration::ZERO);
-        assert!(select.healthy(entry(9, 5)).is_none());
-        assert_eq!(select.finish().len(), 1);
+        assert_eq!(
+            probe_plan_of(17, 8, true, true, 64),
+            plan(0, 17),
+            "probing first: every entry is probed"
+        );
+        assert_eq!(
+            probe_plan_of(458, 8, true, true, 64),
+            plan(0, 72),
+            "probing first: the limit is the cap's worth more"
+        );
+        assert_eq!(
+            probe_plan_of(3, 8, true, true, 64),
+            plan(0, 3),
+            "a short list is probed whole"
+        );
+        assert_eq!(
+            probe_plan_of(17, 8, true, true, 0),
+            plan(8, 0),
+            "a zero probe limit attaches the first entries"
+        );
+        assert_eq!(
+            probe_plan_of(0, 8, true, true, 64),
+            plan(0, 0),
+            "an empty list"
+        );
+        // The knobs at their defaults: probing first.
+        assert_eq!(webseed_probe_plan(17, 8), plan(0, 17));
     }
 
     /// Slot table: under the ceiling a probed entry is attached at once;
@@ -1402,20 +1419,6 @@ mod tests {
         assert_eq!(scout_backfill(10, 16, 9), 6, "more spares than room");
         assert_eq!(scout_backfill(16, 16, 9), 0, "no room");
         assert_eq!(scout_backfill(20, 16, 9), 0, "over the ceiling");
-    }
-
-    /// Probe-count table (knobs at their defaults): the entries past the
-    /// cap, up to the probe limit.
-    #[test]
-    fn webseed_scout_count_decision_table() {
-        assert_eq!(webseed_scout_count(8, 8), 0, "nothing past the cap");
-        assert_eq!(webseed_scout_count(17, 8), 9);
-        assert_eq!(
-            webseed_scout_count(458, 8),
-            taiji_io::knobs::webseed_scout_probes(),
-            "a long url-list stops at the probe limit"
-        );
-        assert_eq!(webseed_scout_count(0, 0), 0);
     }
 
     /// A fetch for the scout tests: the delay is the second-to-last path
@@ -1464,11 +1467,11 @@ mod tests {
             .flatten()
     }
 
-    /// A probe at or under the fast line is handed over the moment it
-    /// completes — while slower probes are still running — and an alive
-    /// entry over the line waits for the end of the probing.
+    /// Every alive entry is handed over the moment its probe completes —
+    /// the nearest first, and while slower probes are still running; a
+    /// dead entry is never handed over.
     #[tokio::test]
-    async fn scout_hands_over_fast_entries_as_they_complete() {
+    async fn scout_hands_each_alive_entry_over_as_its_probe_completes() {
         let candidates = vec![
             (
                 8,
@@ -1496,28 +1499,25 @@ mod tests {
             Arc::new(ProbeFetch),
             candidates,
             64 * 1024,
-            Duration::from_millis(400),
             attach,
         ));
-        // Both fast probes, in the order they completed: long before the
-        // 1500ms one is done.
+        // The 100ms probe, long before the 1500ms one is done.
         let first = handed_within(&mut handed, 700)
             .await
             .unwrap_or_else(|| panic!("nothing handed over while a probe is still running"));
         assert_eq!(first.index, 11, "the shortest probe comes first");
         let second = handed_within(&mut handed, 400)
             .await
-            .unwrap_or_else(|| panic!("the second fast probe was held back"));
+            .unwrap_or_else(|| panic!("the second probe's entry was held back"));
         assert_eq!(second.index, 9);
-        // The 1500ms entry is alive but not fast: it is not handed over
-        // before the probing is over.
+        // Nothing else has completed: the 1500ms probe is still running.
         assert!(
             handed_within(&mut handed, 500).await.is_none(),
-            "an entry over the fast line was handed over early"
+            "an entry was handed over before its probe completed"
         );
         let third = handed_within(&mut handed, 2000)
             .await
-            .unwrap_or_else(|| panic!("the waiting entry never came"));
+            .unwrap_or_else(|| panic!("the slowest entry never came"));
         assert_eq!(third.index, 10);
         let summary = scout.await.unwrap_or_else(|e| panic!("scout: {e}"));
         assert_eq!((summary.probed, summary.alive), (4, 3));
@@ -1525,48 +1525,6 @@ mod tests {
             handed.try_recv().is_err(),
             "the dead entry is never handed over"
         );
-    }
-
-    /// With no probe under the fast line nothing is handed over until the
-    /// probing is over; then every alive entry is, shortest probe first.
-    #[tokio::test]
-    async fn scout_hands_the_waiting_entries_over_at_the_end() {
-        let candidates = vec![
-            (
-                8,
-                "https://ok.a/".to_string(),
-                "https://ok.a/400/f".to_string(),
-            ),
-            (
-                9,
-                "https://ok.b/".to_string(),
-                "https://ok.b/300/f".to_string(),
-            ),
-            (
-                10,
-                "https://ok.c/".to_string(),
-                "https://ok.c/900/f".to_string(),
-            ),
-        ];
-        let (attach, mut handed) = mpsc::channel(16);
-        let scout = tokio::spawn(scout_webseeds(
-            Arc::new(ProbeFetch),
-            candidates,
-            64 * 1024,
-            Duration::from_millis(50),
-            attach,
-        ));
-        assert!(
-            handed_within(&mut handed, 300).await.is_none(),
-            "an entry was handed over before the probing was over"
-        );
-        let summary = scout.await.unwrap_or_else(|e| panic!("scout: {e}"));
-        assert_eq!((summary.probed, summary.alive), (3, 3));
-        let mut got = Vec::new();
-        while let Some(s) = handed.recv().await {
-            got.push(s.index);
-        }
-        assert_eq!(got, vec![9, 8, 10], "shortest probe first");
     }
 
     /// More candidates than probe slots: every probe still runs and every
@@ -1595,13 +1553,7 @@ mod tests {
         };
         let summary = tokio::time::timeout(
             Duration::from_secs(10),
-            scout_webseeds(
-                Arc::new(ProbeFetch),
-                candidates,
-                64 * 1024,
-                Duration::from_millis(400),
-                attach,
-            ),
+            scout_webseeds(Arc::new(ProbeFetch), candidates, 64 * 1024, attach),
         )
         .await
         .unwrap_or_else(|_| panic!("the scout did not finish"));
@@ -1640,14 +1592,7 @@ mod tests {
             ),
         ];
         let (attach, mut handed) = mpsc::channel(16);
-        let summary = scout_webseeds(
-            Arc::new(ProbeFetch),
-            candidates,
-            4096,
-            Duration::from_millis(400),
-            attach,
-        )
-        .await;
+        let summary = scout_webseeds(Arc::new(ProbeFetch), candidates, 4096, attach).await;
         assert_eq!((summary.probed, summary.alive), (3, 1));
         let mut got = Vec::new();
         while let Some(s) = handed.recv().await {

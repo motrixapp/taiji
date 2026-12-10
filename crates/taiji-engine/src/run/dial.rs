@@ -476,6 +476,7 @@ pub(super) fn handle_inbound_tcp(
                     // BEP-6 fast negotiation mirror (the outbound Reject
                     // gate; attach_peer note).
                     handshake.reserved.supports_fast(),
+                    None,
                 )
                 .await;
             }
@@ -653,6 +654,7 @@ pub(super) fn handle_inbound_utp(
                     // BEP-6 fast negotiation mirror (the outbound Reject
                     // gate; attach_peer note).
                     handshake.reserved.supports_fast(),
+                    None,
                 )
                 .await;
             }
@@ -967,7 +969,26 @@ fn attach_webseed(
         peer_addr = %addr, origin = %origin,
         "webseed pseudo-peer attached (duplex wire responder)");
     // Responder (the remote half speaks wire; a child of the engine token).
-    let wire = webseed::WebseedResponder::new(fetch, fetch_url, info_hash, peer_id, goffs, lens);
+    let run_bytes = taiji_io::knobs::webseed_run_bytes();
+    // What the engine asks this mirror for at once (None = piece by
+    // piece), and the request window holding four of those groups.
+    let request_group = webseed::request_group(
+        run_bytes,
+        lens.first().copied().unwrap_or(0),
+        u64::from(taiji_store::merkle::BLOCK_SIZE),
+    );
+    let request_window = request_group.map(|g| g.window);
+    let wire = webseed::WebseedResponder::new(
+        fetch, fetch_url, info_hash, peer_id, goffs, lens, run_bytes,
+    );
+    // A mirror that gives up on a piece reports it, and the engine asks
+    // elsewhere at once. Off with the run requests: a piece is then left
+    // in flight until the reissue window runs out, as before.
+    let wire = if run_bytes > 0 {
+        wire.reporting_failures_to(avail_tx.clone(), cuid)
+    } else {
+        wire
+    };
     let wire_token = token.child_token();
     tokio::spawn(wire.run(remote, wire_token));
     // Local half: outbound handshake (info_hash check) → the full
@@ -1036,6 +1057,7 @@ fn attach_webseed(
                     // fast bit, webseed.rs webseed_reserved — its HaveAll
                     // output requires fast to be advertised).
                     theirs.reserved.supports_fast(),
+                    request_window,
                 )
                 .await;
             }

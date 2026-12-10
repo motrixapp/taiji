@@ -53,7 +53,7 @@ use crate::dispatch::{
     dispatch_face_selected_with_stream, drive_recovery, handle_recovery_reply_and_drive,
     note_peer_bitfield, note_peer_have, note_peer_have_all, note_peer_have_none,
     note_recovery_evidence, on_block_arrived, policy_priority_mask, priority_mask,
-    remove_peer_avail, selection_mask,
+    release_failed_piece, release_left_mirror, remove_peer_avail, selection_mask,
 };
 use crate::faces::{
     FaceState, PeerRegistration, attach_seeding_sources, on_piece_verified, on_piece_written,
@@ -1251,6 +1251,11 @@ pub(super) fn flush_dispatch_debt(state: &mut EngineLoop) {
     state.dispatch_debt_since = None;
     state.dispatch_debt_settles.clear();
     let debt = std::mem::take(&mut state.dispatch_debt);
+    // Faces whose round queued a whole group to a url-list mirror and
+    // have room for the next one (`dispatch::group_refill`) settle again
+    // at once, so the mirror's request window fills within milliseconds
+    // instead of with its first block.
+    let mut refill = Vec::new();
     for fi in debt {
         let plan = state.stream_plan();
         if let Some(face) = state.faces.get_mut(fi) {
@@ -1262,6 +1267,9 @@ pub(super) fn flush_dispatch_debt(state: &mut EngineLoop) {
                 plan.as_ref(),
                 state.piece_priority.as_deref(),
             );
+            if std::mem::take(&mut face.dispatch_refill) {
+                refill.push(fi);
+            }
             // 若该 face 存在待恢复的 v2 piece-layer，随可用性/事件唤醒即时驱动，
             // 避免首个 recovery 批次空等 2 秒常规 ticker。
             if let Some(book) = state.recovery.get_mut(fi)
@@ -1277,6 +1285,9 @@ pub(super) fn flush_dispatch_debt(state: &mut EngineLoop) {
             }
         }
     }
+    for fi in refill {
+        state.note_dispatch_debt(fi);
+    }
 }
 
 /// Peer availability event arm body: immediate advertisement bookkeeping +
@@ -1289,10 +1300,25 @@ pub(super) fn handle_peer_avail(
     state: &mut EngineLoop,
 ) -> ControlFlow<(), ()> {
     let (fi, ev) = ev;
+    // Only a url-list mirror raises a piece failure (the event has no
+    // wire form): read the mirror table before the face is borrowed.
+    let from_mirror = match &ev {
+        AvailEvent::PieceFailed { peer, .. } => state.is_webseed(*peer),
+        _ => false,
+    };
     let Some(face) = state.faces.get_mut(fi) else {
         return ControlFlow::Break(());
     };
     match ev {
+        AvailEvent::PieceFailed { peer, index } => {
+            // The mirror gave up on the piece: what it still owes goes
+            // back to the pool at once
+            // ([`crate::dispatch::release_failed_piece`]) and the round
+            // below asks for it elsewhere.
+            if from_mirror && let Some(peer_i) = face.peer_cuids.iter().position(|c| *c == peer) {
+                release_failed_piece(face, peer_i, u64::from(index));
+            }
+        }
         AvailEvent::Have { peer, index } => {
             note_peer_have(face, peer, u64::from(index));
             // Re-advertisement = the peer is reachable again and claims
@@ -1409,6 +1435,25 @@ pub(super) fn handle_peer_avail(
     ControlFlow::Continue(())
 }
 
+/// The request group the webseed `cuid` registers with on face `fi`
+/// ([`crate::webseed::request_group`]): None for any other peer, and for
+/// a mirror whose pieces are fetched one per request.
+fn webseed_request_group(
+    state: &EngineLoop,
+    fi: usize,
+    cuid: u64,
+) -> Option<crate::webseed::RequestGroup> {
+    if !state.is_webseed(cuid) {
+        return None;
+    }
+    let piece_len = state.faces.get(fi)?.piece_bytes.first().copied()?;
+    crate::webseed::request_group(
+        taiji_io::knobs::webseed_run_bytes(),
+        piece_len,
+        u64::from(merkle::BLOCK_SIZE),
+    )
+}
+
 /// Connection-registration event arm body: bitfield possession after the
 /// handshake (BEP3) + the seeding-state registration branches (BEP21
 /// catch-up / super-seed bootstrap) + all bookkeeping registration +
@@ -1421,6 +1466,8 @@ pub(super) fn handle_peer_registered(
 ) -> ControlFlow<(), ()> {
     debug!(target: "taiji::core::engine", face = reg.face, cuid = reg.cuid,
         ip = %reg.meta.ip, "peer registered");
+    // A url-list mirror is asked for whole groups of adjacent pieces.
+    let request_group = webseed_request_group(state, reg.face, reg.cuid);
     let Some(face) = state.faces.get_mut(reg.face) else {
         return ControlFlow::Break(());
     };
@@ -1475,10 +1522,9 @@ pub(super) fn handle_peer_registered(
     let reg_inbound = reg.meta.inbound;
     let reg_crypto = reg.meta.crypto;
     let reg_now = face.clock.now();
-    face.peer_state.insert(
-        cuid,
-        crate::faces::PeerState::registered(cuid, reg_addr.ip(), reg.meta, reg_now),
-    );
+    let mut row = crate::faces::PeerState::registered(cuid, reg_addr.ip(), reg.meta, reg_now);
+    row.request_group = request_group;
+    face.peer_state.insert(cuid, row);
     // PEX fresh-candidate registration (outbound connections only;
     // inbound is excluded by the bookkeeping function).
     if pex_enabled {
@@ -1547,6 +1593,11 @@ pub(super) fn handle_peer_left(
     if let Some(m) = metrics {
         m.note_peer_leave(kind);
     }
+    // A url-list mirror takes what it still owes back with it, now rather
+    // than after the reissue window (nothing can answer those requests
+    // any more). Read before the face borrow: the mirror table is the
+    // loop's.
+    let mirror = state.is_webseed(cuid) && taiji_io::knobs::webseed_run_bytes() > 0;
     // Peer left: subtract its bitfield's contribution to the rarity counts
     // (the wiring item; PieceStatMan.cc semantics — `remove_peer` =
     // subtract_bitfield).
@@ -1554,6 +1605,9 @@ pub(super) fn handle_peer_left(
         return ControlFlow::Break(());
     };
     if let Some(pos) = face.peer_cuids.iter().position(|c| *c == cuid) {
+        if mirror {
+            release_left_mirror(face, pos);
+        }
         face.peer_cuids.remove(pos);
         face.peers.remove(pos);
         // Inline ownership index fix: a blocks_sent row's owner is a

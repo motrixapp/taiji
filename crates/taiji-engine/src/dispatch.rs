@@ -245,6 +245,88 @@ pub(super) fn supply_cap(target_window: u64, in_flight: u64, channel_room: usize
     let depth = usize::try_from(target_window.saturating_sub(in_flight)).unwrap_or(usize::MAX);
     depth.min(channel_room)
 }
+
+/// The request group of the peer at `peer_i`
+/// ([`PeerState::request_group`]): Some for a url-list mirror the engine
+/// asks for whole groups of pieces, None for every other peer.
+pub(super) fn peer_request_group(
+    face: &FaceState,
+    peer_i: usize,
+) -> Option<crate::webseed::RequestGroup> {
+    face.peer_cuids
+        .get(peer_i)
+        .and_then(|c| face.peer_state.get(c))
+        .and_then(|ps| ps.request_group)
+}
+
+/// Where the next group of a mirror asked for whole groups starts: the
+/// piece after the last piece the mirror is still sending of the chain it
+/// has been appending (that chain is contiguous by construction), when
+/// that piece is free for the mirror — the piece the strategy picked is
+/// then left for a round without a chain. None when the mirror has no
+/// chain in flight or the chain is cut (done / claimed / out of range).
+pub(super) fn chain_start(
+    face: &FaceState,
+    my_cuid: Option<u64>,
+    done: &[bool],
+    claimed: &ClaimedSet,
+    peer_i: usize,
+) -> Option<u64> {
+    let ps = face.peer_state.get(&my_cuid?)?;
+    let front = ps
+        .extra_pieces
+        .iter()
+        .rev()
+        .find(|&&p| own_piece_continuable(face, p))
+        .copied()?;
+    next_adjacent_supply_piece(face, front, done, claimed, peer_i)
+}
+
+/// [`supply_cap`] for a mirror asked for whole groups
+/// ([`crate::webseed::RequestGroup`]): with nothing in flight the cap
+/// stands — the first group goes out at once, as far as the command
+/// channel takes it. With requests in flight only whole groups are
+/// added: a lone piece would be fetched as a request of its own, which
+/// is what the grouping is there to avoid, and the mirror keeps sending
+/// the group it is on meanwhile.
+pub(super) fn grouped_supply_cap(
+    cap: usize,
+    group: Option<crate::webseed::RequestGroup>,
+    in_flight: u64,
+) -> usize {
+    match group {
+        Some(g) if in_flight > 0 => {
+            let blocks = g.blocks as usize;
+            cap / blocks * blocks
+        }
+        _ => cap,
+    }
+}
+
+/// Whether a grouped mirror takes another group right after this round:
+/// its request window still has room for a whole group once this round's
+/// `issued` blocks are counted (`depth` = window minus in flight when the
+/// round began), and this round did not run out of pieces to ask for — it
+/// queued something, or no whole group fit the command channel (`room`
+/// below a group), so nothing could be queued at all. The caller settles
+/// another round at once then — the channel drains in the meantime — so a
+/// fresh mirror gets all its groups within milliseconds instead of with
+/// its first block. A round that had room for a group and still queued
+/// nothing asks for no follow-up.
+pub(super) fn group_refill(
+    room: usize,
+    depth: usize,
+    issued: usize,
+    group: Option<crate::webseed::RequestGroup>,
+) -> bool {
+    match group {
+        Some(g) => {
+            let blocks = g.blocks as usize;
+            depth.saturating_sub(issued) >= blocks && (issued > 0 || room < blocks)
+        }
+        None => false,
+    }
+}
 /// Reissue-window reading for a (piece, begin) coordinate (the single
 /// source of the adaptive-mirror consumption; shared by network-phase
 /// fresh/expired judgments): via the in-row owner
@@ -3662,6 +3744,8 @@ pub(super) fn dispatch_face_selected_with_stream(
     stream: Option<&StreamPlan>,
     prio: Option<&[i8]>,
 ) {
+    // Read after the round by the debt flush (`dispatch::group_refill`).
+    face.dispatch_refill = false;
     if face.completed {
         return;
     }
@@ -4307,11 +4391,10 @@ pub(super) fn dispatch_face_selected_with_stream(
         // are untouched. The single-block refetch arm (the top of this
         // function) bypasses this cap (the transfer-cancel's single 16KiB
         // refill takes priority, existing semantics).
-        let mut supply_cap = supply_cap(
-            face.peers[peer_i].target_request_window(),
-            face.peers[peer_i].in_flight(),
-            face.peers[peer_i].command_capacity(),
-        );
+        let peer_window = face.peers[peer_i].target_request_window();
+        let peer_in_flight = face.peers[peer_i].in_flight();
+        let peer_room = face.peers[peer_i].command_capacity();
+        let mut supply_cap = supply_cap(peer_window, peer_in_flight, peer_room);
 
         // The parole gate (the libtorrent `torrent.cpp` parole chain
         // port): a suspect peer (a participant in a hash-failed piece) —
@@ -4367,7 +4450,51 @@ pub(super) fn dispatch_face_selected_with_stream(
         // original pick when everything is claimed; peers never idle, and
         // duplicates in flight are still blocked by the candidates'
         // InFlight filter (no resend, semantics unchanged)).
-        let pick = if endgame_rf {
+        // The rarest_first spread face (the continuation arm / the
+        // selection below) is where pieces are supplied across piece
+        // bounds; streaming/sequential strategy faces and parole suspects
+        // stay single-piece (conservatively no cross-piece on the
+        // unambiguous-attribution face).
+        let supplies = strategy.name() == "rarest_first"
+            && multi_piece_supply_enabled()
+            && !my_cuid.is_some_and(|c| face.parole_peers.contains(&c));
+        // A url-list mirror is asked for whole groups of adjacent pieces
+        // (one HTTP range request each): with requests in flight its
+        // supply is cut down to whole groups ([`grouped_supply_cap`]) and
+        // the adjacent pieces are appended under neither cross-piece
+        // limit ([`supply_group_pieces`]) — the mirror's fixed request
+        // window is their one depth governor.
+        let mirror_group = supplies.then(|| peer_request_group(face, peer_i)).flatten();
+        // Endgame turns on by its ETA long before every piece is in
+        // flight, and its cursor hands out one piece at a time. A mirror
+        // asked for whole groups keeps to the spread face for as long as
+        // the strategy finds a piece nobody holds (`claimed`
+        // exclusivity), and takes a duplicate copy from the cursor only
+        // once there is none: a whole-file HTTP source has nothing to
+        // gain from second copies while first copies are left.
+        let unheld = match (endgame_rf, mirror_group) {
+            (true, Some(_)) => {
+                let avail = face
+                    .peer_cuids
+                    .get(peer_i)
+                    .and_then(|c| face.peer_avail.get(c));
+                avail
+                    .and_then(|avail| {
+                        strategy.select_piece(&SelectionCtx {
+                            advertised: Some(avail),
+                            done,
+                            stats: &face.stat_man,
+                            claimed,
+                            preferred: partial_preferred,
+                            stream: stream_ctx.as_ref(),
+                            priority: prio,
+                        })
+                    })
+                    .filter(|p| !claimed.contains(*p))
+            }
+            _ => None,
+        };
+        let pick = if endgame_rf && unheld.is_none() {
             // Cursor pick (the funnel fix; table semantics in the
             // endgame_pieces docs): the strategy object is consumed only
             // in the non-endgame spread round — the endgame selection face
@@ -4462,7 +4589,7 @@ pub(super) fn dispatch_face_selected_with_stream(
                 busy_admitted,
                 &copies_limit,
             )
-        } else if let Some(own) = continued {
+        } else if let Some(own) = unheld.or(continued) {
             Some(own)
         } else if my_cuid.is_some_and(|c| face.parole_peers.contains(&c)) {
             // The parole selection face: only unowned whole pieces (the
@@ -4500,21 +4627,27 @@ pub(super) fn dispatch_face_selected_with_stream(
                 })
             })
         };
+        // The cross-piece supply flag: the non-endgame rarest_first
+        // primary selection face (the continuation arm / spread round —
+        // spec option 1 "after the continuation arm / selection"), and in
+        // endgame a mirror whose group starts on a piece nobody holds.
+        // The endgame cursor face is untouched (option 3).
+        let multi_piece = supplies && (!endgame_rf || unheld.is_some());
+        let group = mirror_group.filter(|_| multi_piece);
+        // Such a mirror keeps to its chain: while it is still sending
+        // pieces it appended, the next group starts where the chain ends
+        // ([`chain_start`]) — the group and the chain then form one run of
+        // adjacent pieces, one request each, instead of a primary landing
+        // somewhere else and cutting both in two.
+        let pick = match group {
+            Some(_) => chain_start(face, my_cuid, done, claimed, peer_i).or(pick),
+            None => pick,
+        };
         let Some(piece_for_peer) = pick else {
             continue;
         };
-        // The cross-piece supply flag: enabled only on the non-endgame
-        // rarest_first primary selection face (the continuation arm /
-        // spread round — spec option 1 "after the continuation arm /
-        // selection"). The endgame cursor face is untouched (option 3);
-        // streaming/sequential strategy faces unchanged; parole suspects
-        // stay single-piece (conservatively no cross-piece on the
-        // unambiguous-attribution face — even when their primary came from
-        // the continuation arm).
-        let multi_piece = !endgame_rf
-            && strategy.name() == "rarest_first"
-            && multi_piece_supply_enabled()
-            && !my_cuid.is_some_and(|c| face.parole_peers.contains(&c));
+        supply_cap = grouped_supply_cap(supply_cap, group, peer_in_flight);
+        let cap_at_start = supply_cap;
         let mut ctx = PieceIssueCtx {
             fi,
             peer_i,
@@ -4545,9 +4678,25 @@ pub(super) fn dispatch_face_selected_with_stream(
         {
             face.peer_state_row(cuid).piece = Some(piece_for_peer);
         }
-        // Cross-piece supply append (the core face).
+        // Cross-piece supply append (the core face). A round that queues a
+        // group and leaves window room for another asks for the next round
+        // at once ([`group_refill`]).
         if multi_piece {
-            supply_adjacent_pieces(face, &mut ctx, piece_for_peer, done);
+            if group.is_some() {
+                supply_group_pieces(face, &mut ctx, piece_for_peer, done);
+            } else {
+                supply_adjacent_pieces(face, &mut ctx, piece_for_peer, done);
+            }
+        }
+        let depth =
+            usize::try_from(peer_window.saturating_sub(peer_in_flight)).unwrap_or(usize::MAX);
+        if group_refill(
+            peer_room,
+            depth,
+            cap_at_start.saturating_sub(supply_cap),
+            group,
+        ) {
+            face.dispatch_refill = true;
         }
     }
     // Put the scratch back (capacity resident — the next round clears and
@@ -5043,6 +5192,43 @@ pub(super) fn supply_adjacent_pieces_with(
     soft: bool,
     max_skip: u64,
 ) {
+    supply_adjacent_pieces_inner(face, ctx, primary, done, soft, max_skip, true);
+}
+
+/// [`supply_adjacent_pieces`] for a url-list mirror asked for whole
+/// groups ([`PeerState::request_group`]): the same append under neither
+/// cross-piece limit. What a mirror is asked for costs no peer upload
+/// service, so the rate gate has no cause; and one group of small pieces
+/// is already the checkout cap's worth of pieces, so the cap would hold
+/// the mirror to a group where its request window has room for four.
+pub(super) fn supply_group_pieces(
+    face: &mut FaceState,
+    ctx: &mut PieceIssueCtx<'_>,
+    primary: u64,
+    done: &[bool],
+) {
+    supply_adjacent_pieces_inner(
+        face,
+        ctx,
+        primary,
+        done,
+        checkout_soft_accounting(),
+        adjacent_skip_n(),
+        false,
+    );
+}
+
+/// The append arm behind the two entry points above; `gated` = the two
+/// cross-piece limits apply (the rate gate and the checkout cap).
+fn supply_adjacent_pieces_inner(
+    face: &mut FaceState,
+    ctx: &mut PieceIssueCtx<'_>,
+    primary: u64,
+    done: &[bool],
+    soft: bool,
+    max_skip: u64,
+    gated: bool,
+) {
     let Some(cuid) = ctx.my_cuid else {
         return;
     };
@@ -5103,7 +5289,7 @@ pub(super) fn supply_adjacent_pieces_with(
     } else {
         checkout_occupancy(false, continuable.len(), 0, 0)
     };
-    if checked_out >= cap {
+    if checked_out >= cap && gated {
         return;
     }
     let rate_bps = face
@@ -5114,7 +5300,7 @@ pub(super) fn supply_adjacent_pieces_with(
         .unwrap_or(0.0);
     let primary_len = face.piece_bytes.get(primary as usize).copied().unwrap_or(0);
     let budget = multi_piece_supply_budget(rate_bps as u64, primary_len);
-    if budget < 2 {
+    if budget < 2 && gated {
         return;
     }
     // 4. Adjacent append: the chain front = the last secondary (continuing
@@ -5133,7 +5319,7 @@ pub(super) fn supply_adjacent_pieces_with(
     let mut frontier = continuable.last().copied().unwrap_or(primary);
     let mut appended = 0u64;
     let mut skip_budget = max_skip;
-    while *ctx.supply_cap > 0 && checked_out < cap {
+    while *ctx.supply_cap > 0 && (checked_out < cap || !gated) {
         // With the budget exhausted (including the N=0 default-off), take
         // the old scan function bit-for-bit — zero soft-breakpoint
         // tolerance (a code-path-level guarantee of zero behavior
@@ -5171,6 +5357,96 @@ pub(super) fn supply_adjacent_pieces_with(
             budget, checked_out, appended,
             "multi-piece supply: adjacent pieces appended");
     }
+}
+
+/// A url-list mirror gave up on `piece`
+/// ([`taiji_bt::peer::AvailEvent::PieceFailed`], raised by the engine's
+/// own responder): nothing will answer the requests it still owes for the
+/// piece, so they go back to the pool at once instead of waiting out the
+/// reissue window — the in-flight marks of the blocks the mirror owes are
+/// cleared here and their slots in its request book are cancelled (the
+/// book's own timeout is far longer than any reissue window). Blocks that
+/// arrived or are settling are real data and stay; so do the marks of
+/// every other peer on the piece. Returns how many blocks went back.
+pub(super) fn release_failed_piece(face: &mut FaceState, peer_i: usize, piece: u64) -> usize {
+    let block = u64::from(merkle::BLOCK_SIZE);
+    let nbytes = face.piece_bytes.get(piece as usize).copied().unwrap_or(0);
+    let Some(id) = face
+        .addressing
+        .from_wire(u32::try_from(piece).unwrap_or(u32::MAX))
+    else {
+        return 0;
+    };
+    let owed: Vec<(u32, u32)> = face
+        .blocks_sent
+        .get_mut(&piece)
+        .map(|ledger| clear_owed(ledger, peer_i as u32))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|bi| {
+            let start = bi as u64 * block;
+            (start as u32, (nbytes - start).min(block).max(1) as u32)
+        })
+        .collect();
+    if face
+        .blocks_sent
+        .get(&piece)
+        .is_some_and(PieceSentLedger::all_clear)
+    {
+        face.blocks_sent.remove(&piece);
+    }
+    if let Some(peer) = face.peers.get(peer_i) {
+        for (begin, length) in &owed {
+            let _ = peer.command(taiji_bt::peer::PeerCommand::CancelPiece {
+                id,
+                begin: *begin,
+                length: *length,
+            });
+        }
+    }
+    owed.len()
+}
+
+/// A url-list mirror left: every block it still owed goes back to the
+/// pool with it ([`clear_owed`]; the leave arm calls this before the peer
+/// is dropped, so nothing needs cancelling). Nothing can answer those
+/// requests any more, and a peer that left is otherwise left to the
+/// reissue window — which would hold the pieces the mirror had just
+/// taken. Returns how many blocks went back.
+pub(super) fn release_left_mirror(face: &mut FaceState, peer_i: usize) -> usize {
+    let mut released = 0;
+    for ledger in face.blocks_sent.values_mut() {
+        released += clear_owed(ledger, peer_i as u32).len();
+    }
+    let emptied: Vec<u64> = face
+        .blocks_sent
+        .iter()
+        .filter(|(_, ledger)| ledger.all_clear())
+        .map(|(piece, _)| *piece)
+        .collect();
+    for piece in emptied {
+        face.blocks_sent.remove(&piece);
+    }
+    released
+}
+
+/// Clear the network-phase slots of the ledger that `owner` still owes
+/// (blocks that did not arrive), returning their block indexes.
+fn clear_owed(ledger: &mut PieceSentLedger, owner: u32) -> Vec<usize> {
+    let owed: Vec<usize> = ledger
+        .slots()
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| {
+            slot.owner == owner
+                && matches!(slot.state, BlockState::InFlight | BlockState::InFlightDup)
+        })
+        .map(|(bi, _)| bi)
+        .collect();
+    for &bi in &owed {
+        ledger.clear_slot((bi * merkle::BLOCK_SIZE as usize) as u32);
+    }
+    owed
 }
 
 /// Cancel in-flight on piece verify (cancel-on-verified): the moment a
@@ -5230,6 +5506,13 @@ pub(super) fn cancel_piece_requests_on_verify(
         let Some(pos) = face.peer_cuids.iter().position(|&c| c == cuid) else {
             continue;
         };
+        // A mirror asked for whole groups answers a piece in one go: a
+        // Cancel would stop nothing there (its fetch runs on whatever was
+        // asked for when the piece's turn came) and would sit in the
+        // mirror's command channel exactly when the next group is due.
+        if peer_request_group(face, pos).is_some() {
+            continue;
+        }
         if face.peers[pos]
             .command(taiji_bt::peer::PeerCommand::CancelPiece { id, begin, length })
             .is_ok()

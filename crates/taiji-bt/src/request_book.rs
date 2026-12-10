@@ -430,6 +430,14 @@ pub struct RequestBook {
     /// configurable via `PeerConfig::max_out_request_queue`; shared by
     /// both modes.
     max_window: usize,
+    /// Requests the book takes beyond its window before refusing one
+    /// (0 = none, the BitTorrent rule: a full window refuses). A peer
+    /// whose window is fixed where the engine's supply meets the command
+    /// channel takes the channel's worth: the engine reads the in-flight
+    /// count a moment before the book registers the requests it has just
+    /// taken from the channel, and queues one more round in that moment.
+    /// Set by [`Self::with_accept_headroom`].
+    accept_headroom: usize,
     /// Window mode: defaults to [`WindowMode::from_env`];
     /// [`Self::with_window_mode`] pins it explicitly (deterministic-test
     /// surface).
@@ -512,6 +520,7 @@ impl RequestBook {
             // `m_slow_start(true)`, `peer_connection.cpp`); the rate EWMA
             // starts at zero; mirrors attach on demand.
             max_window: UB_MAX_OUTSTANDING_REQUEST,
+            accept_headroom: 0,
             mode: WindowMode::from_env(),
             rate: RateEwma::new(),
             slow_start: true,
@@ -562,6 +571,13 @@ impl RequestBook {
     /// in-file tests pinning `false`.
     pub fn with_window_hysteresis(mut self, hysteresis: bool) -> RequestBook {
         self.window_hysteresis = hysteresis;
+        self
+    }
+
+    /// Let the book take `headroom` requests beyond its window (see
+    /// [`Self::accept_headroom`]).
+    pub fn with_accept_headroom(mut self, headroom: usize) -> RequestBook {
+        self.accept_headroom = headroom;
         self
     }
 
@@ -859,8 +875,9 @@ impl RequestBook {
         self.window - self.outstanding().min(self.window)
     }
 
-    /// Register an outstanding slot; rejects on a full window or a
-    /// duplicate slot (duplicate dispatch is a caller bug). The entry
+    /// Register an outstanding slot; rejects on a full window (plus
+    /// [`Self::accept_headroom`], where set) or a duplicate slot
+    /// (duplicate dispatch is a caller bug). The entry
     /// refreshes the BDP target window first: supply itself is a
     /// rate-settlement driver (a continuously supplied but
     /// non-delivering slow peer still converges the reading toward its
@@ -873,7 +890,7 @@ impl RequestBook {
         now: Instant,
     ) -> Result<(), DispatchError> {
         self.refresh_window(now);
-        if self.outstanding() >= self.window {
+        if self.outstanding() >= self.window + self.accept_headroom {
             return Err(DispatchError::WindowFull {
                 window: self.window,
                 outstanding: self.outstanding(),
@@ -1315,6 +1332,45 @@ mod tests {
                 outstanding: 16
             })
         ));
+    }
+
+    /// Accept headroom ([`RequestBook::with_accept_headroom`]): the book
+    /// takes requests up to the window plus the headroom and refuses the
+    /// next; without it the window itself is the gate.
+    #[test]
+    fn accept_headroom_takes_requests_past_the_window() {
+        let now = t0();
+        let mut plain = RequestBook::new(DEFAULT_REQUEST_TIMEOUT)
+            .with_initial_window(8)
+            .with_window_floor(8);
+        let mut roomy = RequestBook::new(DEFAULT_REQUEST_TIMEOUT)
+            .with_initial_window(8)
+            .with_window_floor(8)
+            .with_accept_headroom(4);
+        for i in 0..12u32 {
+            let begin = i * 16384;
+            let taken = roomy.dispatch(ID, begin, 16384, now).is_ok();
+            assert_eq!(taken, i < 12, "i={i}: 8 + 4");
+            if i < 8 {
+                assert!(plain.dispatch(ID, begin, 16384, now).is_ok(), "i={i}");
+            } else {
+                assert!(matches!(
+                    plain.dispatch(ID, begin, 16384, now),
+                    Err(DispatchError::WindowFull {
+                        window: 8,
+                        outstanding: 8
+                    })
+                ));
+            }
+        }
+        assert!(matches!(
+            roomy.dispatch(ID, 12 * 16384, 16384, now),
+            Err(DispatchError::WindowFull {
+                window: 8,
+                outstanding: 12
+            })
+        ));
+        assert_eq!(roomy.budget(), 0, "past the window there is no budget left");
     }
 
     /// Duplicate slot rejected (duplicate dispatch is a caller bug; the

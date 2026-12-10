@@ -72,6 +72,19 @@ pub struct PeerConfig {
     /// variables or 1s rate-window boundaries). Production assembly
     /// always passes None.
     pub window_bdp: Option<bool>,
+    /// A fixed request window, in blocks: the request book starts at
+    /// this depth and never goes below it (still never above
+    /// [`Self::max_out_request_queue`]). None = the usual window: slow
+    /// start from the initial depth, then the rate-driven target with
+    /// its floor. Production sets it for url-list mirrors only — the
+    /// engine asks those for whole groups of pieces, each group one
+    /// HTTP request on its own connection, and the window has to hold
+    /// several groups for several requests to run at once. The book also
+    /// takes a command channel's worth of requests past a fixed window
+    /// ([`crate::request_book::RequestBook::with_accept_headroom`]): the
+    /// engine reads the in-flight count a moment before the book
+    /// registers the requests it has just taken from the channel.
+    pub request_window: Option<usize>,
     /// Request-message batched-write injection (test surface): None =
     /// environment default (`BH_REQUEST_COALESCE=0` -> write one by one,
     /// otherwise batched — default on); Some pins the mode (deterministic
@@ -283,6 +296,7 @@ impl std::fmt::Debug for PeerConfig {
             .field("request_timeout", &self.request_timeout)
             .field("max_out_request_queue", &self.max_out_request_queue)
             .field("window_bdp", &self.window_bdp)
+            .field("request_window", &self.request_window)
             .field("request_coalesce", &self.request_coalesce)
             .field("read_buf_shrink", &self.read_buf_shrink)
             .field("flooding_interval", &self.flooding_interval)
@@ -335,6 +349,7 @@ impl PeerConfig {
             request_timeout: crate::request_book::DEFAULT_REQUEST_TIMEOUT,
             max_out_request_queue: crate::request_book::UB_MAX_OUTSTANDING_REQUEST,
             window_bdp: None,
+            request_window: None,
             request_coalesce: None,
             read_buf_shrink: None,
             flooding_interval: crate::request_book::FLOODING_CHECK_INTERVAL,
@@ -414,6 +429,14 @@ pub enum AvailEvent {
     /// unchoke, consistent with the existing round semantics).
     Interested {
         peer: u64,
+    },
+    /// A piece a url-list source gave up on: the source's "peer" is the
+    /// engine's own responder, which raises this itself (no wire form; a
+    /// remote peer never sends it). Nothing will answer the requests for
+    /// `index` held by `peer`.
+    PieceFailed {
+        peer: u64,
+        index: u32,
     },
 }
 

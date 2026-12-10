@@ -46,6 +46,14 @@
 //! (Range aligned to piece boundaries; aria2 cuts webseed Segments at
 //! piece boundaries the same way); later block requests slice the cached
 //! response.
+//! - Range requests per mirror (`BH_WEBSEED_RUN_BYTES`, 1 MiB; 0 = the
+//! piece-per-request form above): the responder takes a burst of requests
+//! in whole before it fetches, and pieces of the burst that lie next to
+//! each other share one range request ([`run_len`]) whose body is handed
+//! over piece by piece as it arrives — the engine sees a piece the moment
+//! its bytes are in. On a path with a long round trip every request waits
+//! for its first byte, so a larger request gets far more out of a
+//! connection.
 //! - wire index → global offset via `FaceConfig.piece_goffs` (the table is
 //! common to v1/v2/hybrid); a short last piece is expressed by the
 //! `piece_bytes` table (the final block request is truncated). Face choice
@@ -72,13 +80,26 @@
 //! exhausted retries count one failure; [`WEBSEED_FAIL_CLOSE`]
 //! consecutive piece failures → close the stream (a permanent exit: v1 has
 //! no re-entrancy — aria2 likewise abandons dead webseeds). Any success
-//! resets the consecutive counter.
+//! resets the consecutive counter. In a multi-piece request the retries
+//! cover the body up to its first complete piece; a body that stops after
+//! that is continued by a request for the rest, and what is still missing
+//! at the end is one failure, at the piece the body stopped on.
 //! - While a piece fails, its Requests go unanswered (the whole piece's
-//! pending table clears) — the engine's RequestBook timeout naturally
-//! re-dispatches to other sources; a re-dispatch to this source
-//! (retry-driven) spawns a new fetch. Duplicate delivery follows the
-//! existing RequestBook timeout-grace semantics (`on_piece` expired
-//! grace, request_book.rs).
+//! pending table clears). With run requests on the mirror reports the
+//! piece on the engine's peer-event stream
+//! ([`WebseedResponder::reporting_failures_to`],
+//! `AvailEvent::PieceFailed`) and the engine asks elsewhere at once
+//! (`dispatch::release_failed_piece`). A mirror the engine does not
+//! listen to leaves the piece to the engine's own timeout, which
+//! re-dispatches to other sources (a re-dispatch to this source spawns
+//! a new fetch — retry-driven). Duplicate delivery follows the existing
+//! RequestBook timeout-grace semantics (`on_piece` expired grace,
+//! request_book.rs).
+//! - What the engine asks a mirror for is its own side of the same
+//! measure ([`request_group`]): a mirror whose pieces are small enough
+//! gets a fixed request window of four groups and is asked for whole
+//! groups of adjacent pieces, so that the runs above are the rule and
+//! not what a burst happens to contain.
 //!
 //! In scope: the BT wire responder (`WebseedResponder`), the piece prefetch
 //! cache and failure semantics, the fetch seam ([`RangeFetch`]), and the
@@ -90,7 +111,7 @@
 //!
 //! Upstream anchor mapping: docs/design/engine.md
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -104,6 +125,16 @@ use taiji_bt::peer_wire::{HANDSHAKE_LEN, Handshake, MAX_FRAME_LEN, Message};
 use taiji_http::client::{ClientConfig, HttpClient};
 use taiji_segment::traits::RequestCtx;
 
+/// Pieces one range request covers at most (small pieces do not make one
+/// request unboundedly long; the byte cap is the `BH_WEBSEED_RUN_BYTES`
+/// knob, handed in at assembly).
+pub(crate) const WEBSEED_RUN_MAX_PIECES: u32 = 16;
+/// Chunks of a streamed body queued ahead of its consumer.
+const WEBSEED_BODY_CHANNEL: usize = 8;
+/// How long the responder lets a burst of requests arrive before it
+/// groups them, and how many such windows it waits at most.
+const BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(1);
+const BURST_ROUNDS: usize = 4;
 use taiji_bt::peer_wire::Reserved;
 /// Pseudo-peer duplex buffer (the same magnitude as the repo's peer test
 /// fixtures/engine attach surface: 64 KiB ≈ 4 16 KiB block frames, so the
@@ -459,15 +490,62 @@ pub(crate) async fn scout_webseeds_on(
 pub(crate) type RangeFetchFuture<'a> =
     Pin<Box<dyn std::future::Future<Output = Result<Bytes, String>> + Send + 'a>>;
 
+/// One step of a streamed range body ([`RangeFetch::fetch_range_streaming`]).
+pub(crate) enum BodyPart {
+    /// The next bytes of the range, in order.
+    Chunk(Bytes),
+    /// The whole range was handed over.
+    End,
+}
+
+/// The sending side of a streamed range body: chunks in order, then
+/// [`BodyPart::End`]; one `Err` ends the stream and nothing follows it. A
+/// send that fails means the receiver is gone.
+pub(crate) type BodyTx = mpsc::Sender<Result<BodyPart, String>>;
+
+/// The streamed form of [`RangeFetchFuture`]: completes once the body was
+/// handed over (or the receiver went away).
+pub(crate) type BodyStreamFuture<'a> = Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
 /// Per-URL Range fetch trait: `start..=end_inclusive` (end inclusive,
 /// matching the [`HttpClient::get_range`] semantics).
 pub(crate) trait RangeFetch: Send + Sync + 'static {
+    /// The whole range in one buffer (the probe of a url-list entry uses
+    /// this form).
     fn fetch_range<'a>(
         &'a self,
         url: &'a str,
         start: u64,
         end_inclusive: u64,
     ) -> RangeFetchFuture<'a>;
+
+    /// The same range as a body stream: the bytes are handed to `out` as
+    /// they come off the body, then [`BodyPart::End`]; a failure is one
+    /// `Err` and ends the stream. Nothing is handed over before the first
+    /// `hold` bytes are in, so a body that fails or ends short before that
+    /// point counts as one that delivered nothing ([`HttpRangeFetch`] then
+    /// retries it within the group). The default hands the whole range
+    /// over in one chunk, so nothing turns on `hold` there.
+    fn fetch_range_streaming<'a>(
+        &'a self,
+        url: &'a str,
+        start: u64,
+        end_inclusive: u64,
+        out: BodyTx,
+        _hold: usize,
+    ) -> BodyStreamFuture<'a> {
+        Box::pin(async move {
+            match self.fetch_range(url, start, end_inclusive).await {
+                Ok(data) => {
+                    let _ = out.send(Ok(BodyPart::Chunk(data))).await;
+                    let _ = out.send(Ok(BodyPart::End)).await;
+                }
+                Err(e) => {
+                    let _ = out.send(Err(e)).await;
+                }
+            }
+        })
+    }
 }
 
 /// Production fetch form: taiji-http [`HttpClient`] with a consumer-driven
@@ -511,6 +589,8 @@ impl HttpRangeFetch {
 }
 
 impl RangeFetch for HttpRangeFetch {
+    /// The whole range: the streamed form with nothing handed over before
+    /// the body is complete, collected into one buffer.
     fn fetch_range<'a>(
         &'a self,
         url: &'a str,
@@ -518,10 +598,44 @@ impl RangeFetch for HttpRangeFetch {
         end_inclusive: u64,
     ) -> RangeFetchFuture<'a> {
         Box::pin(async move {
+            let (tx, mut rx) = mpsc::channel(WEBSEED_BODY_CHANNEL);
+            // With `hold` out of reach the stream queues at most one chunk
+            // and the end marker: it never waits on this receiver.
+            let stream = self.fetch_range_streaming(url, start, end_inclusive, tx, usize::MAX);
+            tokio::pin!(stream);
+            stream.await;
+            let mut buf = BytesMut::new();
+            while let Ok(part) = rx.try_recv() {
+                match part {
+                    Ok(BodyPart::Chunk(chunk)) => buf.extend_from_slice(&chunk),
+                    Ok(BodyPart::End) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(buf.freeze())
+        })
+    }
+
+    /// The body of one 206 answer as it arrives. What precedes the body
+    /// (a request that fails, a status other than 206, a body that fails or
+    /// ends short before `hold` bytes are in) is retried within the group;
+    /// once bytes were handed over there is no second attempt - the
+    /// consumer cannot take them back - so a body that fails or ends early
+    /// after that is reported as it is.
+    fn fetch_range_streaming<'a>(
+        &'a self,
+        url: &'a str,
+        start: u64,
+        end_inclusive: u64,
+        out: BodyTx,
+        hold: usize,
+    ) -> BodyStreamFuture<'a> {
+        Box::pin(async move {
             // Retry driving belongs to the consumer (the client.rs
-            // retry_policy doc: the client never retries implicitly, avoiding
-            // double counting) — one group of max_tries attempts per piece,
-            // backoff per policy (default retry-wait 0s = immediate retry).
+            // retry_policy doc: the client never retries implicitly,
+            // avoiding double counting) — one group of max_tries attempts
+            // per range, backoff per policy (default retry-wait 0s =
+            // immediate retry).
             let policy = self.client.retry_policy().clone();
             let want = usize::try_from(end_inclusive.saturating_sub(start).saturating_add(1))
                 .unwrap_or(usize::MAX);
@@ -532,79 +646,125 @@ impl RangeFetch for HttpRangeFetch {
                     tokio::time::sleep(policy.wait_before_retry(attempt)).await;
                 }
                 match self
-                    .client
-                    .get_range(url, &self.ctx, start, end_inclusive)
+                    .stream_attempt(url, start, end_inclusive, want, &out, hold)
                     .await
                 {
-                    Ok(mut followed) => {
-                        let status = followed.response.status().as_u16();
-                        if status != 206 {
-                            // 200 (Range ignored) / 4xx / 5xx: the status
-                            // alone is a failure (this loop owns the retries;
-                            // Retry-After pacing is an existing taiji-http
-                            // consumer enhancement — the webseed face uses
-                            // simple backoff).
-                            last = format!("http status {status}");
-                            continue;
-                        }
-                        // Streaming clamped read: never buffer the whole
-                        // response — stop once `want` bytes accumulate, so
-                        // over-sent bytes never enter the process heap (the
-                        // memory bound = want + one chunk; stopping early
-                        // discards the connection and the server's write side
-                        // sees the close, matching the tracker
-                        // `get_body_capped` "reject malicious oversized
-                        // bodies before they reach the heap" pattern).
-                        // Content-Length precheck: a declared length over
-                        // want violates the Range contract and is rejected
-                        // before reading (saves the 60 s timeout window).
-                        if let Some(cl) = followed
-                            .response
-                            .headers()
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<u64>().ok())
-                        {
-                            if cl > want as u64 {
-                                last = format!("oversized body {cl}/{want}");
-                                continue;
-                            }
-                        }
-                        let mut buf = BytesMut::with_capacity(want.min(256 * 1024));
-                        let mut read_err: Option<String> = None;
-                        while buf.len() < want {
-                            match followed.response.chunk().await {
-                                Ok(Some(chunk)) => {
-                                    buf.extend_from_slice(&chunk);
-                                }
-                                Ok(None) => break,
-                                Err(e) => {
-                                    read_err = Some(format!("body read: {e}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(e) = read_err {
-                            last = e;
-                            continue;
-                        }
-                        if buf.len() < want {
-                            last = format!("short body {}/{want}", buf.len());
-                            continue;
-                        }
-                        return Ok(if buf.len() == want {
-                            buf.freeze()
-                        } else {
-                            buf.freeze().slice(0..want)
-                        });
-                    }
-                    Err(e) => {
-                        last = e.to_string();
-                    }
+                    Ok(()) => return,
+                    Err(StreamFault::Retry(reason)) => last = reason,
+                    Err(StreamFault::Reported) => return,
                 }
             }
-            Err(format!("range fetch exhausted {tries} tries: {last}"))
+            let _ = out
+                .send(Err(format!("range fetch exhausted {tries} tries: {last}")))
+                .await;
         })
+    }
+}
+
+/// How one attempt of [`HttpRangeFetch::fetch_range_streaming`] fell
+/// short: `Retry` = nothing was handed over, and the reason is worth
+/// another attempt; `Reported` = the receiver was told (the body failed
+/// after bytes went out) or is gone.
+enum StreamFault {
+    Retry(String),
+    Reported,
+}
+
+impl HttpRangeFetch {
+    /// One attempt of the streamed range: the request, the status and
+    /// length checks, then the body clamped to `want` bytes — held back up
+    /// to `hold`, streamed from there.
+    async fn stream_attempt(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+        want: usize,
+        out: &BodyTx,
+        hold: usize,
+    ) -> Result<(), StreamFault> {
+        let mut followed = match self
+            .client
+            .get_range(url, &self.ctx, start, end_inclusive)
+            .await
+        {
+            Ok(followed) => followed,
+            Err(e) => return Err(StreamFault::Retry(e.to_string())),
+        };
+        let status = followed.response.status().as_u16();
+        if status != 206 {
+            // 200 (Range ignored) / 4xx / 5xx: the status alone is a
+            // failure (this loop owns the retries; Retry-After pacing is
+            // an existing taiji-http consumer enhancement — the webseed
+            // face uses simple backoff).
+            return Err(StreamFault::Retry(format!("http status {status}")));
+        }
+        // Content-Length precheck: a declared length over `want` violates
+        // the Range contract and is rejected before reading (saves the 60 s
+        // timeout window).
+        let declared = followed
+            .response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(cl) = declared
+            && cl > want as u64
+        {
+            return Err(StreamFault::Retry(format!("oversized body {cl}/{want}")));
+        }
+        // Streaming clamped read: never buffer the whole response — stop
+        // once `want` bytes accumulate, so over-sent bytes never enter the
+        // process heap (the memory bound = the bytes held back + one
+        // chunk; stopping early discards the connection and the server's
+        // write side sees the close).
+        let mut held = BytesMut::new();
+        let mut got = 0usize;
+        let mut handed = false;
+        let mut fault: Option<String> = None;
+        while got < want {
+            match followed.response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let keep = chunk.len().min(want - got);
+                    got += keep;
+                    let mut data = chunk.slice(0..keep);
+                    if handed || got >= hold {
+                        // At `hold` what was held goes out with the chunk;
+                        // from there on every chunk goes straight out.
+                        if !held.is_empty() {
+                            held.extend_from_slice(&data);
+                            data = held.split().freeze();
+                        }
+                        if !data.is_empty() && out.send(Ok(BodyPart::Chunk(data))).await.is_err() {
+                            return Err(StreamFault::Reported); // the receiver is gone
+                        }
+                        handed = true;
+                    } else {
+                        held.extend_from_slice(&data);
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    fault = Some(format!("body read: {e}"));
+                    break;
+                }
+            }
+        }
+        if fault.is_none() && got == want {
+            // A complete body: what is still held goes out now.
+            if !held.is_empty() && out.send(Ok(BodyPart::Chunk(held.freeze()))).await.is_err() {
+                return Err(StreamFault::Reported);
+            }
+            let _ = out.send(Ok(BodyPart::End)).await;
+            return Ok(());
+        }
+        let reason = fault.unwrap_or_else(|| format!("short body {got}/{want}"));
+        if handed {
+            let _ = out.send(Err(reason)).await;
+            Err(StreamFault::Reported)
+        } else {
+            Err(StreamFault::Retry(reason))
+        }
     }
 }
 
@@ -696,9 +856,15 @@ impl PieceCache {
 enum PieceDone {
     Ok(u32, Bytes),
     Failed(u32, String),
+    /// A piece that shared the failed request of the piece before it (the
+    /// rest of a multi-piece request): nothing is delivered for it and it
+    /// is not a failure of its own.
+    GivenUp(u32),
 }
 
-/// Responder decision flow: `Break` = close the stream (protocol error / consecutive-failure exit).
+/// Responder decision flow: `Break` = close the stream (protocol error /
+/// consecutive-failure exit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponderFlow {
     Continue,
     Close,
@@ -715,13 +881,24 @@ pub(crate) struct WebseedResponder<F: RangeFetch> {
     cache: PieceCache,
     /// Piece → pending block requests (begin, length) (the unit Cancel matches and removes).
     pending: HashMap<u32, Vec<(u32, u32)>>,
-    /// Pieces with a spawned fetch (dedup: concurrent Requests for one
-    /// piece trigger a single whole-piece fetch).
+    /// Pieces with a fetch started (dedup: concurrent Requests for one
+    /// piece are served by a single fetch).
     inflight: HashSet<u32>,
+    /// Pieces asked for in the burst being taken in and not fetched yet:
+    /// the fetches start once the burst is in, so that adjacent pieces
+    /// asked for together share one range request ([`Self::start_fetches`]).
+    to_start: BTreeSet<u32>,
+    /// How many bytes one range request covers at most (0 = one piece per
+    /// request, the fetch starting at the first request).
+    run_bytes: u64,
     /// Consecutive piece-failure counter (reset on success; closing the
     /// stream at [`WEBSEED_FAIL_CLOSE`]).
     consecutive_fails: u32,
-    /// Concurrent whole-piece in-flight gate (acquire_owned queues = "excess queues").
+    /// Where a piece the mirror gives up on is reported — the engine's
+    /// peer-event stream of its face and this mirror's connection id —
+    /// when the engine listens ([`Self::reporting_failures_to`]).
+    failed_tx: Option<(mpsc::Sender<taiji_bt::peer::AvailEvent>, u64)>,
+    /// Concurrent fetch in-flight gate (acquire_owned queues = "excess queues").
     permits: Arc<Semaphore>,
 }
 
@@ -733,6 +910,7 @@ impl<F: RangeFetch> WebseedResponder<F> {
         peer_id: [u8; 20],
         goffs: Arc<Vec<u64>>,
         lens: Vec<u64>,
+        run_bytes: u64,
     ) -> Self {
         WebseedResponder {
             fetch,
@@ -744,9 +922,25 @@ impl<F: RangeFetch> WebseedResponder<F> {
             cache: PieceCache::new(WEBSEED_CACHE_CAP),
             pending: HashMap::new(),
             inflight: HashSet::new(),
+            to_start: BTreeSet::new(),
+            run_bytes,
             consecutive_fails: 0,
+            failed_tx: None,
             permits: Arc::new(Semaphore::new(WEBSEED_FETCH_PARALLEL)),
         }
+    }
+
+    /// Report every piece the mirror gives up on to the engine's
+    /// peer-event stream `events`, as the peer `cuid`: the engine then
+    /// asks elsewhere for the piece at once instead of holding its
+    /// requests in flight until the reissue window runs out.
+    pub(crate) fn reporting_failures_to(
+        mut self,
+        events: mpsc::Sender<taiji_bt::peer::AvailEvent>,
+        cuid: u64,
+    ) -> Self {
+        self.failed_tx = Some((events, cuid));
+        self
     }
 
     /// Main loop: handshake → the Unchoke/HaveAll opening → select{messages,
@@ -810,9 +1004,33 @@ impl<F: RangeFetch> WebseedResponder<F> {
                 msg = msg_rx.recv() => match msg {
                     None => break, // read pump gone (EOF/frame error)
                     Some(m) => {
-                        if let ResponderFlow::Close =
-                            self.on_msg(m, &mut w_half, &done_tx, &token).await
-                        {
+                        if self.run_bytes == 0 {
+                            // A piece per request: handled as it comes.
+                            if let ResponderFlow::Close =
+                                self.on_msg(m, &mut w_half, &done_tx, &token).await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        // A dispatch round's requests arrive as a burst.
+                        // The burst is taken in whole before a fetch
+                        // starts, so that adjacent pieces asked for
+                        // together share one range request.
+                        let mut batch = vec![m];
+                        take_burst(&mut msg_rx, &mut batch).await;
+                        let mut flow = ResponderFlow::Continue;
+                        for m in batch {
+                            if let ResponderFlow::Close =
+                                self.on_msg(m, &mut w_half, &done_tx, &token).await
+                            {
+                                flow = ResponderFlow::Close;
+                                break;
+                            }
+                        }
+                        if flow == ResponderFlow::Continue {
+                            self.start_fetches(&done_tx, &token);
+                        } else {
                             break;
                         }
                     }
@@ -841,7 +1059,10 @@ impl<F: RangeFetch> WebseedResponder<F> {
 
     /// Single-message decision (the protocol surface in the module doc:
     /// Request/Cancel handling, ignoring our regular outbound frames,
-    /// Extended tolerance, closing on out-of-protocol).
+    /// Extended tolerance, closing on out-of-protocol). With a piece per
+    /// request ([`Self::run_bytes`] 0) a Request starts the fetch of its
+    /// piece at once; with larger requests the pieces of a burst are
+    /// collected and fetched once the burst is in ([`Self::start_fetches`]).
     async fn on_msg<W: AsyncWrite + Unpin>(
         &mut self,
         msg: Message,
@@ -865,8 +1086,14 @@ impl<F: RangeFetch> WebseedResponder<F> {
                     return self.write_block(w, index, begin, length, piece).await;
                 }
                 self.pending.entry(index).or_default().push((begin, length));
-                if self.inflight.insert(index) {
-                    self.spawn_fetch(index, done_tx, token);
+                if self.run_bytes == 0 {
+                    if self.inflight.insert(index) {
+                        self.spawn_run(index, 1, done_tx, token);
+                    }
+                } else {
+                    // Fetched once the burst is in, together with the
+                    // adjacent pieces asked for in it.
+                    self.to_start.insert(index);
                 }
                 ResponderFlow::Continue
             }
@@ -880,6 +1107,11 @@ impl<F: RangeFetch> WebseedResponder<F> {
                 // affects the answer surface — the engine re-dispatches).
                 if let Some(blocks) = self.pending.get_mut(&index) {
                     blocks.retain(|&(b, l)| !(b == begin && l == length));
+                    if blocks.is_empty() {
+                        // Nothing is asked of the piece any more: it does
+                        // not start a fetch with the rest of its burst.
+                        self.to_start.remove(&index);
+                    }
                 }
                 debug!(target: "taiji::core::engine::webseed", url = %taiji_io::redact::redact_url_for_log(&self.url),
                     index, begin, "webseed cancel: pending block removed");
@@ -922,6 +1154,14 @@ impl<F: RangeFetch> WebseedResponder<F> {
         let (index, outcome) = match done {
             PieceDone::Ok(index, data) => (index, Ok(data)),
             PieceDone::Failed(index, reason) => (index, Err(reason)),
+            PieceDone::GivenUp(index) => {
+                // Its requests are abandoned with the failed piece before
+                // it; no failure of its own, so the stream stays as it is.
+                self.inflight.remove(&index);
+                self.pending.remove(&index);
+                self.report_failed(index).await;
+                return ResponderFlow::Continue;
+            }
         };
         self.inflight.remove(&index);
         let want = piece_span(&self.goffs, &self.lens, index).map(|(_, l)| l);
@@ -947,24 +1187,38 @@ impl<F: RangeFetch> WebseedResponder<F> {
                     Some(want) => format!("piece len {}/{}", data.len(), want),
                     None => "piece index out of span table".to_string(),
                 };
-                self.note_failure(index, reason);
+                self.note_failure(index, reason).await;
                 self.failure_gate()
             }
             (Err(reason), _) => {
-                self.note_failure(index, reason);
+                self.note_failure(index, reason).await;
                 self.failure_gate()
             }
         }
     }
 
-    fn note_failure(&mut self, index: u32, reason: String) {
-        // Abandon the piece's pending answers (the engine's RequestBook
-        // timeout re-dispatches to other sources; a re-dispatch to this
-        // source re-spawns the fetch — the retry-driven face).
+    async fn note_failure(&mut self, index: u32, reason: String) {
+        // Abandon the piece's pending answers: the engine is told so when
+        // it listens ([`Self::report_failed`]) and asks elsewhere at once;
+        // a mirror that was not told keeps the piece in flight until the
+        // reissue window runs out (a re-dispatch to this source then
+        // re-spawns the fetch — the retry-driven face).
         self.pending.remove(&index);
         self.consecutive_fails += 1;
         debug!(target: "taiji::core::engine::webseed", url = %taiji_io::redact::redact_url_for_log(&self.url), index,
             consecutive = self.consecutive_fails, %reason, "webseed piece fetch failed");
+        self.report_failed(index).await;
+    }
+
+    /// Tell the engine the piece is dead at this mirror, when it listens
+    /// ([`Self::reporting_failures_to`]): nothing will answer the requests
+    /// for it. Sent losslessly, like a remote peer's HAVE.
+    async fn report_failed(&self, index: u32) {
+        if let Some((events, peer)) = &self.failed_tx {
+            let _ = events
+                .send(taiji_bt::peer::AvailEvent::PieceFailed { peer: *peer, index })
+                .await;
+        }
     }
 
     fn failure_gate(&self) -> ResponderFlow {
@@ -1013,58 +1267,271 @@ impl<F: RangeFetch> WebseedResponder<F> {
         }
     }
 
-    /// Whole-piece fetch subtask: Semaphore queueing → Range fetch (the
-    /// RetryPolicy in-group retries live in the fetch implementation) → the
-    /// completion event back to the main loop.
-    fn spawn_fetch(
+    /// The fetches for the burst just taken in: each piece not fetched yet
+    /// starts one range request, which covers the pieces after it as long
+    /// as they were asked for in the same burst, are not being fetched,
+    /// continue the file offset, and fit in [`Self::run_bytes`]
+    /// ([`run_len`]).
+    fn start_fetches(&mut self, done_tx: &mpsc::Sender<PieceDone>, token: &CancellationToken) {
+        let asked = |p: &u32| {
+            !self.inflight.contains(p) && self.pending.get(p).is_some_and(|b| !b.is_empty())
+        };
+        let mut rest: Vec<u32> = std::mem::take(&mut self.to_start)
+            .into_iter()
+            .filter(asked)
+            .collect();
+        while let Some(&first) = rest.first() {
+            rest.remove(0);
+            let count = run_len(&self.goffs, &self.lens, first, &rest, self.run_bytes, |p| {
+                self.inflight.contains(&p)
+            });
+            self.inflight.extend(first..first + count);
+            rest.retain(|p| *p >= first + count);
+            self.spawn_run(first, count, done_tx, token);
+        }
+    }
+
+    /// Fetch subtask for `count` pieces from `first`: Semaphore queueing
+    /// → the range as a body stream → each piece handed to the main loop
+    /// the moment its bytes are in. The fetch itself retries whatever
+    /// fails before its first piece is complete; a body that stops after
+    /// that is continued by a new request for the rest (every continuation
+    /// follows a delivered piece, so a run costs at most one request per
+    /// piece). What is still missing at the end costs one failure, at the
+    /// piece the body stopped on; the pieces after it are given up without
+    /// counting.
+    fn spawn_run(
         &self,
-        index: u32,
+        first: u32,
+        count: u32,
         done_tx: &mpsc::Sender<PieceDone>,
         token: &CancellationToken,
     ) {
-        let Some((goff, len)) = piece_span(&self.goffs, &self.lens, index) else {
-            // Span-table miss: unreachable under today's assembly (both
-            // tables are built from one piece count, config.rs), but a
-            // silent return here would wedge the piece (inflight stays set,
-            // no completion event, no re-dispatch). Report it as a standard
-            // fetch failure instead — spawn_fetch is sync, so a micro task
-            // delivers the event (a send failure = the main loop is gone;
-            // exit silently, the same discipline as the subtask sends below).
+        // Span-table miss: unreachable under today's assembly (both
+        // tables are built from one piece count, config.rs), but a
+        // silent return here would wedge the pieces (inflight stays set,
+        // no completion event, no re-dispatch). Report it as a standard
+        // fetch failure instead — spawn_run is sync, so a micro task
+        // delivers the event (a send failure = the main loop is gone;
+        // exit silently, the same discipline as the subtask sends below).
+        let spans: Option<Vec<(u64, u64)>> = (first..first + count)
+            .map(|index| piece_span(&self.goffs, &self.lens, index))
+            .collect();
+        let Some(spans) = spans else {
             let done_tx = done_tx.clone();
             tokio::spawn(async move {
                 let _ = done_tx
-                    .send(PieceDone::Failed(index, "piece span table missing".into()))
+                    .send(PieceDone::Failed(first, "piece span table missing".into()))
                     .await;
+                for index in first + 1..first + count {
+                    let _ = done_tx.send(PieceDone::GivenUp(index)).await;
+                }
             });
             return;
         };
+        let goff = spans[0].0;
+        let total: u64 = spans.iter().map(|(_, len)| len).sum();
+        let lens: Vec<u64> = spans.iter().map(|(_, len)| *len).collect();
+        // Where each piece starts inside the request.
+        let offs: Vec<u64> = spans.iter().map(|(g, _)| g - goff).collect();
         let fetch = Arc::clone(&self.fetch);
         let url = self.url.clone();
         let permits = Arc::clone(&self.permits);
         let token = token.clone();
         let done_tx = done_tx.clone();
         tokio::spawn(async move {
-            // Concurrency gate: at most 4 whole pieces in flight, excess
-            // queues here (never rejected — the request is already in the
-            // pending table, so queueing propagates backpressure).
+            // Concurrency gate: at most 4 requests in flight, excess
+            // queues here (never rejected — the requests are already in
+            // the pending table, so queueing propagates backpressure).
             let Ok(_permit) = permits.acquire_owned().await else {
                 return;
             };
-            let outcome = tokio::select! {
-                _ = token.cancelled() => None,
-                r = fetch.fetch_range(&url, goff, goff + len - 1) => Some(r),
+            // Pieces handed over so far; a request starts at that piece.
+            let mut next: usize = 0;
+            let reason = loop {
+                let before = next;
+                let (tx, mut rx) = mpsc::channel::<Result<BodyPart, String>>(WEBSEED_BODY_CHANNEL);
+                // Up to its first piece a request keeps the whole-form
+                // rules (nothing handed over, every failure retried).
+                let hold = usize::try_from(lens[next]).unwrap_or(0);
+                debug!(target: "taiji::core::engine::webseed", url = %taiji_io::redact::redact_url_for_log(&url),
+                    first = first + next as u32, pieces = lens.len() - next, "webseed range request");
+                let producer = fetch.fetch_range_streaming(
+                    &url,
+                    goff + offs[next],
+                    goff + total - 1,
+                    tx,
+                    hold,
+                );
+                tokio::pin!(producer);
+                let mut have = BytesMut::new();
+                let mut open = true;
+                let mut fault: Option<String> = None;
+                loop {
+                    let part = if open {
+                        tokio::select! {
+                            _ = token.cancelled() => return, // engine shutdown: exit silently
+                            // The sender goes with the future: what it
+                            // queued last is read by the drain below.
+                            _ = &mut producer => None,
+                            part = rx.recv() => part,
+                        }
+                    } else {
+                        rx.try_recv().ok()
+                    };
+                    let Some(part) = part else {
+                        if open {
+                            open = false;
+                            continue;
+                        }
+                        break;
+                    };
+                    match part {
+                        Ok(BodyPart::Chunk(chunk)) => {
+                            have.extend_from_slice(&chunk);
+                            while next < lens.len() && have.len() >= lens[next] as usize {
+                                let piece = have.split_to(lens[next] as usize).freeze();
+                                if done_tx
+                                    .send(PieceDone::Ok(first + next as u32, piece))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                next += 1;
+                            }
+                        }
+                        Ok(BodyPart::End) => {}
+                        Err(e) => {
+                            fault = Some(e);
+                            open = false;
+                        }
+                    }
+                }
+                if next == lens.len() {
+                    return;
+                }
+                let reason = match fault {
+                    Some(reason) => reason,
+                    None => {
+                        let delivered: u64 = lens[..next].iter().sum();
+                        format!("short body {delivered}/{total}")
+                    }
+                };
+                if next > before {
+                    continue;
+                }
+                break reason;
             };
-            match outcome {
-                Some(Ok(data)) => {
-                    let _ = done_tx.send(PieceDone::Ok(index, data)).await;
-                }
-                Some(Err(e)) => {
-                    let _ = done_tx.send(PieceDone::Failed(index, e)).await;
-                }
-                None => {} // engine shutdown: exit silently
+            let stopped = first + next as u32;
+            let _ = done_tx.send(PieceDone::Failed(stopped, reason)).await;
+            for index in stopped + 1..first + count {
+                let _ = done_tx.send(PieceDone::GivenUp(index)).await;
             }
         });
     }
+}
+
+/// Takes in the rest of a burst: what the read pump has queued so far,
+/// then whatever follows within [`BURST_ROUNDS`] windows of
+/// [`BURST_WINDOW`] as long as something does. The window is what makes
+/// the grouping reliable — the main loop wakes on the first frame while
+/// the pump is still handing over the rest.
+async fn take_burst(msg_rx: &mut mpsc::Receiver<Message>, batch: &mut Vec<Message>) {
+    let mut first_window = true;
+    for _ in 0..BURST_ROUNDS {
+        let mut more = 0;
+        while let Ok(next) = msg_rx.try_recv() {
+            batch.push(next);
+            more += 1;
+        }
+        if !first_window && more == 0 {
+            return;
+        }
+        first_window = false;
+        tokio::time::sleep(BURST_WINDOW).await;
+    }
+    while let Ok(next) = msg_rx.try_recv() {
+        batch.push(next);
+    }
+}
+
+/// How many pieces one range request covers when it starts at `first`:
+/// the piece itself, plus each next piece while it is `wanted` (asked for
+/// in the same burst), not `taken` (being fetched already), continues the
+/// file offset, and the request stays within `run_bytes`. `run_bytes` 0 =
+/// one piece per request.
+pub(crate) fn run_len(
+    goffs: &[u64],
+    lens: &[u64],
+    first: u32,
+    wanted: &[u32],
+    run_bytes: u64,
+    taken: impl Fn(u32) -> bool,
+) -> u32 {
+    let mut count: u32 = 1;
+    let mut bytes = lens.get(first as usize).copied().unwrap_or(0);
+    while bytes < run_bytes && count < WEBSEED_RUN_MAX_PIECES {
+        let next = first.saturating_add(count);
+        let Some(len) = lens.get(next as usize).copied() else {
+            break;
+        };
+        let contiguous = goffs
+            .get(next as usize)
+            .zip(goffs.get(first as usize))
+            .is_some_and(|(g, f)| *g == *f + bytes);
+        if len == 0
+            || !wanted.contains(&next)
+            || taken(next)
+            || !contiguous
+            || bytes + len > run_bytes
+        {
+            break;
+        }
+        bytes += len;
+        count += 1;
+    }
+    count
+}
+
+/// Blocks one dispatch round can queue for a peer (its command channel's
+/// capacity): a request group never exceeds it, so a round hands a mirror
+/// one whole group.
+pub(crate) const WEBSEED_GROUP_MAX_BLOCKS: u64 = 64;
+
+/// What the engine asks a url-list mirror for at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestGroup {
+    /// Pieces per range request.
+    pub(crate) pieces: u32,
+    /// The same in blocks: what the dispatch round counts in.
+    pub(crate) blocks: u32,
+    /// Blocks the mirror may have in flight: [`WEBSEED_FETCH_PARALLEL`]
+    /// requests at once, each on its own connection.
+    pub(crate) window: usize,
+}
+
+/// The group a mirror is asked for when its range requests cover
+/// `run_bytes` at most (`BH_WEBSEED_RUN_BYTES`): as many adjacent
+/// pieces as fit in a request, at most [`WEBSEED_RUN_MAX_PIECES`] and at
+/// most [`WEBSEED_GROUP_MAX_BLOCKS`] (one round's room, 1 MiB). `None` =
+/// a piece per request: nothing to group.
+pub(crate) fn request_group(
+    run_bytes: u64,
+    piece_len: u64,
+    block_len: u64,
+) -> Option<RequestGroup> {
+    let per_piece = piece_len.div_ceil(block_len.max(1)).max(1);
+    let pieces = (run_bytes / piece_len.max(1))
+        .min(u64::from(WEBSEED_RUN_MAX_PIECES))
+        .min(WEBSEED_GROUP_MAX_BLOCKS / per_piece);
+    let pieces = u32::try_from(pieces).ok().filter(|p| *p >= 2)?;
+    let blocks = u64::from(pieces) * per_piece;
+    Some(RequestGroup {
+        pieces,
+        blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
+        window: WEBSEED_FETCH_PARALLEL * blocks as usize,
+    })
 }
 
 /// Read pump: the frame loop (4 B length prefix + body) → the channel. EOF /
@@ -1923,34 +2390,70 @@ mod tests {
         local: DuplexStream,
     }
 
-    /// Geometry-parameterized fixture form (the span-miss regression feeds a
-    /// deliberately mismatched goffs/lens pair through here).
-    async fn spawn_responder_geom(
-        fetch: Arc<MockFetch>,
+    /// Spawns a responder over `goffs`/`lens` whose range requests cover
+    /// `run_bytes` bytes at most (0 = one piece per request). The URL and
+    /// the ids are fixed; the test plays the engine side on the duplex.
+    async fn spawn_responder_with<F: RangeFetch>(
+        fetch: Arc<F>,
         goffs: Arc<Vec<u64>>,
         lens: Vec<u64>,
+        run_bytes: u64,
     ) -> ResponderFixture {
+        spawn_responder_reporting(fetch, goffs, lens, run_bytes, false)
+            .await
+            .0
+    }
+
+    /// [`spawn_responder_with`] with the mirror reporting the pieces it
+    /// gives up on (`reporting`, as peer 42); the report stream comes back
+    /// with the fixture.
+    async fn spawn_responder_reporting<F: RangeFetch>(
+        fetch: Arc<F>,
+        goffs: Arc<Vec<u64>>,
+        lens: Vec<u64>,
+        run_bytes: u64,
+        reporting: bool,
+    ) -> (ResponderFixture, mpsc::Receiver<taiji_bt::peer::AvailEvent>) {
         let (local, remote) = tokio::io::duplex(WEBSEED_DUPLEX_BUF);
-        let responder = WebseedResponder::new(
+        let (report_tx, report_rx) = mpsc::channel(64);
+        let mut responder = WebseedResponder::new(
             fetch,
             "http://webseed.test/payload".into(),
             [7u8; 20],
             webseed_peer_id("http://webseed.test/payload"),
             goffs,
             lens,
+            run_bytes,
         );
+        if reporting {
+            responder = responder.reporting_failures_to(report_tx, 42);
+        }
         let token = CancellationToken::new();
         tokio::spawn(responder.run(remote, token));
-        ResponderFixture { local }
+        (ResponderFixture { local }, report_rx)
     }
 
+    /// Geometry-parameterized fixture form (the span-miss regression feeds a
+    /// deliberately mismatched goffs/lens pair through here): one piece per
+    /// request.
+    async fn spawn_responder_geom(
+        fetch: Arc<MockFetch>,
+        goffs: Arc<Vec<u64>>,
+        lens: Vec<u64>,
+    ) -> ResponderFixture {
+        spawn_responder_with(fetch, goffs, lens, 0).await
+    }
+
+    /// The default geometry, one piece per request.
     async fn spawn_responder(fetch: Arc<MockFetch>) -> ResponderFixture {
-        spawn_responder_geom(
-            fetch,
-            Arc::new((0..8u64).map(|k| k * 8).collect::<Vec<_>>()),
-            vec![8u64; 8],
-        )
-        .await
+        let goffs = Arc::new((0..8u64).map(|k| k * 8).collect::<Vec<_>>());
+        spawn_responder_geom(fetch, goffs, vec![8u64; 8]).await
+    }
+
+    /// The default geometry with range requests of up to `run_bytes` bytes.
+    async fn spawn_responder_run<F: RangeFetch>(fetch: Arc<F>, run_bytes: u64) -> ResponderFixture {
+        let goffs = Arc::new((0..8u64).map(|k| k * 8).collect::<Vec<_>>());
+        spawn_responder_with(fetch, goffs, vec![8u64; 8], run_bytes).await
     }
 
     /// Engine-side handshake (play the outbound 68 B, read the reply 68 B).
@@ -2369,6 +2872,671 @@ mod tests {
         );
     }
 
+    // ---- multi-piece range requests ----
+
+    /// What a scripted streaming fetch ([`RunFetch`]) answers a request with.
+    #[derive(Clone, Copy)]
+    enum Body {
+        /// The whole range, handed over in chunks of the given size.
+        Whole(u64),
+        /// As [`Body::Whole`], but the body waits for [`RunFetch::release`]
+        /// after its first chunk.
+        Held(u64),
+        /// The given number of bytes, then a failure.
+        Cut(u64),
+        /// A failure at once.
+        Dead,
+    }
+
+    /// Scripted streaming mock for runs: every request is recorded as
+    /// `(start, end)` and takes the next step of the script (an exhausted
+    /// script answers with one chunk per piece). The byte at offset `g` of
+    /// the file is `g % 251`, so a reply shows which bytes it carries.
+    struct RunFetch {
+        asked: std::sync::Mutex<Vec<(u64, u64)>>,
+        script: std::sync::Mutex<std::collections::VecDeque<Body>>,
+        release: tokio::sync::Notify,
+    }
+
+    impl RunFetch {
+        fn new(script: Vec<Body>) -> Arc<Self> {
+            Arc::new(Self {
+                asked: std::sync::Mutex::new(Vec::new()),
+                script: std::sync::Mutex::new(script.into()),
+                release: tokio::sync::Notify::new(),
+            })
+        }
+
+        fn asked(&self) -> Vec<(u64, u64)> {
+            self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+
+        fn step(&self) -> Body {
+            self.script
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+                .unwrap_or(Body::Whole(u64::MAX))
+        }
+    }
+
+    impl RangeFetch for RunFetch {
+        fn fetch_range<'a>(
+            &'a self,
+            _url: &'a str,
+            _start: u64,
+            _end_inclusive: u64,
+        ) -> RangeFetchFuture<'a> {
+            Box::pin(async move { Err("the whole-range form is not used by a run".into()) })
+        }
+
+        fn fetch_range_streaming<'a>(
+            &'a self,
+            _url: &'a str,
+            start: u64,
+            end_inclusive: u64,
+            out: BodyTx,
+            _hold: usize,
+        ) -> BodyStreamFuture<'a> {
+            let body = self.step();
+            Box::pin(async move {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((start, end_inclusive));
+                let len = end_inclusive - start + 1;
+                let (chunk, deliver, held) = match body {
+                    Body::Whole(step) => (step, len, false),
+                    Body::Held(step) => (step, len, true),
+                    Body::Cut(n) => (n, n, false),
+                    Body::Dead => {
+                        let _ = out.send(Err("dead".into())).await;
+                        return;
+                    }
+                };
+                let mut sent = 0u64;
+                let mut first = true;
+                while sent < deliver {
+                    let n = chunk.min(deliver - sent);
+                    let bytes: Vec<u8> = (start + sent..start + sent + n)
+                        .map(|g| (g % 251) as u8)
+                        .collect();
+                    if out
+                        .send(Ok(BodyPart::Chunk(Bytes::from(bytes))))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    sent += n;
+                    if held && first {
+                        first = false;
+                        self.release.notified().await;
+                    }
+                }
+                if deliver < len {
+                    let _ = out
+                        .send(Err(format!("cut after {deliver} of {len} bytes")))
+                        .await;
+                    return;
+                }
+                let _ = out.send(Ok(BodyPart::End)).await;
+            })
+        }
+    }
+
+    /// The file's bytes from `goff` on (what a reply must carry).
+    fn file_bytes(goff: u64, len: usize) -> Vec<u8> {
+        (goff..goff + len as u64).map(|g| (g % 251) as u8).collect()
+    }
+
+    /// Asks for a whole piece of the default geometry (8 B).
+    async fn request_piece(fx: &mut ResponderFixture, index: u32) {
+        write_frame_raw(
+            fx,
+            &Message::Request {
+                index,
+                begin: 0,
+                length: 8,
+            },
+        )
+        .await;
+    }
+
+    /// Reads one Piece reply: `(index, begin, the block)`.
+    async fn read_piece(fx: &mut ResponderFixture) -> (u32, u32, Vec<u8>) {
+        let (id, body) = read_frame_raw(fx)
+            .await
+            .unwrap_or_else(|| panic!("a Piece reply is missing"));
+        assert_eq!(id, 7, "Piece (id 7)");
+        let index = u32::from_be_bytes(body[1..5].try_into().unwrap_or_else(|e| panic!("{e}")));
+        let begin = u32::from_be_bytes(body[5..9].try_into().unwrap_or_else(|e| panic!("{e}")));
+        (index, begin, body[9..].to_vec())
+    }
+
+    /// [`run_len`]: a request covers the piece it starts at plus the pieces
+    /// after it that were asked for in the same burst, as long as they are
+    /// not being fetched already, continue the file offset, and fit in the
+    /// request's byte cap.
+    #[test]
+    fn run_len_decision_table() {
+        let goffs: Vec<u64> = (0..8u64).map(|k| k * 8).collect();
+        let lens = vec![8u64; 8];
+        let free = |_: u32| false;
+        assert_eq!(
+            run_len(&goffs, &lens, 2, &[3, 4], 0, free),
+            1,
+            "0 = a piece per request"
+        );
+        assert_eq!(
+            run_len(&goffs, &lens, 2, &[3, 4, 5, 6], 32, free),
+            4,
+            "32 bytes = the piece and the three after it"
+        );
+        assert_eq!(
+            run_len(&goffs, &lens, 2, &[4, 5], 32, free),
+            1,
+            "stops at a piece that was not asked for"
+        );
+        assert_eq!(
+            run_len(&goffs, &lens, 2, &[3, 4], 32, |p| p == 3),
+            1,
+            "stops at a piece being fetched already"
+        );
+        // Past piece 2 the file offset does not continue.
+        let gapped: Vec<u64> = (0..8u64).map(|k| k * 8 + u64::from(k >= 3) * 100).collect();
+        assert_eq!(
+            run_len(&gapped, &lens, 2, &[3, 4], 32, free),
+            1,
+            "stops where the file offset does not continue"
+        );
+        assert_eq!(
+            run_len(&goffs, &lens, 2, &[3, 4, 5], 20, free),
+            2,
+            "stays within the byte cap"
+        );
+        assert_eq!(
+            run_len(&goffs, &lens, 7, &[], 64, free),
+            1,
+            "the last piece"
+        );
+        let offs: Vec<u64> = (0..64u64).collect();
+        let asked: Vec<u32> = (1..64).collect();
+        assert_eq!(
+            run_len(&offs, &vec![1u64; 64], 0, &asked, 1 << 20, free),
+            WEBSEED_RUN_MAX_PIECES,
+            "small pieces: at most 16 per request"
+        );
+    }
+
+    /// [`request_group`]: the engine's half of the same rule — how many
+    /// adjacent pieces it asks a mirror for at once, and the request
+    /// window that keeps [`WEBSEED_FETCH_PARALLEL`] of those requests in
+    /// flight. A piece too big for company, a byte cap under two
+    /// pieces, or the knob off: nothing to group.
+    #[test]
+    fn request_group_decision_table() {
+        let group = |run_bytes: u64, piece_len: u64| request_group(run_bytes, piece_len, 16 * 1024);
+        // The expected group: `pieces` pieces of `per_piece` blocks, four
+        // requests of it in flight.
+        let expected = |pieces: u64, per_piece: u64| {
+            let blocks = pieces * per_piece;
+            RequestGroup {
+                pieces: u32::try_from(pieces).unwrap_or(u32::MAX),
+                blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
+                window: WEBSEED_FETCH_PARALLEL * blocks as usize,
+            }
+        };
+        assert_eq!(group(0, 256 * 1024), None, "off: a piece per request");
+        assert_eq!(
+            group(1024 * 1024, 1024 * 1024),
+            None,
+            "a piece is a whole request already"
+        );
+        assert_eq!(group(200_000, 256 * 1024), None, "under two pieces");
+        assert_eq!(group(1024 * 1024, 256 * 1024), Some(expected(4, 16)));
+        assert_eq!(
+            group(4 * 1024 * 1024, 256 * 1024),
+            Some(expected(4, 16)),
+            "a larger cap changes nothing: one round hands out 64 blocks"
+        );
+        assert_eq!(group(1024 * 1024, 512 * 1024), Some(expected(2, 32)));
+        assert_eq!(
+            group(1024 * 1024, 128 * 1024),
+            Some(expected(8, 8)),
+            "small pieces: the round's room bounds the group"
+        );
+        assert_eq!(
+            group(1024 * 1024, 32 * 1024),
+            Some(expected(16, 2)),
+            "tiny pieces: at most 16 per request"
+        );
+        assert_eq!(
+            group(700_000, 256 * 1024),
+            Some(expected(2, 16)),
+            "a cap between sizes: whole pieces that fit"
+        );
+    }
+
+    /// Pieces asked for in one burst and lying next to each other are
+    /// fetched with one request: four requests for pieces 3..=6 become one
+    /// range (bytes 24..=55) whose body arrives in 12-byte chunks — pieces
+    /// are split out of the chunks as they come, and every reply carries its
+    /// own piece's bytes.
+    #[tokio::test]
+    async fn adjacent_pieces_asked_in_one_burst_share_one_request() {
+        let fetch = RunFetch::new(vec![Body::Whole(12)]);
+        let mut fx = spawn_responder_run(fetch.clone(), 32).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        for index in 3u32..7 {
+            let (got, begin, block) = read_piece(&mut fx).await;
+            assert_eq!((got, begin), (index, 0), "answered in order");
+            assert_eq!(
+                block,
+                file_bytes(u64::from(index) * 8, 8),
+                "the piece's own bytes"
+            );
+        }
+        assert_eq!(
+            fetch.asked(),
+            vec![(24, 55)],
+            "one request for the four pieces"
+        );
+    }
+
+    /// Pieces that do not lie next to each other get a request each, and so
+    /// does a piece asked for after its neighbours were fetched.
+    #[tokio::test]
+    async fn pieces_apart_or_asked_later_get_a_request_each() {
+        let fetch = RunFetch::new(vec![]);
+        let mut fx = spawn_responder_run(fetch.clone(), 64).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        request_piece(&mut fx, 1).await;
+        request_piece(&mut fx, 5).await;
+        for index in [1u32, 5] {
+            let (got, ..) = read_piece(&mut fx).await;
+            assert_eq!(got, index);
+        }
+        assert_eq!(
+            fetch.asked(),
+            vec![(8, 15), (40, 47)],
+            "not adjacent: a request each"
+        );
+        request_piece(&mut fx, 2).await;
+        let (got, ..) = read_piece(&mut fx).await;
+        assert_eq!(got, 2);
+        assert_eq!(
+            fetch.asked(),
+            vec![(8, 15), (40, 47), (16, 23)],
+            "asked after the burst: its own request"
+        );
+    }
+
+    /// A piece cancelled inside its burst is left out of the request: 3, 4
+    /// and 5 are asked for and 4 is cancelled before the burst is fetched —
+    /// two requests (3, then 5) and two replies.
+    #[tokio::test]
+    async fn a_piece_cancelled_inside_the_burst_is_left_out() {
+        let fetch = RunFetch::new(vec![]);
+        let mut fx = spawn_responder_run(fetch.clone(), 64).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..6 {
+            request_piece(&mut fx, index).await;
+        }
+        write_frame_raw(
+            &mut fx,
+            &Message::Cancel {
+                index: 4,
+                begin: 0,
+                length: 8,
+            },
+        )
+        .await;
+        let (first, ..) = read_piece(&mut fx).await;
+        let (second, ..) = read_piece(&mut fx).await;
+        assert_eq!((first, second), (3, 5), "only the pieces still asked for");
+        assert_eq!(fetch.asked(), vec![(24, 31), (40, 47)]);
+    }
+
+    /// A body that stops after delivering a piece is continued by a new
+    /// request for the rest of the run, and every piece is answered.
+    #[tokio::test]
+    async fn a_body_that_stops_after_a_piece_is_continued_for_the_rest() {
+        let fetch = RunFetch::new(vec![Body::Cut(8), Body::Whole(12)]);
+        let mut fx = spawn_responder_run(fetch.clone(), 32).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        for index in 3u32..7 {
+            let (got, begin, block) = read_piece(&mut fx).await;
+            assert_eq!((got, begin), (index, 0));
+            assert_eq!(block, file_bytes(u64::from(index) * 8, 8));
+        }
+        assert_eq!(
+            fetch.asked(),
+            vec![(24, 55), (32, 55)],
+            "the rest of the run is asked for again"
+        );
+    }
+
+    /// A run whose body delivers nothing is one failure: its pieces get no
+    /// reply, the stream stays open (three such runs would close it), and a
+    /// piece asked for afterwards is served.
+    #[tokio::test]
+    async fn a_run_that_delivers_nothing_fails_once_and_the_stream_stays_open() {
+        let fetch = RunFetch::new(vec![Body::Dead]);
+        let mut fx = spawn_responder_run(fetch.clone(), 32).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        assert!(
+            read_frame_raw(&mut fx).await.is_none(),
+            "no reply for a run that delivered nothing"
+        );
+        request_piece(&mut fx, 0).await;
+        let (got, ..) = read_piece(&mut fx).await;
+        assert_eq!(got, 0, "the stream stayed open");
+        assert_eq!(fetch.asked(), vec![(24, 55), (0, 7)]);
+    }
+
+    /// Every piece a run delivers nothing of is reported to the engine, as
+    /// the mirror's connection id: it asks elsewhere for them at once. A
+    /// piece the mirror serves is not reported, and a mirror the engine
+    /// does not listen to reports nothing.
+    #[tokio::test]
+    async fn the_pieces_a_mirror_gives_up_on_are_reported() {
+        let goffs = Arc::new((0..8u64).map(|k| k * 8).collect::<Vec<_>>());
+        let fetch = RunFetch::new(vec![Body::Dead]);
+        let (mut fx, mut reports) =
+            spawn_responder_reporting(fetch, goffs, vec![8u64; 8], 32, true).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        let mut reported = Vec::new();
+        while reported.len() < 4 {
+            let Some(taiji_bt::peer::AvailEvent::PieceFailed { peer, index }) =
+                reports.recv().await
+            else {
+                panic!("the report stream closed after {reported:?}");
+            };
+            assert_eq!(peer, 42, "the mirror's connection id");
+            reported.push(index);
+        }
+        reported.sort_unstable();
+        assert_eq!(
+            reported,
+            vec![3, 4, 5, 6],
+            "the failed piece and the three given up with it"
+        );
+        assert!(
+            read_frame_raw(&mut fx).await.is_none(),
+            "no reply for a run that delivered nothing"
+        );
+        request_piece(&mut fx, 0).await;
+        let (got, ..) = read_piece(&mut fx).await;
+        assert_eq!(got, 0, "the stream stayed open");
+        assert!(
+            matches!(reports.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "a served piece is not reported"
+        );
+
+        let goffs = Arc::new((0..8u64).map(|k| k * 8).collect::<Vec<_>>());
+        let fetch = RunFetch::new(vec![Body::Dead]);
+        let (mut fx, mut reports) =
+            spawn_responder_reporting(fetch, goffs, vec![8u64; 8], 32, false).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        assert!(
+            read_frame_raw(&mut fx).await.is_none(),
+            "no reply for a run that delivered nothing"
+        );
+        request_piece(&mut fx, 0).await;
+        let (got, ..) = read_piece(&mut fx).await;
+        assert_eq!(got, 0, "the stream stayed open");
+        assert!(
+            reports.try_recv().is_err(),
+            "a mirror the engine does not listen to reports nothing"
+        );
+    }
+
+    /// A piece is answered as soon as its bytes are in, while the rest of
+    /// its request is still coming: the body holds after its first chunk
+    /// and piece 3 is answered before the test lets the body continue.
+    #[tokio::test]
+    async fn a_piece_is_answered_while_the_rest_of_its_request_is_still_coming() {
+        let fetch = RunFetch::new(vec![Body::Held(8)]);
+        let mut fx = spawn_responder_run(fetch.clone(), 32).await;
+        engine_handshake(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        let _ = read_frame_raw(&mut fx).await;
+        for index in 3u32..7 {
+            request_piece(&mut fx, index).await;
+        }
+        let (got, ..) = read_piece(&mut fx).await;
+        assert_eq!(got, 3, "answered while the body was held");
+        fetch.release();
+        for index in 4u32..7 {
+            let (got, begin, block) = read_piece(&mut fx).await;
+            assert_eq!((got, begin), (index, 0));
+            assert_eq!(block, file_bytes(u64::from(index) * 8, 8));
+        }
+        assert_eq!(fetch.asked(), vec![(24, 55)], "one request throughout");
+    }
+
+    /// Reads the next part of a streamed body, driving its future; `None`
+    /// once the stream ended and its queued parts were read. The future is
+    /// dropped the moment it completes — a finished future must not be
+    /// polled again.
+    async fn next_part(
+        stream: &mut Option<BodyStreamFuture<'_>>,
+        rx: &mut mpsc::Receiver<Result<BodyPart, String>>,
+    ) -> Option<Result<BodyPart, String>> {
+        match stream {
+            None => rx.recv().await,
+            Some(live) => {
+                let mut ended = false;
+                let part = tokio::select! {
+                    _ = live => {
+                        ended = true;
+                        None
+                    }
+                    part = rx.recv() => part,
+                };
+                if ended {
+                    // What the stream queued last is still in the channel.
+                    *stream = None;
+                    return rx.recv().await;
+                }
+                part
+            }
+        }
+    }
+
+    /// The bytes a stream handed over before it ended or failed, and
+    /// whether it ended with the end marker.
+    async fn drain_stream(
+        stream: &mut Option<BodyStreamFuture<'_>>,
+        rx: &mut mpsc::Receiver<Result<BodyPart, String>>,
+    ) -> (Vec<u8>, Option<String>) {
+        let mut bytes = Vec::new();
+        while let Some(part) = next_part(stream, rx).await {
+            match part {
+                Ok(BodyPart::Chunk(chunk)) => bytes.extend_from_slice(&chunk),
+                Ok(BodyPart::End) => return (bytes, None),
+                Err(e) => return (bytes, Some(e)),
+            }
+        }
+        (bytes, Some("the stream ended without a word".to_string()))
+    }
+
+    /// Reads one request head from the socket (up to the empty line).
+    async fn read_head(sock: &mut tokio::net::TcpStream) {
+        let mut buf = vec![0u8; 1024];
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The streamed form against a local server, three arms: (a) a 206
+    /// body that arrives in two writes is handed over as it comes — the
+    /// first chunk is read while the server still holds the second — and
+    /// ends with the end marker; (b) a body that stops after its first
+    /// bytes is reported once and not tried again (three tries allowed, one
+    /// request seen: bytes that went out cannot be taken back); (c) the
+    /// same cut before `hold` bytes were handed over is tried again, and
+    /// the second attempt's whole body arrives.
+    #[tokio::test]
+    async fn http_stream_decision_table() {
+        let client = HttpClient::new(ClientConfig {
+            retry: taiji_http::retry::RetryPolicy {
+                max_tries: 3,
+                base_wait: Duration::from_millis(10),
+                max_wait: Duration::from_millis(50),
+            },
+            ..ClientConfig::default()
+        })
+        .unwrap_or_else(|e| panic!("client: {e}"));
+        let fetch = HttpRangeFetch {
+            client,
+            ctx: RequestCtx::default(),
+        };
+        let head = "HTTP/1.1 206 Partial Content\r\n\
+                    Content-Range: bytes 0-15/16\r\n\
+                    Content-Length: 16\r\nConnection: close\r\n\r\n";
+        let bind = || async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("bind: {e}"));
+            let addr = l.local_addr().unwrap_or_else(|e| panic!("addr: {e}"));
+            (l, format!("http://{addr}/p.bin"))
+        };
+
+        // (a) Two writes: the first chunk is handed over before the second.
+        let (l, url) = bind().await;
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = l.accept().await.unwrap_or_else(|e| panic!("accept: {e}"));
+            read_head(&mut sock).await;
+            sock.write_all(head.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("head: {e}"));
+            sock.write_all(&[1u8; 4])
+                .await
+                .unwrap_or_else(|e| panic!("write: {e}"));
+            let _ = go_rx.await;
+            let _ = sock.write_all(&[2u8; 12]).await;
+            let _ = sock.shutdown().await;
+        });
+        let (tx, mut rx) = mpsc::channel(WEBSEED_BODY_CHANNEL);
+        let mut stream = Some(fetch.fetch_range_streaming(&url, 0, 15, tx, 0));
+        let first = next_part(&mut stream, &mut rx)
+            .await
+            .unwrap_or_else(|| panic!("the stream ended before its first chunk"))
+            .unwrap_or_else(|e| panic!("the first part is a failure: {e}"));
+        match &first {
+            BodyPart::Chunk(c) => assert_eq!(
+                c.as_ref(),
+                [1u8; 4],
+                "the first write is handed over on its own"
+            ),
+            BodyPart::End => panic!("the stream ended before its body"),
+        }
+        go_tx
+            .send(())
+            .unwrap_or_else(|_| panic!("the server went away"));
+        let (bytes, fault) = drain_stream(&mut stream, &mut rx).await;
+        let _ = srv.await;
+        assert_eq!(fault, None, "the stream ends with the end marker");
+        assert_eq!(bytes, vec![2u8; 12], "the second write");
+
+        // (b) The body stops after 8 bytes, already handed over: one report, no second attempt.
+        let (l, url) = bind().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                read_head(&mut sock).await;
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&[3u8; 8]).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(WEBSEED_BODY_CHANNEL);
+        let mut stream = Some(fetch.fetch_range_streaming(&url, 0, 15, tx, 0));
+        let (bytes, fault) = drain_stream(&mut stream, &mut rx).await;
+        assert_eq!(bytes, vec![3u8; 8], "what arrived was handed over");
+        assert!(fault.is_some(), "the cut is reported, no end marker");
+        drop(stream);
+        drop(rx);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no second attempt");
+        srv.abort();
+
+        // (c) The first attempt stops after 2 bytes, under `hold` = 8: tried again.
+        let (l, url) = bind().await;
+        let srv = tokio::spawn(async move {
+            for attempt in 1..=2usize {
+                let (mut sock, _) = l
+                    .accept()
+                    .await
+                    .unwrap_or_else(|e| panic!("accept {attempt}: {e}"));
+                read_head(&mut sock).await;
+                sock.write_all(head.as_bytes())
+                    .await
+                    .unwrap_or_else(|e| panic!("head: {e}"));
+                let sent = if attempt == 1 { 2 } else { 16 };
+                sock.write_all(&vec![4u8; sent])
+                    .await
+                    .unwrap_or_else(|e| panic!("write: {e}"));
+                let _ = sock.shutdown().await;
+            }
+        });
+        let (tx, mut rx) = mpsc::channel(WEBSEED_BODY_CHANNEL);
+        let mut stream = Some(fetch.fetch_range_streaming(&url, 0, 15, tx, 8));
+        let (bytes, fault) = drain_stream(&mut stream, &mut rx).await;
+        let _ = srv.await;
+        assert_eq!(fault, None, "the second attempt completes");
+        assert_eq!(
+            bytes,
+            vec![4u8; 16],
+            "the whole body, nothing of the cut attempt"
+        );
+    }
+
     /// RetryPolicy group exhaustion counting: a local 500 server +
     /// max_tries=3 → the server receives exactly 3 requests and the fetch
     /// fails (the webseed wiring of taiji-http's consumer-driven retry; the
@@ -2709,6 +3877,7 @@ mod tests {
             webseed_peer_id("http://webseed.test/payload"),
             goffs,
             vec![PIECE, PIECE],
+            0,
         );
         let root = CancellationToken::new();
         tokio::spawn(responder.run(remote, root.child_token()));

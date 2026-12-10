@@ -24,7 +24,7 @@
 //! is never attached.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -123,12 +123,50 @@ type Log<T> = Arc<Mutex<Vec<T>>>;
 type Asked = (String, Option<(u64, u64)>);
 
 /// What one mirror holds of the file.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Holds {
     /// The whole file.
     All,
     /// Nothing (every request is a missing target).
     Nothing,
+    /// Everything but one range ([`OneShort`]).
+    AllButOne(Arc<OneShort>),
+}
+
+/// A mirror with everything of the file but one range: it answers until
+/// `after` answers are out, then lacks the range asked for next for good
+/// (a 404, as a mirror without that part answers) and goes on answering
+/// every range that does not touch it.
+struct OneShort {
+    after: usize,
+    answered: AtomicUsize,
+    /// The range refused (`Some` once it was asked for).
+    refused: Mutex<Option<(u64, u64)>>,
+}
+
+impl OneShort {
+    fn new(after: usize) -> Arc<Self> {
+        Arc::new(Self {
+            after,
+            answered: AtomicUsize::new(0),
+            refused: Mutex::new(None),
+        })
+    }
+
+    /// Whether the request for `range` touches what the mirror lacks:
+    /// the first range asked for once `after` answers are out marks it,
+    /// and every range overlapping it is refused, whatever the request's
+    /// own boundaries (a single piece of it in the endgame as well).
+    fn denies(&self, range: Option<(u64, u64)>) -> bool {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| panic!("{e}"));
+        if refused.is_none()
+            && self.answered.load(Ordering::SeqCst) >= self.after
+            && let Some(range) = range
+        {
+            *refused = Some(range);
+        }
+        refused.is_some_and(|(from, to)| range.is_some_and(|(s, e)| s <= to && e >= from))
+    }
 }
 
 /// The mirror behind a request target: what it holds, the pause before
@@ -181,6 +219,9 @@ where
         .await
         .unwrap_or_else(|e| panic!("bind: {e}"));
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    // One copy of the content, shared by every connection (a mirror asked
+    // for whole groups runs four connections at once).
+    let content = Arc::new(content);
     let targets = Arc::new(Mutex::new(Vec::new()));
     let logged = Arc::clone(&targets);
     let ranges: Log<Asked> = Arc::new(Mutex::new(Vec::new()));
@@ -191,7 +232,7 @@ where
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let content = content.clone();
+            let content = Arc::clone(&content);
             let logged = Arc::clone(&logged);
             let route = Arc::clone(&route);
             let range_log = Arc::clone(&range_log);
@@ -241,11 +282,16 @@ where
                         .unwrap_or_else(|e| panic!("{e}"))
                         .push((target.clone(), range));
                     let len = content.len() as u64;
+                    let denied = match &mirror.holds {
+                        Holds::AllButOne(short) => short.denies(range),
+                        _ => false,
+                    };
                     let inside = |s: u64, e: u64| {
                         s <= e
                             && e < len
+                            && !denied
                             && match mirror.holds {
-                                Holds::All => true,
+                                Holds::All | Holds::AllButOne(_) => true,
                                 Holds::Nothing => false,
                             }
                     };
@@ -265,13 +311,18 @@ where
                             format!("Content-Range: bytes {s}-{e}/{len}\r\n"),
                             &content[s as usize..=e as usize],
                         )),
-                        None if mirror.holds == Holds::All => Some((
+                        None if matches!(mirror.holds, Holds::All | Holds::AllButOne(_)) => Some((
                             "200 OK",
                             format!("Content-Range: bytes 0-{}/{}\r\n", len - 1, len),
                             &content[..],
                         )),
                         _ => None,
                     };
+                    if let Holds::AllButOne(short) = &mirror.holds
+                        && answer.is_some()
+                    {
+                        short.answered.fetch_add(1, Ordering::SeqCst);
+                    }
                     let Some((status, head_extra, body)) = answer else {
                         let body = &b"not found\n"[..];
                         let head = format!(
@@ -578,43 +629,105 @@ async fn scout_attaches_the_one_entry_of_a_long_list_that_answers() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// A mirror that cannot serve one group of what it is asked for — it
+/// lacks that range and answers 404 for it, whatever the boundaries of
+/// the request — does not keep the download from its end: it reports the
+/// group, what it owes of the group goes back to the pool, and the group
+/// is fetched from the other mirror; the download completes and verifies.
+#[tokio::test]
+async fn a_group_a_mirror_cannot_serve_is_fetched_elsewhere_at_once() {
+    let content = test_content_of(64 * PIECE_LEN as usize);
+    let tmp = scratch("group-refused");
+    let short = OneShort::new(3);
+    let (origin, _, ranges) = spawn_mirrors_with_ranges(content.clone(), {
+        let short = Arc::clone(&short);
+        move |path| {
+            if path == b"/short/blob.bin" {
+                Some(Mirror::new(
+                    Holds::AllButOne(Arc::clone(&short)),
+                    Duration::ZERO,
+                ))
+            } else if path == b"/full/blob.bin" {
+                Some(Mirror::new(Holds::All, Duration::ZERO))
+            } else {
+                None
+            }
+        }
+    })
+    .await;
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/short/"), format!("{origin}/full/")],
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (from, to) = short
+        .refused
+        .lock()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("the short mirror was never asked for a fourth range"));
+    let asked = logged_ranges(&ranges);
+    assert!(
+        asked.iter().any(|(target, range)| {
+            target == "/full/blob.bin" && range.is_some_and(|(s, e)| s <= to && e >= from)
+        }),
+        "the other mirror fetched the refused range {from}..={to}: {asked:?}"
+    );
+}
+
 /// A probed entry past the ceiling (the cap plus the scout's extra) waits
 /// as a spare and takes the slot of the first webseed that leaves.
-/// Seventeen mirrors answer; the full one answers slowest (200ms on every
+/// Seventeen mirrors answer; the full one answers slowest (400ms on every
 /// answer), so sixteen others have filled the ceiling when it is handed
 /// over. The first of those sixteen serves everything until the full
 /// one's probe is answered and fails everything after — a webseed is
-/// closed for three failed pieces — and the full one then fetches pieces:
-/// nothing but a freed slot lets it.
+/// closed for three failed requests — and the full one then fetches pieces
+/// right away: nothing but a freed slot lets it, and a mirror that fails
+/// reports what it gave up on instead of leaving those pieces look in
+/// flight (the first mirror would then wait for its next round of
+/// answers between two failures).
 #[tokio::test]
 async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
-    // Small pieces, many of them: a webseed is given at most one new
-    // piece per dispatch round, so the download has to keep running while
-    // the slot is freed and taken (a round every 100ms, 512 pieces).
+    // Small pieces, many of them. A mirror asked for whole groups holds
+    // four groups of sixteen pieces in flight, so the fifteen slow mirrors
+    // (3000ms per answer) still hold their first 960 pieces when the slot
+    // changes hands and most of the torrent is left to ask for.
     const PIECE: u32 = 64 * 1024;
-    let content = test_content_of(512 * PIECE as usize);
+    let content = test_content_of(2048 * PIECE as usize);
     let tmp = scratch("scout-spare");
     let turned = Arc::new(AtomicBool::new(false));
     let trip = Arc::clone(&turned);
     let full = b"/all/blob.bin".as_slice();
     let (origin, targets) = spawn_mirrors(content.clone(), move |path| {
         let mirror = if path == full {
-            // The full mirror: 200ms on every answer, so it is always
+            // The full mirror: 400ms on every answer, so it is always
             // handed over last; answering its probe turns the first
             // mirror bad.
             Mirror {
                 trips: Some(Arc::clone(&trip)),
-                ..Mirror::new(Holds::All, Duration::from_millis(200))
+                ..Mirror::new(Holds::All, Duration::from_millis(400))
             }
-        } else if path == b"/x/blob.bin".as_slice() && turned.load(Ordering::SeqCst) {
-            Mirror::new(Holds::Nothing, Duration::ZERO)
+        } else if path == b"/x/blob.bin".as_slice() {
+            let mut mirror = Mirror {
+                probe_pause: Some(Duration::ZERO),
+                ..Mirror::new(Holds::All, Duration::from_millis(300))
+            };
+            if turned.load(Ordering::SeqCst) {
+                mirror.holds = Holds::Nothing;
+                mirror.pause = Duration::ZERO;
+            }
+            mirror
         } else {
             // The others: a probe answered at once (the entry is near), a
-            // piece 100ms later — fast enough for rounds, slow enough for
-            // the work to outlast them.
+            // piece 3000ms later, so that the first mirror's three failed
+            // requests come and go while most pieces are still unasked.
             Mirror {
                 probe_pause: Some(Duration::ZERO),
-                ..Mirror::new(Holds::All, Duration::from_millis(100))
+                ..Mirror::new(Holds::All, Duration::from_millis(3000))
             }
         };
         Some(mirror)
@@ -633,7 +746,8 @@ async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
     );
     // The engine asks for the probe (64 KiB) at once; a whole piece is
     // only ever asked by an attached webseed.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(20);
     let mut piece_fetches = 0;
     while tokio::time::Instant::now() < deadline {
         piece_fetches = logged_targets(&targets)
@@ -645,12 +759,21 @@ async fn scout_entry_past_the_ceiling_takes_a_freed_slot() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let waited = started.elapsed();
     root.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(10), &mut engine).await;
+    let mut tally: Vec<(String, usize)> = Vec::new();
+    for t in logged_targets(&targets) {
+        match tally.iter_mut().find(|(p, _)| *p == t) {
+            Some((_, n)) => *n += 1,
+            None => tally.push((t, 1)),
+        }
+    }
     assert!(
-        piece_fetches > 1,
-        "the waiting entry must fetch pieces once a webseed left, got {} request(s) for it",
-        piece_fetches
+        piece_fetches > 1 && waited < Duration::from_secs(3),
+        "the waiting entry must fetch pieces at once once a webseed left: {} request(s) for it in {waited:?}; targets {:?}",
+        piece_fetches,
+        tally
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -783,4 +906,74 @@ async fn the_answering_entry_behind_silent_ones_is_attached_without_waiting_for_
         started.elapsed()
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A url-list mirror is asked for whole groups of adjacent pieces and
+/// answers each group with one range request (`BH_WEBSEED_RUN_BYTES`, 1
+/// MiB by default = two 512 KiB pieces here): on 64 pieces from one local
+/// mirror nearly every request carries two pieces — the mirror is asked
+/// two at a time, and the next pair starts where the previous chain ends.
+/// Every request starts at a piece boundary, covers whole pieces and at
+/// most 1 MiB, each piece is fetched exactly once, and the download
+/// completes and verifies. (Piece by piece the mirror would see 64
+/// single-piece requests.)
+#[tokio::test]
+async fn a_mirror_is_asked_for_whole_groups_of_pieces() {
+    let content = test_content_of(64 * PIECE_LEN as usize);
+    let tmp = scratch("piece-groups");
+    let (origin, _, ranges) = spawn_mirrors_with_ranges(content.clone(), |path| {
+        (path == b"/payload.bin".as_slice()).then(|| Mirror::new(Holds::All, Duration::ZERO))
+    })
+    .await;
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        vec![format!("{origin}/payload.bin")],
+        None,
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let piece = u64::from(PIECE_LEN);
+    // The scout's probe of the entry is not a piece request.
+    let asked: Vec<(u64, u64)> = logged_ranges(&ranges)
+        .into_iter()
+        .filter_map(|(_, range)| range)
+        .filter(|&(_, e)| e != PROBE_LEN - 1)
+        .collect();
+    for &(s, e) in &asked {
+        let len = e - s + 1;
+        assert_eq!(
+            s % piece,
+            0,
+            "a request starts at a piece boundary: {s}..={e}"
+        );
+        assert_eq!(len % piece, 0, "a request covers whole pieces: {s}..={e}");
+        assert!(
+            len <= 1024 * 1024,
+            "a request covers at most 1 MiB: {s}..={e}"
+        );
+    }
+    let pieces = content.len() as u64 / piece;
+    let requested: u64 = asked.iter().map(|&(s, e)| (e - s + 1) / piece).sum();
+    assert_eq!(
+        requested, pieces,
+        "every piece once, no piece fetched twice"
+    );
+    // The last pieces are asked for in the endgame mode, piece by piece
+    // and from several holders; the rest comes in two-piece requests.
+    let paired: u64 = asked
+        .iter()
+        .filter(|&&(s, e)| e - s + 1 == 2 * piece)
+        .map(|_| 2)
+        .sum();
+    assert!(
+        paired * 8 >= pieces * 5,
+        "at least five eighths of the pieces come in two-piece requests, asked: {asked:?}"
+    );
+    assert!(
+        asked.len() <= 44,
+        "far fewer requests than pieces ({pieces}), asked: {asked:?}"
+    );
 }

@@ -1852,6 +1852,7 @@ async fn build_faces(
                 // starts at zero capacity — the first round grows it to the
                 // face's piece count).
                 dispatch_scratch: Default::default(),
+                dispatch_refill: false,
                 blocks_sent: std::collections::HashMap::new(),
                 // Face-level read pool: the serve-read service shared by all
                 // of the face's connections (disk reads move out of the peer

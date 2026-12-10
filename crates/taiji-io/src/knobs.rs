@@ -49,6 +49,7 @@
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
 //! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
+//! | `BH_WEBSEED_RUN_BYTES` | 1048576 | u64 after trim, fail->1048576, clamp [0, 67108864]; 0 = a piece per request |
 //! | `BH_NOFILE_RAISE` | on | exactly `"0"` = off; else on |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
@@ -657,6 +658,40 @@ fn webseed_scout_parallel_of_raw(raw: Option<&str>) -> usize {
         .filter(|n| *n > 0)
         .unwrap_or(WEBSEED_SCOUT_PARALLEL_DEFAULT)
         .min(1024)
+}
+
+/// The default of `BH_WEBSEED_RUN_BYTES`: the one source for the knob's
+/// parse table.
+pub const WEBSEED_RUN_BYTES_DEFAULT: u64 = 1024 * 1024;
+
+/// `BH_WEBSEED_RUN_BYTES` (registry in the module docs): how many bytes
+/// one range request to a url-list mirror covers at most. Torrent pieces
+/// that lie next to each other and are asked for together are fetched with
+/// one request of up to this size, handed over piece by piece as the body
+/// arrives; `u64` parse after trim; parse failure/unset -> 1 MiB; above
+/// 64 MiB -> 64 MiB. On a path with a long round trip every request waits
+/// for its first byte, so a larger request gets far more out of a
+/// connection: measured against two mirrors abroad, four connections
+/// each, 1 MiB per request moved 2.7-3.9 times the bytes of 256 KiB per
+/// request.
+///
+/// With it on the engine plays its part: a mirror whose pieces are small
+/// enough is asked for whole groups of up to this many bytes, four groups
+/// in flight; and a mirror that gives up on a piece, or leaves, hands
+/// back what it still owes at once. `0` = all of that off, the earlier
+/// form: one piece per request, each fetched as soon as it is asked for.
+///
+/// Read timing: each time a url-list mirror is attached, registers or
+/// leaves (not on any per-block path).
+pub fn webseed_run_bytes() -> u64 {
+    webseed_run_bytes_of_raw(std::env::var("BH_WEBSEED_RUN_BYTES").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_run_bytes_of_raw(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(WEBSEED_RUN_BYTES_DEFAULT)
+        .min(64 * 1024 * 1024)
 }
 
 /// `BH_NOFILE_RAISE` (registry in the module docs): exactly `"0"` = off
@@ -1960,6 +1995,10 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_RUN_BYTES",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_NOFILE_RAISE",
         deprecated: None,
     },
@@ -2438,6 +2477,32 @@ mod tests {
         assert!(nofile_raise_enabled_of_raw(Some("off")));
         assert!(nofile_raise_enabled_of_raw(Some("")));
         assert!(nofile_raise_enabled_of_raw(None), "unset = raise");
+
+        assert_eq!(
+            webseed_run_bytes_of_raw(None),
+            WEBSEED_RUN_BYTES_DEFAULT,
+            "unset = 1 MiB per request"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("x")),
+            WEBSEED_RUN_BYTES_DEFAULT,
+            "invalid = default"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("0")),
+            0,
+            "0 = a piece per request"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some(" 4194304 ")),
+            4 * 1024 * 1024,
+            "trimmed"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("999999999999")),
+            64 * 1024 * 1024,
+            "clamped to 64 MiB"
+        );
     }
 
     /// `BH_REISSUE_CEIL_SECS` parse table: default/invalid -> 5 (the

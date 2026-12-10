@@ -434,6 +434,13 @@ unit tests never sleep (the silent.rs / redial.rs style).
   entries — and attaches only what answers, the nearest first: an entry
   joins as a webseed the moment its probe completes, and a mirror that is
   down, or does not answer within the probe timeout, never takes a slot.
+  The probes start at once, up to `BH_WEBSEED_SCOUT_PARALLEL` (64) in
+  flight in the whole process, and an entry past the gate starts as soon
+  as any probe completes — so a probe completes roughly in the order of
+  its round trip, which is the order the entries are attached in. A
+  narrow gate runs the probes in waves as long as the probe timeout, and
+  a mirror that answers in a few hundred milliseconds is then reached
+  after its slot was taken by one that took two seconds.
   At most `BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_EXTRA` are attached at
   once; past that the answering entries wait and take the slot of a
   webseed that is closed. `BH_WEBSEED_SCOUT=0` turns the probing off (the

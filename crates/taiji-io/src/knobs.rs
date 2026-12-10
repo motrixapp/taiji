@@ -47,6 +47,7 @@
 //! | `BH_WEBSEED_SCOUT` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_SCOUT_FIRST` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
+//! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
@@ -630,6 +631,31 @@ fn webseed_scout_extra_of_raw(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(8)
         .min(64)
+}
+
+/// The default of `BH_WEBSEED_SCOUT_PARALLEL`: the one source for the
+/// knob's parse table and for the probe gate's own tests.
+pub const WEBSEED_SCOUT_PARALLEL_DEFAULT: usize = 64;
+
+/// `BH_WEBSEED_SCOUT_PARALLEL` (registry in the module docs): how many
+/// url-list probes are in flight at once in the whole process (every
+/// torrent's probing shares the gate); `usize` parse after trim; parse
+/// failure/unset/0 -> 64. 64 lets a default candidate list start all but
+/// a few of its probes at once; 16 is the earlier cadence (probes in
+/// waves as long as the probe timeout, an entry that answered in a few
+/// hundred milliseconds reached seconds after ones that took two).
+///
+/// Read timing: **first probe** — the gate is built once per process.
+pub fn webseed_scout_parallel() -> usize {
+    webseed_scout_parallel_of_raw(std::env::var("BH_WEBSEED_SCOUT_PARALLEL").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_parallel_of_raw(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(WEBSEED_SCOUT_PARALLEL_DEFAULT)
+        .min(1024)
 }
 
 /// `BH_WEBSEED_SCOUT_FIRST` (registry in the module docs): exactly `"0"`
@@ -1910,6 +1936,10 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_SCOUT_PARALLEL",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_WEBSEED_SCOUT_PROBES",
         deprecated: None,
     },
@@ -2329,6 +2359,24 @@ mod tests {
         assert_eq!(webseed_scout_extra_of_raw(Some(" 16 ")), 16, "trimmed");
         assert_eq!(webseed_scout_extra_of_raw(Some("0")), 0, "0 = refill only");
         assert_eq!(webseed_scout_extra_of_raw(Some("999")), 64, "clamped to 64");
+
+        assert_eq!(
+            webseed_scout_parallel_of_raw(None),
+            WEBSEED_SCOUT_PARALLEL_DEFAULT,
+            "unset = the default gate"
+        );
+        assert_eq!(webseed_scout_parallel_of_raw(Some("0")), 64, "0 = default");
+        assert_eq!(
+            webseed_scout_parallel_of_raw(Some("x")),
+            64,
+            "invalid = default"
+        );
+        assert_eq!(webseed_scout_parallel_of_raw(Some(" 16 ")), 16, "trimmed");
+        assert_eq!(
+            webseed_scout_parallel_of_raw(Some("99999")),
+            1024,
+            "clamped to 1024"
+        );
 
         assert_eq!(webseed_scout_probes_of_raw(None), 64, "unset = 64 probes");
         assert_eq!(

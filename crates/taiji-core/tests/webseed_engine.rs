@@ -744,3 +744,43 @@ async fn a_mirror_that_does_not_answer_is_asked_once_and_never_attached() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// The one entry of a list that answers sits behind twenty-three that
+/// never do. Its probe must not wait for them: with the probes run a few
+/// at a time the answering mirror would be reached only after the silent
+/// ones ran into the probe timeout (2.5s), and the download would sit
+/// that out first.
+#[tokio::test]
+async fn the_answering_entry_behind_silent_ones_is_attached_without_waiting_for_them() {
+    let content = test_content_of(2 * 1024 * 1024);
+    let tmp = scratch("probe-gate");
+    let (origin, _, _) = spawn_mirrors_with_ranges(content.clone(), |path| {
+        if path.starts_with(b"/hang-".as_slice()) {
+            // Far longer than the probe timeout.
+            Some(Mirror::new(Holds::All, Duration::from_secs(60)))
+        } else if path == b"/pub/blob.bin".as_slice() {
+            Some(Mirror::new(Holds::All, Duration::ZERO))
+        } else {
+            None
+        }
+    })
+    .await;
+    let mut url_list: Vec<String> = (0..23).map(|k| format!("{origin}/hang-{k}/")).collect();
+    url_list.push(format!("{origin}/pub/"));
+    let started = std::time::Instant::now();
+    let (root, engine) = webseed_engine(
+        tmp.clone(),
+        PIECE_LEN,
+        piece_roots(&content),
+        content.len() as u64,
+        url_list,
+        Some("blob.bin"),
+    );
+    complete_and_verify(&root, engine, &tmp, &content).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2000),
+        "the answering entry waited behind the silent ones: {:?}",
+        started.elapsed()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

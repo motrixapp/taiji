@@ -83,7 +83,7 @@
 //! In scope: the BT wire responder (`WebseedResponder`), the piece prefetch
 //! cache and failure semantics, the fetch seam ([`RangeFetch`]), and the
 //! probe-and-rank of a long url-list ([`scout_webseeds`]: which entries
-//! past the cap are alive and which answered nearest). Out of scope:
+//! answer and which answered nearest). Out of scope:
 //! url-list parsing/option chain (the metainfo/session config face),
 //! pseudo-peer assembly and the live-slot bookkeeping
 //! (`run::dial::attach_webseeds`), the HTTP transport itself (taiji-http).
@@ -320,9 +320,6 @@ pub(crate) fn scout_backfill(live: usize, ceiling: usize, spares: usize) -> usiz
 
 /// How long the scout waits for the last probe before it gives up on it.
 const SCOUT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-/// Probes in flight at once (a handful of TLS handshakes at a time; a mirror
-/// sees one small request).
-const SCOUT_CONCURRENCY: usize = 16;
 /// One probe's whole budget (connect, TLS, the range): a mirror that cannot
 /// answer this fast is not near.
 const SCOUT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
@@ -331,6 +328,25 @@ const SCOUT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 /// the fetches that follow.
 const SCOUT_PROBE_BYTES: u64 = 64 * 1024;
 
+/// The probe gate, shared by every scout in the process: how many probes
+/// are in flight at once. [`scout_webseeds`] takes it from
+/// `BH_WEBSEED_SCOUT_PARALLEL` (default 64), built once on first use.
+///
+/// The gate's width is what keeps the hand-over order honest. Every probe
+/// is spawned at once and takes its turn on the gate inside its task, and
+/// a waiting probe starts as soon as any probe completes — so with a
+/// gate this wide a probe completes roughly in the order of its round
+/// trip, which is the order its entry is attached in. A narrow gate runs
+/// the probes in waves as long as the probe timeout (the entries that
+/// fail hold their permits until they time out) and which entries make up
+/// a wave is up to the scheduler: a mirror that answers in a few hundred
+/// milliseconds is then reached after its slot was taken by one that took
+/// two seconds. 64 also bounds the probe sockets of the whole process.
+fn scout_gates() -> &'static Arc<Semaphore> {
+    static GATES: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    GATES.get_or_init(|| Arc::new(Semaphore::new(taiji_io::knobs::webseed_scout_parallel())))
+}
+
 /// What the scout did, for its closing log line.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScoutSummary {
@@ -338,17 +354,39 @@ pub(crate) struct ScoutSummary {
     pub(crate) alive: usize,
 }
 
-/// Probe `candidates` (list order; position in the deduplicated url-list,
-/// the entry, its fetch URL) and hand every entry that answers to
-/// `attach` the moment its probe completes — the nearest first, none
-/// waiting for the rest. A probe is one range at the start of the
-/// `content_len`-byte file through `fetch`; the entry is alive when
-/// exactly that many bytes come back within the probe timeout.
+/// Probe `candidates` (position in the deduplicated url-list, the entry,
+/// its fetch URL) and hand every entry that answers to `attach` the moment
+/// its probe completes, none waiting for the rest — with the wide gate
+/// ([`scout_gates`]) that is the nearest first. A probe is one range at
+/// the start of the `content_len`-byte file through `fetch`; the entry is
+/// alive when exactly that many bytes come back within the probe timeout.
+///
+/// [`scout_webseeds`] on the process-wide gate ([`scout_gates`]).
 pub(crate) async fn scout_webseeds(
     fetch: Arc<dyn RangeFetch>,
     candidates: Vec<(usize, String, String)>,
     content_len: u64,
     attach: mpsc::Sender<ScoutedWebseed>,
+) -> ScoutSummary {
+    scout_webseeds_on(
+        fetch,
+        candidates,
+        content_len,
+        attach,
+        Arc::clone(scout_gates()),
+    )
+    .await
+}
+
+/// [`scout_webseeds`] on the given gate: at most its permits probes are in
+/// flight at once (the test seam — a private gate keeps a test's probes
+/// clear of the other tests').
+pub(crate) async fn scout_webseeds_on(
+    fetch: Arc<dyn RangeFetch>,
+    candidates: Vec<(usize, String, String)>,
+    content_len: u64,
+    attach: mpsc::Sender<ScoutedWebseed>,
+    gates: Arc<Semaphore>,
 ) -> ScoutSummary {
     let probe_len = SCOUT_PROBE_BYTES.min(content_len);
     // Every probe is spawned at once and takes its turn on the gate
@@ -356,7 +394,6 @@ pub(crate) async fn scout_webseeds(
     // waits on a reader (the results are read once the spawning is done).
     let (results_tx, mut results_rx) =
         mpsc::channel::<Result<ScoutedWebseed, ()>>(candidates.len());
-    let gates = Arc::new(Semaphore::new(SCOUT_CONCURRENCY));
     let mut probes = tokio::task::JoinSet::new();
     for (index, entry, fetch_url) in candidates {
         let gates = Arc::clone(&gates);
@@ -1467,6 +1504,140 @@ mod tests {
             .flatten()
     }
 
+    /// A private gate as wide as the default one: a test's probes never
+    /// queue behind another test's.
+    fn wide_gate() -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(
+            taiji_io::knobs::WEBSEED_SCOUT_PARALLEL_DEFAULT,
+        ))
+    }
+
+    /// [ProbeFetch] that also counts how many probes are in flight at once.
+    struct CountingFetch {
+        live: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    impl RangeFetch for CountingFetch {
+        fn fetch_range<'a>(
+            &'a self,
+            url: &'a str,
+            start: u64,
+            end_inclusive: u64,
+        ) -> RangeFetchFuture<'a> {
+            Box::pin(async move {
+                let live = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(live, Ordering::SeqCst);
+                let out = ProbeFetch.fetch_range(url, start, end_inclusive).await;
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                out
+            })
+        }
+    }
+
+    /// A probe that waits for the gate does not wait for a slow probe: it
+    /// starts the moment any probe completes, and a failing one completes
+    /// early. So the entry that answers in 50ms is handed over long before
+    /// the two that take two seconds, even though it was behind both.
+    #[tokio::test]
+    async fn a_probe_waiting_for_the_gate_starts_at_the_first_completion() {
+        let candidates = vec![
+            (
+                0,
+                "https://slow.ok.a/".to_string(),
+                "https://slow.ok.a/2000/f".to_string(),
+            ),
+            (
+                1,
+                "https://slow.ok.b/".to_string(),
+                "https://slow.ok.b/2000/f".to_string(),
+            ),
+            (
+                2,
+                "https://dead.c/".to_string(),
+                "https://dead.c/100/f".to_string(),
+            ),
+            (
+                3,
+                "https://ok.d/".to_string(),
+                "https://ok.d/50/f".to_string(),
+            ),
+        ];
+        let (attach, mut handed) = mpsc::channel(16);
+        let scout = tokio::spawn(scout_webseeds_on(
+            Arc::new(ProbeFetch),
+            candidates,
+            64 * 1024,
+            attach,
+            Arc::new(Semaphore::new(3)),
+        ));
+        let first = handed_within(&mut handed, 700).await;
+        assert_eq!(first.map(|s| s.index), Some(3), "the quick one goes first");
+        let next = handed_within(&mut handed, 700).await;
+        assert!(
+            next.is_none(),
+            "the slow probes take two seconds; got {:?}",
+            next.map(|s| s.index)
+        );
+        let summary = tokio::time::timeout(Duration::from_secs(10), scout)
+            .await
+            .unwrap_or_else(|_| panic!("the scout did not finish"))
+            .unwrap_or_else(|e| panic!("join: {e}"));
+        assert_eq!((summary.probed, summary.alive), (4, 3));
+    }
+
+    /// The gate is one for the whole process: two scouts probing at the
+    /// same time never have more probes in flight than it permits, and
+    /// every answering entry of both still comes through.
+    #[tokio::test]
+    async fn two_scouts_share_one_gate() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let candidates = |host: &str| {
+            (0..4)
+                .map(|i| {
+                    (
+                        i,
+                        format!("https://{host}/"),
+                        format!("https://{host}/150/f"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (attach_a, mut handed_a) = mpsc::channel(16);
+        let (attach_b, mut handed_b) = mpsc::channel(16);
+        let gate = Arc::new(Semaphore::new(2));
+        let fetch = Arc::new(CountingFetch {
+            live: Arc::clone(&live),
+            peak: Arc::clone(&peak),
+        });
+        let (a, b) = tokio::join!(
+            scout_webseeds_on(
+                Arc::clone(&fetch) as Arc<dyn RangeFetch>,
+                candidates("ok.a"),
+                64 * 1024,
+                attach_a,
+                Arc::clone(&gate),
+            ),
+            scout_webseeds_on(
+                Arc::clone(&fetch) as Arc<dyn RangeFetch>,
+                candidates("ok.b"),
+                64 * 1024,
+                attach_b,
+                gate,
+            ),
+        );
+        assert_eq!((a.probed, a.alive, b.probed, b.alive), (4, 4, 4, 4));
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "two permits, two probes at most"
+        );
+        assert_eq!(live.load(Ordering::SeqCst), 0, "every permit is released");
+        while handed_a.try_recv().is_ok() {}
+        while handed_b.try_recv().is_ok() {}
+    }
+
     /// Every alive entry is handed over the moment its probe completes —
     /// the nearest first, and while slower probes are still running; a
     /// dead entry is never handed over.
@@ -1495,11 +1666,12 @@ mod tests {
             ),
         ];
         let (attach, mut handed) = mpsc::channel(16);
-        let scout = tokio::spawn(scout_webseeds(
+        let scout = tokio::spawn(scout_webseeds_on(
             Arc::new(ProbeFetch),
             candidates,
             64 * 1024,
             attach,
+            wide_gate(),
         ));
         // The 100ms probe, long before the 1500ms one is done.
         let first = handed_within(&mut handed, 700)
@@ -1553,7 +1725,13 @@ mod tests {
         };
         let summary = tokio::time::timeout(
             Duration::from_secs(10),
-            scout_webseeds(Arc::new(ProbeFetch), candidates, 64 * 1024, attach),
+            scout_webseeds_on(
+                Arc::new(ProbeFetch),
+                candidates,
+                64 * 1024,
+                attach,
+                wide_gate(),
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("the scout did not finish"));
@@ -1592,7 +1770,8 @@ mod tests {
             ),
         ];
         let (attach, mut handed) = mpsc::channel(16);
-        let summary = scout_webseeds(Arc::new(ProbeFetch), candidates, 4096, attach).await;
+        let summary =
+            scout_webseeds_on(Arc::new(ProbeFetch), candidates, 4096, attach, wide_gate()).await;
         assert_eq!((summary.probed, summary.alive), (3, 1));
         let mut got = Vec::new();
         while let Some(s) = handed.recv().await {

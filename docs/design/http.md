@@ -1532,7 +1532,10 @@ and delivers nothing. Nothing bounded that: the task stayed active at
 no progress for good. The patience bounds it as it bounds silence.
 When no byte of the file has landed for `--http-offline-wait`, the
 next cut ends the task (`NetworkWait::note_cut`: "no byte of the file
-has arrived for 600s (gave up: --http-offline-wait 600s): …"). A byte
+has arrived for 600s (gave up: --http-offline-wait 600s): …"). Once it
+has, a request on another connection that gets no answer before the
+task has ended is refused with the same reason, not with a network
+silence that lasted no time. A byte
 starts the patience over, a patience of zero never gives up, here as
 everywhere, and a failure the source reported is not judged by it —
 its own budget is.
@@ -2004,7 +2007,8 @@ failure arm above.
   other source is still writing.
 - The patience (`--http-offline-wait`, default 600s; 0 = never give
   up): the task gives up when the stretch without an answer is as long
-  as the patience, and keeps giving up until an answer comes (`GaveUp`:
+  as the patience, and keeps giving up until an answer comes, each
+  time with the reason that ran out (`GaveUp`:
   "no answer from the network for 600s (gave up: --http-offline-wait
   600s): …") — and when no byte of the file has landed for as long,
   whatever its sources answered in between: a cut, and only a cut, is

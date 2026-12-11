@@ -583,6 +583,74 @@ async fn sack_fast_retransmit() {
     }
 }
 
+/// A selective ack may take packets from the middle of the outgoing queue:
+/// the lost packet stays, the received ones behind it leave, the ones past
+/// the bitmap stay - the queue then has a hole and the connection must go
+/// on (BEP-29 "Selective ACK": the bitmap starts at ack_nr+2 and is
+/// bounded, so a hole is the normal shape after a loss).
+#[tokio::test]
+async fn selective_ack_hole_keeps_the_connection_usable() {
+    let mut ep = TestEndpoint::initiator(UtpConfig::default());
+    let (feed_id, _peer_seq) = handshake(&mut ep).await;
+    let payload = vec![0xabu8; 300];
+    let mut seqs = Vec::new();
+    for _ in 0..5 {
+        ep.stream.write_all(&payload).await.expect_ok();
+        let (d, got) = ep.recv_type(PacketType::Data).await;
+        assert_eq!(got, payload);
+        seqs.push(d.seq_nr);
+    }
+
+    // Cumulative ack of the first packet, selective ack of the third and
+    // fourth: seqs[1] (lost) and seqs[4] (not received yet) both stay
+    // queued, with a hole between them. Two sacked packets are short of
+    // the fast-retransmit threshold, so nothing is resent here.
+    let base = seqs[0];
+    let mut mask = [0u8; 4];
+    for &s in &seqs[2..4] {
+        let idx = (s.wrapping_sub(base) as i16 - 2) as usize;
+        mask[idx / 8] |= 1 << (idx % 8);
+    }
+    let ack_h = peer_header(PacketType::State, feed_id, 0x4100, base);
+    ep.feed(ack_h, Some(&mask), &[]).await;
+
+    // The driver lives: the next write goes out with the next sequence
+    // number (queued packets still consume seq_nr one by one).
+    ep.stream.write_all(&payload).await.expect_ok();
+    let (d, got) = ep.recv_type(PacketType::Data).await;
+    assert_eq!(got, payload);
+    let last = seqs[4].wrapping_add(1);
+    assert_eq!(d.seq_nr, last);
+
+    // Cumulative ack past every queued packet, then a normal close: the
+    // queue drains (the scattered entries included) and the FIN is the
+    // last packet.
+    ep.feed(
+        peer_header(PacketType::State, feed_id, 0x4100, last),
+        None,
+        &[],
+    )
+    .await;
+    ep.stream.shutdown().await.expect_ok();
+    let (fin, _) = ep.recv_type(PacketType::Fin).await;
+    assert_eq!(fin.seq_nr, last.wrapping_add(1));
+    ep.feed(
+        peer_header(PacketType::State, feed_id, 0x4100, fin.seq_nr),
+        None,
+        &[],
+    )
+    .await;
+    ep.feed(
+        peer_header(PacketType::Fin, feed_id, 0x4000, fin.seq_nr),
+        None,
+        &[],
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), wait_closed(&ep.stream))
+        .await
+        .expect_ok();
+}
+
 /// 3 duplicate acks => ack_nr+1 is judged lost and resent (BEP-29 "packet loss").
 #[tokio::test]
 async fn three_duplicate_acks_trigger_retransmit() {

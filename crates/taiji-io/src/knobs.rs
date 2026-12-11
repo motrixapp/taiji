@@ -49,6 +49,7 @@
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
 //! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
 //! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
+//! | `BH_WEBSEED_SCOUT_WAVES` | 4 | usize after trim, fail->4, clamp [1, 16]; 1 = one wave for the whole process |
 //! | `BH_WEBSEED_RUN_BYTES` | 1048576 | u64 after trim, fail->1048576, clamp [0, 67108864]; 0 = a piece per request |
 //! | `BH_WEBSEED_WHOLE_GROUPS` | on | exactly `"0"` = off; else on |
 //! | `BH_NOFILE_RAISE` | on | exactly `"0"` = off; else on |
@@ -659,6 +660,33 @@ fn webseed_scout_parallel_of_raw(raw: Option<&str>) -> usize {
         .filter(|n| *n > 0)
         .unwrap_or(WEBSEED_SCOUT_PARALLEL_DEFAULT)
         .min(1024)
+}
+
+/// The default of `BH_WEBSEED_SCOUT_WAVES`: the one source for the knob's
+/// parse table and for the probe gates' own tests.
+pub const WEBSEED_SCOUT_WAVES_DEFAULT: usize = 4;
+
+/// `BH_WEBSEED_SCOUT_WAVES` (registry in the module docs): how many
+/// url-list scouts hold a wave of `BH_WEBSEED_SCOUT_PARALLEL` probes at
+/// once. Each torrent's probing has a wave of its own, so a torrent
+/// added while another is probing does not wait for places to free up,
+/// and the probes in flight in the whole process are bounded by this
+/// many widths. `usize` parse after trim; parse failure/unset -> 4.
+/// 1 = one wave for the probes of every torrent, as before each had one
+/// of its own: a torrent added while another is probing a long url-list
+/// waits for the other's probes to free places.
+///
+/// Read timing: **first probe** — the gates are built once per process.
+pub fn webseed_scout_waves() -> usize {
+    webseed_scout_waves_of_raw(std::env::var("BH_WEBSEED_SCOUT_WAVES").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_waves_of_raw(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(WEBSEED_SCOUT_WAVES_DEFAULT)
+        .min(16)
 }
 
 /// The default of `BH_WEBSEED_RUN_BYTES`: the one source for the knob's
@@ -2020,6 +2048,10 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_SCOUT_WAVES",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_WEBSEED_RUN_BYTES",
         deprecated: None,
     },
@@ -2478,6 +2510,25 @@ mod tests {
             webseed_scout_probes_of_raw(Some("99999")),
             1024,
             "clamped to 1024"
+        );
+
+        assert_eq!(
+            webseed_scout_waves_of_raw(None),
+            WEBSEED_SCOUT_WAVES_DEFAULT,
+            "unset = four waves"
+        );
+        assert_eq!(webseed_scout_waves_of_raw(Some("1")), 1, "1 = one wave");
+        assert_eq!(webseed_scout_waves_of_raw(Some("0")), 4, "0 = default");
+        assert_eq!(
+            webseed_scout_waves_of_raw(Some("x")),
+            4,
+            "invalid = default"
+        );
+        assert_eq!(webseed_scout_waves_of_raw(Some(" 2 ")), 2, "trimmed");
+        assert_eq!(
+            webseed_scout_waves_of_raw(Some("99999")),
+            16,
+            "clamped to 16"
         );
 
         // Exactly "0" turns probing first off; anything else keeps it on.

@@ -431,7 +431,10 @@ unit tests never sleep (the silent.rs / redial.rs style).
 - Long url-lists: aria2 and libtorrent use the whole list; this engine
   probes it — one small range request per entry (`webseed.rs`
   `scout_webseeds`), up to `BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_PROBES`
-  entries — and attaches only what answers, the nearest first: an entry
+  entries (200 by default: the entries of a long url-list are not
+  ordered by how near or how fast their mirrors are, so it is probed
+  well past its first few dozen) — and attaches only what answers, the
+  nearest first: an entry
   joins as a webseed the moment its probe completes, and a mirror that is
   down, or does not answer within the probe timeout, never takes a slot.
   The probes start at once, up to `BH_WEBSEED_SCOUT_PARALLEL` (64) in

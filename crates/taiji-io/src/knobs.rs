@@ -48,7 +48,7 @@
 //! | `BH_WEBSEED_SCOUT_FIRST` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
 //! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
-//! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
+//! | `BH_WEBSEED_SCOUT_PROBES` | 192 | usize after trim, fail->192, clamp [0, 1024]; 64 = the earlier depth |
 //! | `BH_WEBSEED_SCOUT_WAVES` | 4 | usize after trim, fail->4, clamp [1, 16]; 1 = one wave for the whole process |
 //! | `BH_WEBSEED_RUN_BYTES` | 1048576 | u64 after trim, fail->1048576, clamp [0, 67108864]; 0 = a piece per request |
 //! | `BH_WEBSEED_WHOLE_GROUPS` | on | exactly `"0"` = off; else on |
@@ -602,8 +602,18 @@ pub fn webseed_scout_enabled() -> bool {
     std::env::var("BH_WEBSEED_SCOUT").as_deref() != Ok("0")
 }
 
-/// `BH_WEBSEED_SCOUT_PROBES` (registry in the module docs): `usize` parse
-/// after trim; parse failure/unset -> 64; 0 = no probing.
+/// The default of `BH_WEBSEED_SCOUT_PROBES`: the one source for the knob's
+/// parse table.
+pub const WEBSEED_SCOUT_PROBES_DEFAULT: usize = 192;
+
+/// `BH_WEBSEED_SCOUT_PROBES` (registry in the module docs): how many
+/// url-list entries are probed beyond the first `BH_WEBSEED_MAX`; `usize`
+/// parse after trim; parse failure/unset -> 192; 0 = no probing. The
+/// entries of a long url-list are not ordered by how near or how fast
+/// their mirrors are, so the list is probed well past its first few
+/// dozen: a probe is one 64 KiB range request, and the fast mirrors of a
+/// several-hundred-entry list are often found only past the first
+/// hundred. 64 was the earlier depth.
 ///
 /// Read timing: **construction** — evaluated at the webseed assembly
 /// point.
@@ -614,7 +624,7 @@ pub fn webseed_scout_probes() -> usize {
 /// Pure parse function for the above (decision-table tested).
 fn webseed_scout_probes_of_raw(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(64)
+        .unwrap_or(WEBSEED_SCOUT_PROBES_DEFAULT)
         .min(1024)
 }
 
@@ -2498,13 +2508,18 @@ mod tests {
             "clamped to 1024"
         );
 
-        assert_eq!(webseed_scout_probes_of_raw(None), 64, "unset = 64 probes");
+        assert_eq!(webseed_scout_probes_of_raw(None), 192, "unset = 192 probes");
         assert_eq!(
             webseed_scout_probes_of_raw(Some("x")),
-            64,
+            192,
             "invalid = default"
         );
         assert_eq!(webseed_scout_probes_of_raw(Some("128")), 128);
+        assert_eq!(
+            webseed_scout_probes_of_raw(Some("64")),
+            64,
+            "the earlier depth"
+        );
         assert_eq!(webseed_scout_probes_of_raw(Some("0")), 0, "0 = no probing");
         assert_eq!(
             webseed_scout_probes_of_raw(Some("99999")),

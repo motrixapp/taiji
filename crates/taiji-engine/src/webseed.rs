@@ -1926,8 +1926,14 @@ mod tests {
             plan(0, 0),
             "an empty list"
         );
-        // The knobs at their defaults: probing first.
+        // The knobs at their defaults: probing first, and a long list is
+        // probed 8 + 192 entries deep.
         assert_eq!(webseed_probe_plan(17, 8), plan(0, 17));
+        assert_eq!(
+            webseed_probe_plan(458, 8),
+            plan(0, 200),
+            "the first 200 entries of a long list"
+        );
     }
 
     /// Slot table: under the ceiling a probed entry is attached at once;

@@ -2085,21 +2085,43 @@ mod tests {
         P.iter().cycle().take(len).copied().collect()
     }
 
+    /// Directories handed out so far. The clock in a directory's name
+    /// moves in whole microseconds, and tests that start together ask for
+    /// theirs within one: without the count two of them shared a
+    /// directory, and took each other's files and the spill face lock.
+    static TEMP_DIRS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "taiji-verified-{}-{}-{}",
-                tag,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos())
-                    .unwrap_or(0)
-            ));
-            TempDir(dir)
+            let serial = TEMP_DIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            TempDir(Self::path(tag, std::process::id(), stamp, serial))
         }
+
+        /// The directory `serial` asked for at `stamp` (the subsecond
+        /// part of the clock).
+        fn path(tag: &str, pid: u32, stamp: u32, serial: usize) -> PathBuf {
+            std::env::temp_dir().join(format!("taiji-verified-{tag}-{pid}-{stamp}-{serial}"))
+        }
+    }
+
+    /// Directories asked for in the same microsecond — the clock's
+    /// resolution; tests that start together do — are not the same one.
+    #[test]
+    fn temp_dirs_asked_for_in_the_same_microsecond_are_not_alike() {
+        let paths = (0..64)
+            .map(|serial| TempDir::path("spill", 4242, 934_805_000, serial))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(paths.len(), 64, "64 directories at one microsecond");
+        assert_eq!(
+            TempDir::path("spill", 4242, 934_805_000, 7),
+            std::env::temp_dir().join("taiji-verified-spill-4242-934805000-7")
+        );
     }
 
     impl Drop for TempDir {

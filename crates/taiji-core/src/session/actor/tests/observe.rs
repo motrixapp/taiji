@@ -25,15 +25,19 @@ fn full_body(body: Vec<u8>, kind: &'static str) -> Response {
 }
 
 /// The mock two-track fMP4 HLS source (the media_synthesis_gate
-/// fixture shape): `video_payload_bytes` scales the synthesis window
-/// (the native channel's rewrite/concat/verify cost scales with total
-/// bytes — the heavy fixture holds the synthesis seat for hundreds of
-/// milliseconds).
+/// fixture shape), behind a latch. `video_payload_bytes` scales the
+/// synthesis window (the native channel's rewrite/concat/verify cost
+/// scales with total bytes — the heavy fixture holds the synthesis seat
+/// for hundreds of milliseconds). The latch: the last video segment is
+/// served only once the returned semaphore gains a permit, so a task
+/// running the source stays Downloading — holding its download seat —
+/// until the test releases it (the ordering handle for a fixture whose
+/// other tasks must settle first: a hold, not a wall-clock guess).
 async fn spawn_hls(
     video_segments: usize,
-    video_delay_ms: u64,
     video_payload_bytes: usize,
-) -> SocketAddr {
+) -> (SocketAddr, Arc<tokio::sync::Semaphore>) {
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("bind: {e}"));
@@ -141,12 +145,18 @@ async fn spawn_hls(
     }
     for (i, seg) in video_bodies.iter().enumerate() {
         let seg = seg.clone();
-        let delay = video_delay_ms;
+        let hold = if i + 1 == video_segments {
+            Some(Arc::clone(&hold))
+        } else {
+            None
+        };
         app = app.route(
             &format!("/vseg{i}.m4s"),
             get(move || async move {
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                if let Some(hold) = hold.as_ref() {
+                    // The latch: segment and permit both wait for the
+                    // test's release.
+                    let _permit = hold.acquire().await;
                 }
                 full_body(seg.clone(), "video/mp4")
             }),
@@ -157,7 +167,7 @@ async fn spawn_hls(
             panic!("serve: {e}");
         }
     });
-    addr
+    (addr, hold)
 }
 
 async fn add_media_task(handle: &SessionHandle, url: &str, dir: &std::path::Path) -> Gid {
@@ -190,9 +200,16 @@ async fn add_media_task(handle: &SessionHandle, url: &str, dir: &std::path::Path
 /// 'seeding' — the flip; processing resident / in-flight recheck
 /// 'active') and ⑤'s reserved-segment coexistence (the reference
 /// reorder still answers alongside the four pools).
-#[tokio::test]
+///
+/// Runtime flavor and latch: the same two handles as the steady-sample
+/// test in `budget_keys.rs`. The media pipeline's synthesis runs inline
+/// on its runtime worker, so on a current-thread runtime the sampler
+/// was starved for the whole window — the escape below fired on every
+/// run and this headline never sampled; and the latch orders the
+/// convergence end ahead of the gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn four_pool_mixed_load_global_stat_caliber() {
-    let hls = spawn_hls(60, 0, 1024 * 1024).await;
+    let (hls, release) = spawn_hls(60, 1024 * 1024).await;
     let dir = temp_dir("p127-four-pool");
     let db = tmp_db("p127-four-pool");
     // BT fixtures: two seeder-backed fast tasks, two dead-tracker slot
@@ -278,6 +295,53 @@ async fn four_pool_mixed_load_global_stat_caliber() {
         .chain([media_gid, seed_at_add_gid, recheck_gid, stayer_gid])
         .chain(dead.iter().copied())
         .collect();
+
+    // The convergence end under the latch: while it holds the last
+    // video segment the media task is Downloading (one download seat of
+    // its own, dead-0 in the other), dead-1, the recheck target and the
+    // stayer are the waiting queue, the three seeds are resident and no
+    // check is in flight — everything Stage A's sample needs except the
+    // synthesis itself. Nothing here can change while the latch holds,
+    // so the wait is a settle, not a race: the gate opens — and with it
+    // the window Stages A and B sample — only once every other conjunct
+    // is permanent (the recheck payload write above included). The last
+    // meter read rides the failure message; the composition of the
+    // queues (counts alone cannot name the parked tasks) is read once,
+    // in the frozen state.
+    let mut settled = false;
+    let mut held = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
+        let gs = global_stat(&handle).await;
+        let seen = (
+            gs.num_active,
+            gs.num_waiting,
+            gs.num_seeding,
+            gs.num_checking,
+            gs.num_synthesizing,
+        );
+        held = Some(seen);
+        if seen == (2, 3, 3, 0, 0) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        settled,
+        "the held state never settled: want (active, waiting, seeding, checking, synthesizing) = \
+         (2, 3, 3, 0, 0), last read {held:?}"
+    );
+    let mut parked: Vec<Gid> = waiting_views(&handle).await.iter().map(|v| v.gid).collect();
+    parked.sort();
+    let mut want = vec![dead[1], recheck_gid, stayer_gid];
+    want.sort();
+    assert_eq!(
+        parked, want,
+        "under the latch the waiting queue is dead-1, the recheck target and the stayer; \
+         the media task holds a download seat"
+    );
+    release.add_permits(1);
 
     // Stage A: the media task gates into synthesis while both slots
     // are held by the dead downloaders and the three seeders sit in

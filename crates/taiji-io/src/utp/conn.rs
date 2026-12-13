@@ -1314,11 +1314,14 @@ impl Driver {
     ///   it — a drift means a path adjusted one side only, and the
     ///   window gate would throttle or overshoot the real in-flight
     ///   volume);
-    /// - consecutive `outq` entries advance seq by exactly one in the
-    ///   u16 wrapping space (each queued packet consumes one `seq_nr`;
-    ///   retransmits reuse entries in place — a gap means a queued
-    ///   packet skipped a number the peer will never cumulative-ack
-    ///   past);
+    /// - consecutive `outq` entries ascend in the u16 wrapping order
+    ///   (each queued packet takes the next `seq_nr` and entries are
+    ///   appended in turn; retransmits reuse entries in place. A selective
+    ///   ack takes entries out of the middle, BEP-29 §"Selective ACK", so
+    ///   holes are the normal shape after a loss — what must never happen
+    ///   is an entry that does not come after its predecessor, queued
+    ///   twice or out of turn; the cumulative-ack pop walks from the
+    ///   front and would strand it);
     /// - the reorder buffer is strictly ascending by seq with no
     ///   duplicates (inserts go through the partition_point + dup
     ///   check; a violation dup-counts bytes and breaks the sack
@@ -1366,10 +1369,11 @@ impl Driver {
             "cur_window (BEP-29 byte-counted in-flight) != Σ sent-unacked outq wire sizes"
         );
         for (a, b) in self.outq.iter().zip(self.outq.iter().skip(1)) {
-            debug_assert_eq!(
+            debug_assert!(
+                packet::seq_gt(b.seq, a.seq),
+                "outq seq chain broken around seq {}: {} follows {}",
+                a.seq,
                 b.seq,
-                a.seq.wrapping_add(1),
-                "outq seq chain broken around seq {}",
                 a.seq
             );
         }
@@ -1615,21 +1619,42 @@ mod buffer_invariant_mutations {
         d.assert_invariants();
     }
 
-    /// A gap in the outq seq chain must go red.
+    /// An outq entry that does not come after its predecessor (here: the
+    /// SYN's seq queued a second time) must go red.
     #[test]
     #[should_panic(expected = "outq seq chain broken")]
     fn mutation_outq_seq_chain_fires() {
         let mut d = driver();
-        // The SYN holds seq 1; the next queued packet must consume
-        // seq 2, not 99.
+        // The SYN holds seq 1; an entry queued behind it must take a
+        // later seq, never the same one again.
         d.outq.push_back(OutPkt {
-            seq: 99,
+            seq: 1,
             payload: Bytes::new(),
             kind: Kind::Data,
             sent_at: None,
             transmissions: 0,
             loss_retransmitted: false,
         });
+        d.assert_invariants();
+    }
+
+    /// A selective ack leaves a hole between the entries that stay, and
+    /// the queue may sit across the u16 wrap: both shapes are in order.
+    #[test]
+    fn outq_hole_across_seq_wraparound_is_in_order() {
+        let mut d = driver();
+        d.outq.clear();
+        // Unsent, payload-less: no window or ledger accounting to keep.
+        for seq in [0xfffeu16, 1, 5] {
+            d.outq.push_back(OutPkt {
+                seq,
+                payload: Bytes::new(),
+                kind: Kind::Data,
+                sent_at: None,
+                transmissions: 0,
+                loss_retransmitted: false,
+            });
+        }
         d.assert_invariants();
     }
 

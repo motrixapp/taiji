@@ -141,6 +141,9 @@ struct State {
     /// The stretch outlasted its limit; the task gives up on the next
     /// unanswered request.
     expired: bool,
+    /// `expired` came from the file's silence ([`NetworkWait::starved`]),
+    /// not the network's; the give-ups that follow say so too.
+    starved: bool,
     /// When the wait was made: no byte of the file had landed before.
     started: Instant,
     /// When the last byte of the file landed; `None` = none has.
@@ -154,6 +157,7 @@ impl Default for State {
             streak: 0,
             name_resolved: false,
             expired: false,
+            starved: false,
             started: Instant::now(),
             last_byte: None,
         }
@@ -234,7 +238,23 @@ impl NetworkWait {
         } else {
             patience
         };
-        if state.expired || (!limit.is_zero() && waited >= limit) {
+        if state.expired {
+            // The limit ran out before this request. The task still gives
+            // up, for the reason it gave up then: when what ran out was
+            // the file's silence, a request that gets no answer now must
+            // not turn it into a network silence that lasted no time.
+            if state.starved {
+                return Err(Self::starved_give_up(&state, patience, error));
+            }
+            return Err(GaveUp {
+                error,
+                waited,
+                limit,
+                first_name,
+                starved: false,
+            });
+        }
+        if !limit.is_zero() && waited >= limit {
             state.expired = true;
             return Err(GaveUp {
                 error,
@@ -256,6 +276,7 @@ impl NetworkWait {
         state.streak = 0;
         state.name_resolved = true;
         state.expired = false;
+        state.starved = false;
     }
 
     /// A byte of the file landed: an answer, and the start of a new
@@ -290,19 +311,30 @@ impl NetworkWait {
     fn starved(&self, error: &HttpError) -> Option<GaveUp> {
         let patience = *crate::lock(&self.patience);
         let mut state = crate::lock(&self.state);
-        let since = state.last_byte.unwrap_or(state.started);
-        let waited = since.elapsed();
-        if patience.is_zero() || waited < patience {
+        if patience.is_zero() || Self::since_last_byte(&state).elapsed() < patience {
             return None;
         }
         state.expired = true;
-        Some(GaveUp {
-            error: error.clone(),
-            waited,
+        state.starved = true;
+        Some(Self::starved_give_up(&state, patience, error.clone()))
+    }
+
+    /// When the file's silence began: at the last byte that landed, or
+    /// at the start when none has.
+    fn since_last_byte(state: &State) -> Instant {
+        state.last_byte.unwrap_or(state.started)
+    }
+
+    /// The give-up of a task that has had no byte of the file for its
+    /// whole patience.
+    fn starved_give_up(state: &State, patience: Duration, error: HttpError) -> GaveUp {
+        GaveUp {
+            error,
+            waited: Self::since_last_byte(state).elapsed(),
             limit: patience,
             first_name: false,
             starved: true,
-        })
+        }
     }
 
     /// A failed request, as the wait sees it. `received` = the request
@@ -764,6 +796,31 @@ mod tests {
             never.note_cut(&cut).is_ok(),
             "a patience of zero never gives up, on a source that only cuts either"
         );
+    }
+
+    /// The task gave up because nothing arrived. A request on another
+    /// connection that gets no answer before the task has ended is told
+    /// the same - not that the network fell silent for no time at all.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_request_after_a_starved_give_up_keeps_the_reason() {
+        let cut = HttpError::Cut("connection reset".into());
+        let wait = NetworkWait::new(Duration::from_secs(2), false);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            wait.note_cut(&cut).is_err(),
+            "two seconds without a byte of the file"
+        );
+        let gave_up = gives_up(&wait, unanswered());
+        assert!(gave_up.starved, "{gave_up}");
+        assert_eq!(gave_up.waited, Duration::from_secs(2));
+        assert_eq!(
+            gave_up.to_string(),
+            "no byte of the file has arrived for 2s (gave up: --http-offline-wait 2s): \
+             taiji.http.transport: unreachable: connection refused"
+        );
+        // A byte starts the patience over.
+        wait.note_progress();
+        assert!(wait.note_unanswered(unanswered()).is_ok());
     }
 
     /// The first byte a fetch lands is an answer: it ends a stretch

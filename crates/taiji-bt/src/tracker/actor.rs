@@ -3024,16 +3024,25 @@ mod tests {
         .unwrap_or_else(|e| panic!("{e}"));
 
         actor.tick(Instant::now()).await; // first wave = a cap's worth of closed
-        pump(&mut actor).await; // 12 failures land + the good tracker refills
-        pump(&mut actor).await; // the good tracker succeeds
-
+        // The failures land as their tasks come back — on a loaded machine
+        // not all of them within one pump — and the good tracker follows
+        // once a failure advances the wave: pump until both have landed.
+        // The wait stays far under the announce timeout (60s), so a refill
+        // that only came from the timeout still fails below.
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut failed = 0;
         let mut ok = false;
-        while let Ok(ev) = event_rx.try_recv() {
-            match ev {
-                TrackerActorEvent::AnnounceFailed { .. } => failed += 1,
-                TrackerActorEvent::IntervalUpdated { .. } => ok = true,
-                _ => {}
+        loop {
+            pump(&mut actor).await;
+            while let Ok(ev) = event_rx.try_recv() {
+                match ev {
+                    TrackerActorEvent::AnnounceFailed { .. } => failed += 1,
+                    TrackerActorEvent::IntervalUpdated { .. } => ok = true,
+                    _ => {}
+                }
+            }
+            if (ok && failed >= ANNOUNCE_MAX_IN_FLIGHT) || Instant::now() >= deadline {
+                break;
             }
         }
         assert_eq!(

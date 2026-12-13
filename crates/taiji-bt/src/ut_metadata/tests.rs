@@ -649,8 +649,39 @@ fn assembly_ledger_claim_release_decision_table() {
     assert!(ledger.claim(100).is_ok(), "capacity refills after release");
 }
 
+/// Set in the run of the test binary that is the lifecycle test alone
+/// (see [`assembler_wires_global_ledger_lifecycle`]).
+const LEDGER_SOLO_RUN: &str = "TAIJI_UT_METADATA_LEDGER_SOLO";
+
+/// The ledger this test reads is process-wide, and the unit tests run
+/// next to each other in one process: between two of its reads another
+/// test's assembler charges and releases pieces of the same ledger. So
+/// the test runs in a process of its own: it starts this binary again
+/// with only itself selected and [`LEDGER_SOLO_RUN`] set, and the run
+/// that finds the variable set is the test itself.
 #[test]
 fn assembler_wires_global_ledger_lifecycle() {
+    const NAME: &str = "ut_metadata::tests::assembler_wires_global_ledger_lifecycle";
+    if std::env::var_os(LEDGER_SOLO_RUN).is_some() {
+        assembler_wires_global_ledger_lifecycle_alone();
+        return;
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe: {e}"));
+    let out = std::process::Command::new(exe)
+        .args(["--exact", NAME, "--test-threads=1"])
+        .env(LEDGER_SOLO_RUN, "1")
+        .output()
+        .unwrap_or_else(|e| panic!("start the solo run: {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the solo run failed or did not run ({}):\n{stdout}\n{stderr}",
+        out.status
+    );
+}
+
+fn assembler_wires_global_ledger_lifecycle_alone() {
     use super::fetcher::assembly_ledger_used;
     let before = assembly_ledger_used();
     let mut asm =

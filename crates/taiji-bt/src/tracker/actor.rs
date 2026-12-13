@@ -4033,6 +4033,43 @@ mod tests {
         fn exit(&self, _id: &tracing::span::Id) {}
     }
 
+    /// A subscriber of the whole process that logs nothing: it answers
+    /// "ask me" for every log statement, and then no.
+    #[derive(Clone, Copy, Default)]
+    struct Silent;
+
+    impl tracing::Subscriber for Silent {
+        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _from: &tracing::span::Id, _to: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _id: &tracing::span::Id) {}
+        fn exit(&self, _id: &tracing::span::Id) {}
+    }
+
+    /// `tracing` keeps, per log statement and for the whole process,
+    /// whether the statement is worth asking a subscriber about. The
+    /// first thread to reach the statement decides for every thread, and
+    /// a thread without a subscriber decides "never". No statement is
+    /// asked about at all until the first subscriber exists, so a
+    /// statement that a capture on one thread is waiting for is still
+    /// undecided when that capture goes in: a test on another thread
+    /// reaching it in that moment locks it out of the capture. A
+    /// subscriber of the whole process that always answers "ask me"
+    /// leaves the decision to the thread that captures. It stays for the
+    /// rest of this test binary: statements are asked and refused.
+    fn every_log_statement_stays_askable() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Silent);
+        });
+    }
+
     /// Domain-form udp:// tracker announce/scrape full flow: the stub
     /// resolves tracker.example to 127.0.0.1 -> the local mock (duplex
     /// channel wire mode) CONNECT->ANNOUNCE->success->a same-host scrape
@@ -4226,6 +4263,7 @@ mod tests {
         // Capture processing of the actual completion, just as run() does;
         // background scheduling cannot move this log outside the subscriber.
         let settled_at = Instant::now();
+        every_log_statement_stays_askable();
         let capture = LogCapture::default();
         tracing::subscriber::with_default(capture.clone(), || {
             actor.on_outcome(outcome, settled_at);

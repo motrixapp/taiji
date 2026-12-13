@@ -330,9 +330,17 @@ impl PeerTask {
         // `RequestBook::with_max_out_request_queue`): the handle is
         // readable from spawn on and must never expose an unpublished 0
         // (0 would read as zero supply).
+        // A fixed window (`PeerConfig::request_window`) is published from
+        // the start as well: the engine reads the mirror before the loop
+        // has run.
         let target_window = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-            u64::try_from(taiji_io::knobs::req_window_init().min(config.max_out_request_queue))
-                .unwrap_or(u64::MAX),
+            u64::try_from(
+                config
+                    .request_window
+                    .unwrap_or_else(taiji_io::knobs::req_window_init)
+                    .min(config.max_out_request_queue),
+            )
+            .unwrap_or(u64::MAX),
         ));
         let loop_target_window = std::sync::Arc::clone(&target_window);
         // Endgame-tail window-floor override (the engine ->
@@ -441,6 +449,7 @@ where
         request_timeout,
         max_out_request_queue,
         window_bdp,
+        request_window,
         request_coalesce,
         read_buf_shrink,
         flooding_interval,
@@ -538,7 +547,21 @@ where
     // side inside refresh_window).
     let mut book = RequestBook::new(request_timeout)
         .with_window_mode(window_mode)
-        .with_max_out_request_queue(max_out_request_queue)
+        .with_max_out_request_queue(max_out_request_queue);
+    // A fixed window (url-list mirrors): no slow-start ramp up to it and
+    // no collapse below it. The cap above clamps it like any value; it is
+    // set before the mirrors attach, so the window mirror starts from it.
+    // The book takes a channel's worth of requests past that window: the
+    // engine reads the in-flight count a moment before the book registers
+    // the requests it has just taken from the channel, and queues one
+    // more round in that moment.
+    if let Some(window) = request_window {
+        book = book
+            .with_initial_window(window)
+            .with_window_floor(window)
+            .with_accept_headroom(COMMAND_CHANNEL_CAPACITY);
+    }
+    let mut book = book
         .with_in_flight_mirror(std::sync::Arc::clone(&in_flight))
         .with_adaptive_timeout_mirror(std::sync::Arc::clone(&adaptive_timeout))
         .with_target_window_mirror(std::sync::Arc::clone(&target_window))

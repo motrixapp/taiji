@@ -395,6 +395,7 @@ async fn duplex_reciprocation_bidirectional_data_flow() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
     let end = tokio::time::timeout(Duration::from_secs(60), engine)

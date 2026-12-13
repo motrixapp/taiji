@@ -158,6 +158,35 @@ The timeout surface is intentionally untouched: the mean+4 sigma adaptive
 timeout is already ported, and a wider timeout means fewer reissues
 without lowering throughput by itself.
 
+## A fixed window for url-list mirrors
+
+A url-list mirror is asked for whole groups of adjacent pieces, one HTTP
+range request a group (`BH_WEBSEED_RUN_BYTES`, 1 MiB; see
+docs/design/engine.md), and its request book is given a fixed window
+(`PeerConfig::request_window`): four groups, in blocks. Three things
+differ from an ordinary peer's window, all local policy with no upstream
+counterpart:
+
+- The window does not follow a rate. It starts at four groups and never
+  goes below: a mirror measures nothing until its first body arrives,
+  and by then the four requests it should have had running are a second
+  or more old. The BDP target of an ordinary peer is the depth that keeps
+  one connection busy; a mirror has a connection per request.
+- The engine fills it round after round as the mirror attaches
+  (`dispatch::group_refill`). An ordinary peer is handed its next piece
+  when a block arrives; a mirror that had to wait for that would sit on
+  one group for a whole round trip.
+- The book takes a command channel's worth of requests past the window
+  (`RequestBook::with_accept_headroom`). The engine caps its supply at
+  `window - in flight` with both read from the book; in the moment
+  between the book taking requests off the channel and registering them,
+  that reading is one round stale. With the window at the queue's cap
+  (256) the excess would be refused and bounce through the refetch queue;
+  past a fixed window it is simply taken.
+
+With the run requests off (`BH_WEBSEED_RUN_BYTES=0`) no mirror gets a
+fixed window.
+
 ## Divergences at a glance
 
 - Initial window default 16 vs aria2's 6; `BH_REQ_WINDOW_INIT=6` restores

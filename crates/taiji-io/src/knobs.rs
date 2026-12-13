@@ -43,6 +43,15 @@
 //! | `BH_VERIFY_WORKERS` | auto | usize after trim, fail/<1 = no override (core-count floor) |
 //! | `BH_WEBSEED` | on | exactly `"0"` = off; else on |
 //! | `BH_WEBSEED_MAX` | 8 | usize after trim, fail/0->default |
+//! | `BH_WEBSEED_NAME` | on | exactly `"0"` = off; else on |
+//! | `BH_WEBSEED_SCOUT` | on | exactly `"0"` = off; else on |
+//! | `BH_WEBSEED_SCOUT_FIRST` | on | exactly `"0"` = off; else on |
+//! | `BH_WEBSEED_SCOUT_EXTRA` | 8 | usize after trim, fail->8, clamp [0, 64] |
+//! | `BH_WEBSEED_SCOUT_PARALLEL` | 64 | usize after trim, fail/0->64, clamp [1, 1024] |
+//! | `BH_WEBSEED_SCOUT_PROBES` | 64 | usize after trim, fail->64, clamp [0, 1024] |
+//! | `BH_WEBSEED_RUN_BYTES` | 1048576 | u64 after trim, fail->1048576, clamp [0, 67108864]; 0 = a piece per request |
+//! | `BH_WEBSEED_WHOLE_GROUPS` | on | exactly `"0"` = off; else on |
+//! | `BH_NOFILE_RAISE` | on | exactly `"0"` = off; else on |
 //! | `BH_BLOCK_ARENA` | on | trim, exactly `"0"` = off (chain -> direct alloc); else on |
 //! | `BH_BLOCK_ARENA_BYTES` | cache value | u64 after trim, fail/<min->default; caller max()es |
 //! | `BH_WR_CACHE_BYTES` | cache value | usize after trim, fail/<min->default; caller max()es |
@@ -566,6 +575,181 @@ pub fn webseed_max(default_max: usize) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v >= 1)
         .unwrap_or(default_max)
+}
+
+/// `BH_WEBSEED_NAME` (registry in the module docs): exactly `"0"` = off (a
+/// webseed URL is requested exactly as given); anything else (including
+/// unset) = on — a single-file torrent's URL that ends in `/` gets the
+/// torrent `name` appended (the BEP 19 directory form).
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point.
+pub fn webseed_name_append() -> bool {
+    std::env::var("BH_WEBSEED_NAME").as_deref() != Ok("0")
+}
+
+/// `BH_WEBSEED_SCOUT` (registry in the module docs): exactly `"0"` = off
+/// (only the first `BH_WEBSEED_MAX` url-list entries are assembled and no
+/// entry is probed); anything else (including unset) = on — the url-list
+/// entries are probed (which ones: [`webseed_scout_first`]) and every
+/// entry that answers is attached while a webseed slot is free, the
+/// nearest first.
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point.
+pub fn webseed_scout_enabled() -> bool {
+    std::env::var("BH_WEBSEED_SCOUT").as_deref() != Ok("0")
+}
+
+/// `BH_WEBSEED_SCOUT_PROBES` (registry in the module docs): `usize` parse
+/// after trim; parse failure/unset -> 64; 0 = no probing.
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point.
+pub fn webseed_scout_probes() -> usize {
+    webseed_scout_probes_of_raw(std::env::var("BH_WEBSEED_SCOUT_PROBES").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_probes_of_raw(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(64)
+        .min(1024)
+}
+
+/// `BH_WEBSEED_SCOUT_EXTRA` (registry in the module docs): how many
+/// webseeds may be attached at once beyond `BH_WEBSEED_MAX` (that sum is
+/// the ceiling the probed entries fill); `usize` parse after trim; parse
+/// failure/unset -> 8; 0 = at most `BH_WEBSEED_MAX` webseeds, probed
+/// entries only refill the slot of one that left.
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point (and read again by each promotion, same value).
+pub fn webseed_scout_extra() -> usize {
+    webseed_scout_extra_of_raw(std::env::var("BH_WEBSEED_SCOUT_EXTRA").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_extra_of_raw(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(8)
+        .min(64)
+}
+
+/// The default of `BH_WEBSEED_SCOUT_PARALLEL`: the one source for the
+/// knob's parse table and for the probe gate's own tests.
+pub const WEBSEED_SCOUT_PARALLEL_DEFAULT: usize = 64;
+
+/// `BH_WEBSEED_SCOUT_PARALLEL` (registry in the module docs): how many
+/// url-list probes are in flight at once in the whole process (every
+/// torrent's probing shares the gate); `usize` parse after trim; parse
+/// failure/unset/0 -> 64. 64 lets a default candidate list start all but
+/// a few of its probes at once; 16 is the earlier cadence (probes in
+/// waves as long as the probe timeout, an entry that answered in a few
+/// hundred milliseconds reached seconds after ones that took two).
+///
+/// Read timing: **first probe** — the gate is built once per process.
+pub fn webseed_scout_parallel() -> usize {
+    webseed_scout_parallel_of_raw(std::env::var("BH_WEBSEED_SCOUT_PARALLEL").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_parallel_of_raw(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(WEBSEED_SCOUT_PARALLEL_DEFAULT)
+        .min(1024)
+}
+
+/// The default of `BH_WEBSEED_RUN_BYTES`: the one source for the knob's
+/// parse table.
+pub const WEBSEED_RUN_BYTES_DEFAULT: u64 = 1024 * 1024;
+
+/// `BH_WEBSEED_RUN_BYTES` (registry in the module docs): how many bytes
+/// one range request to a url-list mirror covers at most. Torrent pieces
+/// that lie next to each other and are asked for together are fetched with
+/// one request of up to this size, handed over piece by piece as the body
+/// arrives; `u64` parse after trim; parse failure/unset -> 1 MiB; above
+/// 64 MiB -> 64 MiB. On a path with a long round trip every request waits
+/// for its first byte, so a larger request gets far more out of a
+/// connection: measured against two mirrors abroad, four connections
+/// each, 1 MiB per request moved 2.7-3.9 times the bytes of 256 KiB per
+/// request.
+///
+/// With it on the engine plays its part: a mirror whose pieces are small
+/// enough is asked for whole groups of up to this many bytes, four groups
+/// in flight; and a mirror that gives up on a piece, or leaves, hands
+/// back what it still owes at once. `0` = all of that off, the earlier
+/// form: one piece per request, each fetched as soon as it is asked for.
+///
+/// Read timing: each time a url-list mirror is attached, registers or
+/// leaves (not on any per-block path).
+pub fn webseed_run_bytes() -> u64 {
+    webseed_run_bytes_of_raw(std::env::var("BH_WEBSEED_RUN_BYTES").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_run_bytes_of_raw(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(WEBSEED_RUN_BYTES_DEFAULT)
+        .min(64 * 1024 * 1024)
+}
+
+/// `BH_WEBSEED_WHOLE_GROUPS` (registry in the module docs): exactly `"0"`
+/// = off — a mirror asked for whole groups is sent whatever group grows
+/// from where the dispatch round starts it, held pieces and all; anything
+/// else (including unset) = on — such a mirror's group starts where the
+/// stretch of free pieces around the strategy's pick is a whole group
+/// long (the pick itself stays inside the group), its next group starts
+/// where the strategy sends it when the mirror's chain does not continue,
+/// and the group grows from its primary. Only read with the run requests
+/// on ([`webseed_run_bytes`]).
+///
+/// Read timing: **once per process** (lazily, in the first dispatch round
+/// that asks a mirror for a group).
+pub fn webseed_whole_groups() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        webseed_whole_groups_of_raw(std::env::var("BH_WEBSEED_WHOLE_GROUPS").ok().as_deref())
+    })
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_whole_groups_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
+}
+
+/// `BH_NOFILE_RAISE` (registry in the module docs): exactly `"0"` = off
+/// — the process keeps the open-files soft limit it started with (on
+/// macOS, 256 for a process started from a terminal or the Finder);
+/// anything else (including unset) = on — the executable raises the soft
+/// limit before it opens its first socket (the `taiji` binary's
+/// `fd_limit` module). Only the executable reads it, once at startup.
+pub fn nofile_raise_enabled() -> bool {
+    nofile_raise_enabled_of_raw(std::env::var("BH_NOFILE_RAISE").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn nofile_raise_enabled_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
+}
+
+/// `BH_WEBSEED_SCOUT_FIRST` (registry in the module docs): exactly `"0"`
+/// = off — the first `BH_WEBSEED_MAX` url-list entries are attached at
+/// once and only the rest is probed; anything else (including unset) = on
+/// — no entry is attached before it answered a probe (a mirror that is
+/// down, or does not answer in time, never takes a slot). Only read while
+/// probing is on ([`webseed_scout_enabled`]).
+///
+/// Read timing: **construction** — evaluated at the webseed assembly
+/// point.
+pub fn webseed_scout_first() -> bool {
+    webseed_scout_first_of_raw(std::env::var("BH_WEBSEED_SCOUT_FIRST").ok().as_deref())
+}
+
+/// Pure parse function for the above (decision-table tested).
+fn webseed_scout_first_of_raw(raw: Option<&str>) -> bool {
+    raw != Some("0")
 }
 
 /// `BH_BLOCK_ARENA` (registry in the module docs): after trim, exactly
@@ -1812,6 +1996,42 @@ pub const REGISTRY: &[KnobSpec] = &[
         deprecated: None,
     },
     KnobSpec {
+        name: "BH_WEBSEED_NAME",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_SCOUT",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_SCOUT_FIRST",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_SCOUT_EXTRA",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_SCOUT_PARALLEL",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_SCOUT_PROBES",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_RUN_BYTES",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_WEBSEED_WHOLE_GROUPS",
+        deprecated: None,
+    },
+    KnobSpec {
+        name: "BH_NOFILE_RAISE",
+        deprecated: None,
+    },
+    KnobSpec {
         name: "BH_BLOCK_ARENA",
         deprecated: None,
     },
@@ -2212,6 +2432,120 @@ mod tests {
         assert_eq!(req_window_init_of_raw(Some("0")), 2);
         assert_eq!(req_window_init_of_raw(Some("1")), 2);
         assert_eq!(req_window_init_of_raw(Some("1024")), 256);
+    }
+
+    /// Webseed scout parse tables: defaults, invalid input, trimming,
+    /// the clamps, and the exact-"0" switch of probing first.
+    #[test]
+    fn webseed_scout_parse_tables() {
+        assert_eq!(webseed_scout_extra_of_raw(None), 8, "unset = 8 extra slots");
+        assert_eq!(
+            webseed_scout_extra_of_raw(Some("abc")),
+            8,
+            "invalid = default"
+        );
+        assert_eq!(webseed_scout_extra_of_raw(Some(" 16 ")), 16, "trimmed");
+        assert_eq!(webseed_scout_extra_of_raw(Some("0")), 0, "0 = refill only");
+        assert_eq!(webseed_scout_extra_of_raw(Some("999")), 64, "clamped to 64");
+
+        assert_eq!(
+            webseed_scout_parallel_of_raw(None),
+            WEBSEED_SCOUT_PARALLEL_DEFAULT,
+            "unset = the default gate"
+        );
+        assert_eq!(webseed_scout_parallel_of_raw(Some("0")), 64, "0 = default");
+        assert_eq!(
+            webseed_scout_parallel_of_raw(Some("x")),
+            64,
+            "invalid = default"
+        );
+        assert_eq!(webseed_scout_parallel_of_raw(Some(" 16 ")), 16, "trimmed");
+        assert_eq!(
+            webseed_scout_parallel_of_raw(Some("99999")),
+            1024,
+            "clamped to 1024"
+        );
+
+        assert_eq!(webseed_scout_probes_of_raw(None), 64, "unset = 64 probes");
+        assert_eq!(
+            webseed_scout_probes_of_raw(Some("x")),
+            64,
+            "invalid = default"
+        );
+        assert_eq!(webseed_scout_probes_of_raw(Some("128")), 128);
+        assert_eq!(webseed_scout_probes_of_raw(Some("0")), 0, "0 = no probing");
+        assert_eq!(
+            webseed_scout_probes_of_raw(Some("99999")),
+            1024,
+            "clamped to 1024"
+        );
+
+        // Exactly "0" turns probing first off; anything else keeps it on.
+        assert!(
+            !webseed_scout_first_of_raw(Some("0")),
+            "0 = the first entries at once"
+        );
+        assert!(
+            webseed_scout_first_of_raw(Some("0 ")),
+            "only the exact value counts"
+        );
+        assert!(webseed_scout_first_of_raw(Some("off")));
+        assert!(webseed_scout_first_of_raw(Some("")));
+        assert!(webseed_scout_first_of_raw(None), "unset = on");
+
+        // Exactly "0" keeps the open-files limit as it started; anything
+        // else raises it.
+        assert!(
+            !nofile_raise_enabled_of_raw(Some("0")),
+            "0 = keep the limit"
+        );
+        assert!(
+            nofile_raise_enabled_of_raw(Some("0 ")),
+            "only the exact value counts"
+        );
+        assert!(nofile_raise_enabled_of_raw(Some("off")));
+        assert!(nofile_raise_enabled_of_raw(Some("")));
+        assert!(nofile_raise_enabled_of_raw(None), "unset = raise");
+
+        assert_eq!(
+            webseed_run_bytes_of_raw(None),
+            WEBSEED_RUN_BYTES_DEFAULT,
+            "unset = 1 MiB per request"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("x")),
+            WEBSEED_RUN_BYTES_DEFAULT,
+            "invalid = default"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("0")),
+            0,
+            "0 = a piece per request"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some(" 4194304 ")),
+            4 * 1024 * 1024,
+            "trimmed"
+        );
+        assert_eq!(
+            webseed_run_bytes_of_raw(Some("999999999999")),
+            64 * 1024 * 1024,
+            "clamped to 64 MiB"
+        );
+
+        // Exactly "0" leaves a mirror's group as it grows from the picked
+        // piece; anything else starts it where a whole group is free.
+        assert!(
+            !webseed_whole_groups_of_raw(Some("0")),
+            "0 = the group as it grows"
+        );
+        assert!(
+            webseed_whole_groups_of_raw(Some("0 ")),
+            "only the exact value counts"
+        );
+        assert!(webseed_whole_groups_of_raw(Some("off")));
+        assert!(webseed_whole_groups_of_raw(Some("")));
+        assert!(webseed_whole_groups_of_raw(None), "unset = on");
     }
 
     /// `BH_REISSUE_CEIL_SECS` parse table: default/invalid -> 5 (the

@@ -422,6 +422,82 @@ unit tests never sleep (the silent.rs / redial.rs style).
   libtorrent web_seed retries/fails directly on 200. The prefetch cache and
   its caps are local-shape companions (aria2 Segments have no explicit cap;
   libtorrent web seeds have no piece cache).
+- Directory-form entries (BEP 19: "If the "url-list" URL ends in a slash,
+  "/" the client must add the "name" from the torrent to make the full
+  URL"): `webseed_fetch_url` fetches from the entry plus the torrent's
+  `name` — percent-encoded as one path segment — for a single-file torrent
+  (`EngineConfig.webseed_name`). Every other shape is requested as given.
+  `BH_WEBSEED_NAME=0` turns the resolution off.
+- Long url-lists: aria2 and libtorrent use the whole list; this engine
+  probes it — one small range request per entry (`webseed.rs`
+  `scout_webseeds`), up to `BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_PROBES`
+  entries — and attaches only what answers, the nearest first: an entry
+  joins as a webseed the moment its probe completes, and a mirror that is
+  down, or does not answer within the probe timeout, never takes a slot.
+  The probes start at once, up to `BH_WEBSEED_SCOUT_PARALLEL` (64) in
+  flight in the whole process, and an entry past the gate starts as soon
+  as any probe completes — so a probe completes roughly in the order of
+  its round trip, which is the order the entries are attached in. A
+  narrow gate runs the probes in waves as long as the probe timeout, and
+  a mirror that answers in a few hundred milliseconds is then reached
+  after its slot was taken by one that took two seconds.
+  At most `BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_EXTRA` are attached at
+  once; past that the answering entries wait and take the slot of a
+  webseed that is closed. `BH_WEBSEED_SCOUT=0` turns the probing off (the
+  first `BH_WEBSEED_MAX` entries are attached at once);
+  `BH_WEBSEED_SCOUT_FIRST=0` attaches those at once and probes only the
+  rest.
+- Range requests per mirror: aria2 cuts webseed segments at piece
+  boundaries and libtorrent's web seed asks piece by piece; this engine
+  fetched one whole piece per request and now fetches up to
+  `BH_WEBSEED_RUN_BYTES` (1 MiB) per request — torrent pieces that lie
+  next to each other and are asked for together share one range request,
+  whose body is handed over piece by piece as it arrives (the engine sees
+  each piece the moment its bytes are in). On a path with a long round
+  trip every request waits for its first byte, so a larger request gets
+  far more out of a connection. A body that fails before its first piece
+  is complete is retried within the request; one that stops after that is
+  continued by a request for the rest, and what is still missing at the
+  end counts as one failure. `BH_WEBSEED_RUN_BYTES=0` is the earlier
+  form: one piece per request, each fetched as soon as it is asked for.
+- What a mirror is asked for: the engine plays its part, or the runs
+  above stay what a burst happens to contain (measured: two to six pieces
+  in a hundred shared a request). A mirror whose pieces are small enough
+  is asked for whole groups of adjacent pieces — up to that many bytes a
+  group and at most 64 blocks — and keeps four groups in flight: a fixed
+  request window of four groups, where an ordinary peer's window follows
+  its rate. The window fills round after round as soon as the mirror
+  attaches instead of with its first block, each group starts where the
+  mirror's last group ended while that stretch is free, and neither
+  cross-piece limit of ordinary supply (the rate gate and the 16-piece
+  checkout cap) applies to it. Four connections then each carry a whole
+  megabyte instead of a quarter of one. Where the stretch is cut — other
+  sources hold the next piece — the next group starts at the strategy's
+  pick, and the group is the stretch of free pieces around the pick once
+  that stretch is a group long: the pick stays inside the group, and what
+  the mirror is still sending is not asked for again
+  (`BH_WEBSEED_WHOLE_GROUPS`; `0` is the form before it, where the group
+  grew on from wherever the round landed and held pieces were skipped).
+  Measured against sixteen mirrors that wait a quarter of a second for
+  every request's first byte: 28 of a hundred range requests carried a
+  whole group before, 70 after, and the download took a fifth less time.
+  The reissue window is left as it is for any peer: a mirror's
+  arrival samples spread over its whole request, and mean + 4 sigma of
+  them covers the last piece of a group. The endgame that the ETA
+  switches on (thirty seconds left at the going rate) does not change
+  any of this while a piece nobody holds is left; a second copy of a
+  held piece is asked for on its own, as from any peer. Pieces of 1 MiB
+  or more are a whole request each and are asked for one at a time as
+  before.
+- A mirror that fails: a mirror reports every piece it gives up on, and
+  the engine asks for the piece elsewhere at once. Left to its own
+  bookkeeping those requests stay in flight until the reissue window runs
+  out, and a mirror that has failed has nothing left to fail a second
+  time with: it holds its slot for as long as the other sources take to
+  answer. A mirror that leaves hands back what it still owes the same
+  way. Both hold only with the run requests on; with
+  `BH_WEBSEED_RUN_BYTES=0` a failed or departed mirror's pieces wait out
+  the reissue window as before.
 - v2 coverage: aria2 has no v2 support; libtorrent's per-file v2 url seeds
   are a separate design — v2-only torrents get no webseed face here.
 

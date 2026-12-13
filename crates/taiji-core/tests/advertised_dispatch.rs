@@ -282,6 +282,7 @@ async fn spawn_engine(
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let root = tokio_util::sync::CancellationToken::new();
     let engine = DownloadEngine::spawn(cfg, &root);

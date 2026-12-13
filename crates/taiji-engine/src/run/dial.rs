@@ -476,6 +476,7 @@ pub(super) fn handle_inbound_tcp(
                     // BEP-6 fast negotiation mirror (the outbound Reject
                     // gate; attach_peer note).
                     handshake.reserved.supports_fast(),
+                    None,
                 )
                 .await;
             }
@@ -653,6 +654,7 @@ pub(super) fn handle_inbound_utp(
                     // BEP-6 fast negotiation mirror (the outbound Reject
                     // gate; attach_peer note).
                     handshake.reserved.supports_fast(),
+                    None,
                 )
                 .await;
             }
@@ -667,7 +669,7 @@ pub(super) fn handle_inbound_utp(
 
 /// BEP-19 webseed pseudo-peer assembly (called once before the `run()` main
 /// loop starts): `BH_WEBSEED` on ∧ `urls` non-empty → per URL (dedup,
-/// order-preserving + `BH_WEBSEED_MAX` truncation) spawn a
+/// order-preserving) spawn a
 /// `tokio::io::duplex` pseudo-peer — the remote half is the wire responder
 /// ([`webseed::WebseedResponder`]: Request → HTTP Range fetch → Piece), the
 /// local half runs the outbound handshake + the full [`attach_peer`] chain
@@ -685,186 +687,386 @@ pub(super) fn handle_inbound_utp(
 /// Synthetic PeerMeta choices: `inbound=true` (the leave arm's redial
 /// admission naturally skips it — webseeds cannot be BT-redialed, preventing
 /// redial-pool pollution; PEX fresh-candidate bookkeeping is likewise
-/// waived); ip = `127.0.0.(2+i)` increasing in the loopback segment (≤ 8, no
-/// collision with the common real-peer 127.0.0.1/::1 forms; the registration
-/// path bypasses dial hygiene — `addr_hygiene`/IpGuard are consumed only on
-/// the dial/accept and Violation surfaces, and this assembly goes straight
-/// to attach_peer → reg_tx, never triggering the self-connect/bogon filters;
-/// the ban face books by cuid, the synthetic ip only feeds getPeers display
-/// and hash-fail attribution); port = the URL port (default 80/443,
+/// waived); ip = [`webseed::webseed_loopback_ip`] of the entry's position
+/// (from `127.0.0.2` upward; no collision with the common real-peer
+/// 127.0.0.1/::1 forms — the registration path bypasses dial hygiene —
+/// `addr_hygiene`/IpGuard are consumed only on the dial/accept and
+/// Violation surfaces, and this assembly goes straight to attach_peer →
+/// reg_tx, never triggering the self-connect/bogon filters; the ban face
+/// books by cuid, the synthetic ip only feeds getPeers display and
+/// hash-fail attribution); port = the URL port (default 80/443,
 /// `webseed::url_endpoint_port`).
+///
+/// The fetch URL of each entry is [`webseed::webseed_fetch_url`]: with a
+/// `name` (a single-file torrent's) an entry that ends in `/` is resolved
+/// to the file inside that folder (the BEP 19 directory form); every
+/// other shape is requested as given.
+///
+/// Which entries are attached here and which go to the scout is
+/// [`webseed::webseed_probe_plan`]: by default nothing is attached before
+/// it answered a probe ([`webseed::scout_webseeds`]: one small range
+/// request per entry — a mirror that is down, or does not answer in time,
+/// never takes a slot); every entry that answers is handed to the main
+/// loop's [`promote_webseed`] arm the moment its probe completes, the
+/// nearest first. `BH_WEBSEED_SCOUT=0` attaches the first `BH_WEBSEED_MAX`
+/// entries at once and probes nothing; `BH_WEBSEED_SCOUT_FIRST=0` attaches
+/// them at once and probes only the rest. The scout is a child of the
+/// engine token and never holds up the loop.
 pub(super) fn attach_webseeds(
     urls: &[String],
+    name: Option<&str>,
     state: &mut EngineLoop,
     dial: &DialCtx,
     token: &CancellationToken,
+    scouted_tx: mpsc::Sender<webseed::ScoutedWebseed>,
 ) {
     if !webseed::webseed_enabled() || urls.is_empty() {
         return;
     }
-    let Some(fi) = state
-        .faces
-        .iter()
-        .position(|f| matches!(f.kind, FaceKind::V1))
-    else {
+    let Some(fi) = first_v1_face(state) else {
         debug!(target: "taiji::core::engine::webseed", count = urls.len(),
             "webseeds skipped: no v1 face (v2-only torrent, BEP19 face out of scope)");
         return;
     };
-    // Dedup order-preserving + cap truncation.
+    // Dedup, order preserved.
     let mut seen = std::collections::HashSet::new();
-    let urls: Vec<&String> = urls
-        .iter()
-        .filter(|u| seen.insert(u.as_str()))
-        .take(webseed::webseed_max_urls())
-        .collect();
-    for (i, url) in urls.iter().enumerate() {
-        let cuid = state.next_cuid;
-        state.next_cuid += 1;
-        state.webseed_cuids.insert(cuid);
-        // Face geometry/wiring snapshot (the face borrow ends inside the
-        // block, never overlapping state mutation).
-        let (
-            info_hash,
-            reserved,
-            addressing,
-            goffs,
-            lens,
-            pbytes,
-            block_tx,
-            block_senders,
-            sink,
-            block_arena,
-            avail_tx,
-        ) = {
-            let face = &state.faces[fi];
-            (
-                face.info_hash,
-                face.reserved,
-                face.addressing.clone(),
-                Arc::clone(&face.piece_goffs),
-                face.piece_bytes.to_vec(),
-                // Unsolicited block-coordinate upper-bound table (face-shared).
-                face.piece_bytes.clone(),
-                face.block_tx.clone(),
-                face.block_senders.clone(),
-                face.block_sink_for(cuid),
-                face.block_arena.clone(),
-                dial.avail_tx_face[fi].clone(),
-            )
-        };
-        // Debug-build assembly invariant (the FaceConfig equal-length
-        // guarantee, config.rs): both tables come from one piece count — a
-        // divergence would route every missing-span piece down the failure
-        // path (webseed.rs spawn_fetch's span-miss arm). Catch a broken
-        // assembly at the source instead.
-        debug_assert_eq!(
-            goffs.len(),
-            lens.len(),
-            "webseed face tables diverged (piece_goffs vs piece_bytes)"
+    let urls: Vec<&String> = urls.iter().filter(|u| seen.insert(u.as_str())).collect();
+    let plan = webseed::webseed_probe_plan(urls.len(), webseed::webseed_max_urls());
+    for (index, url) in urls.iter().enumerate().take(plan.blind) {
+        attach_webseed(
+            WebseedAttach {
+                index,
+                url,
+                origin: "assembly",
+            },
+            name,
+            state,
+            dial,
+            token,
         );
-        let peer_id = webseed::webseed_peer_id(url);
-        let addr = SocketAddr::new(
-            IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2 + i as u8)),
-            webseed::url_endpoint_port(url),
-        );
-        // The production fetch implementation failed to build (TLS backend
-        // etc.) → abandon this URL (warn).
-        let fetch = match webseed::HttpRangeFetch::build() {
-            Ok(f) => std::sync::Arc::new(f),
-            Err(e) => {
-                warn!(target: "taiji::core::engine::webseed",
-                    url = %taiji_bt::tracker::redact_url_for_log(url), %e,
-                    "webseed http client build failed (url skipped)");
-                continue;
-            }
-        };
-        let (local, remote) = tokio::io::duplex(webseed::WEBSEED_DUPLEX_BUF);
-        // Responder (the remote half speaks wire; a child of the engine token).
-        let wire =
-            webseed::WebseedResponder::new(fetch, (*url).clone(), info_hash, peer_id, goffs, lens);
-        let wire_token = token.child_token();
-        tokio::spawn(wire.run(remote, wire_token));
-        // Local half: outbound handshake (info_hash check) → the full
-        // attach_peer chain. Throttled uses the same LimiterSet as the BT
-        // face (approximation note: the HTTP fetch side has no real gate;
-        // duplex backpressure propagation keeps the overshoot within the
-        // 4-concurrent-piece cap + 32 MiB cache).
-        let my_pid = dial.peer_id;
-        let reg_tx = dial.reg_tx.clone();
-        let leave_tx = dial.leave_tx.clone();
-        let violation_tx = dial.violation_tx.clone();
-        let ledger_tx = dial.ledger_tx.clone();
-        let ext = dial.ext.clone();
-        let limiter = dial.limiter.clone();
-        let parent = token.clone();
-        info!(target: "taiji::core::engine::webseed",
-            url = %taiji_bt::tracker::redact_url_for_log(url), face = fi, cuid,
-            peer_addr = %addr, "webseed pseudo-peer attached (duplex wire responder)");
-        state.tasks.spawn(async move {
-            match handshake_exchange(local, &info_hash, &my_pid, reserved, MSE_HANDSHAKE_TIMEOUT)
-                .await
-            {
-                Ok((stream, theirs)) => {
-                    attach_peer(
-                        Throttled::maybe(stream, limiter),
-                        fi,
-                        cuid,
-                        addr,
-                        // inbound=true: redial/PEX surfaces skip it
-                        // naturally (see the function doc).
-                        true,
-                        peer_id,
-                        mse::CryptoLevel::Plain,
-                        Transport::Tcp,
-                        addressing,
-                        pbytes,
-                        block_tx,
-                        block_senders,
-                        sink,
-                        ledger_tx,
-                        avail_tx,
-                        reg_tx,
-                        leave_tx,
-                        // Pure leecher view: the webseed never requests from
-                        // us (no upload service/read pool); the hash service
-                        // face is likewise absent (v1 has no hash request).
-                        None,
-                        None,
-                        violation_tx,
-                        ext,
-                        // Identity re-check callback default (no ext
-                        // handshake, so the `v` re-check is unreachable).
-                        None,
-                        // ut_holepunch neither advertised nor consumed (no ext bit in reserved).
-                        None,
-                        None,
-                        block_arena,
-                        parent,
-                        // DHT wiring default: the pseudo-peer's reserved has
-                        // no DHT bit → no PORT sent; the inbound PORT
-                        // forward face is likewise not consumed.
-                        None,
-                        false,
-                        // BEP-10 negotiation gate closed (transit.rs
-                        // attach_peer's peer_ext param — no ext bit in the
-                        // pseudo-peer reserved).
-                        false,
-                        // BEP-6 fast negotiation mirror = the handshake's
-                        // actual value (the responder's reserved has only the
-                        // fast bit, webseed.rs webseed_reserved — its HaveAll
-                        // output requires fast to be advertised).
-                        theirs.reserved.supports_fast(),
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    debug!(target: "taiji::core::engine::webseed", %e,
-                        "webseed pseudo-peer handshake failed (responder gone?)");
-                }
-            }
-        });
     }
+    // The probe is one range at the start of the file: nothing to ask for
+    // from an empty one.
+    let content_len: u64 = state.faces[fi].piece_bytes.iter().sum();
+    if plan.probed == 0 || content_len == 0 {
+        return;
+    }
+    let append = webseed::webseed_name_append();
+    let candidates: Vec<(usize, String, String)> = urls[plan.blind..plan.blind + plan.probed]
+        .iter()
+        .enumerate()
+        .map(|(k, url)| {
+            (
+                plan.blind + k,
+                (*url).clone(),
+                webseed::webseed_fetch_url(url, name, append),
+            )
+        })
+        .collect();
+    let fetch = match webseed::HttpRangeFetch::build() {
+        Ok(f) => std::sync::Arc::new(f),
+        Err(e) => {
+            warn!(target: "taiji::core::engine::webseed", %e,
+                "webseed scout skipped: http client build failed");
+            return;
+        }
+    };
+    let ceiling = webseed_ceiling();
+    info!(target: "taiji::core::engine::webseed",
+        candidates = candidates.len(), ceiling, "webseed scout started");
+    let wire_token = token.child_token();
+    tokio::spawn(async move {
+        let summary = tokio::select! {
+            _ = wire_token.cancelled() => None,
+            r = webseed::scout_webseeds(fetch, candidates, content_len, scouted_tx) => Some(r),
+        };
+        if let Some(s) = summary {
+            info!(target: "taiji::core::engine::webseed",
+                probed = s.probed, alive = s.alive, "webseed scout finished");
+        }
+    });
+}
+
+/// The most webseeds that may be live at once: the assembly cap plus the
+/// scouted extra (`BH_WEBSEED_MAX` + `BH_WEBSEED_SCOUT_EXTRA`).
+fn webseed_ceiling() -> usize {
+    webseed::webseed_max_urls() + taiji_io::knobs::webseed_scout_extra()
+}
+
+/// The first v1 face (the one every webseed is attached to).
+fn first_v1_face(state: &EngineLoop) -> Option<usize> {
+    state
+        .faces
+        .iter()
+        .position(|f| matches!(f.kind, FaceKind::V1))
+}
+
+/// Scout arm of the main loop: a probed entry takes a slot under the
+/// ceiling ([`webseed::scout_slot`]) or waits as a spare for a webseed that
+/// leaves. Nothing happens once the download is complete.
+pub(super) fn promote_webseed(
+    scouted: webseed::ScoutedWebseed,
+    name: Option<&str>,
+    state: &mut EngineLoop,
+    dial: &DialCtx,
+    token: &CancellationToken,
+) {
+    if state.completed {
+        return;
+    }
+    match webseed::scout_slot(
+        state.webseed_live,
+        webseed_ceiling(),
+        state.webseed_spare.len(),
+    ) {
+        webseed::ScoutSlot::Attach => {
+            attach_webseed(
+                WebseedAttach {
+                    index: scouted.index,
+                    url: &scouted.entry,
+                    origin: "scout",
+                },
+                name,
+                state,
+                dial,
+                token,
+            );
+        }
+        webseed::ScoutSlot::Spare => state.webseed_spare.push_back(scouted),
+        webseed::ScoutSlot::Drop => {}
+    }
+}
+
+/// Leave-arm follow-up for a webseed: the slot it frees goes to the spare
+/// with the shortest probe, for as long as spares are left and the download
+/// is not complete.
+pub(super) fn webseed_left(
+    cuid: u64,
+    name: Option<&str>,
+    state: &mut EngineLoop,
+    dial: &DialCtx,
+    token: &CancellationToken,
+) {
+    if !state.webseed_cuids.remove(&cuid) {
+        return;
+    }
+    state.webseed_live = state.webseed_live.saturating_sub(1);
+    if state.completed {
+        return;
+    }
+    let backfill = webseed::scout_backfill(
+        state.webseed_live,
+        webseed_ceiling(),
+        state.webseed_spare.len(),
+    );
+    for _ in 0..backfill {
+        let Some(spare) = state.webseed_spare.pop_front() else {
+            break;
+        };
+        attach_webseed(
+            WebseedAttach {
+                index: spare.index,
+                url: &spare.entry,
+                origin: "spare",
+            },
+            name,
+            state,
+            dial,
+            token,
+        );
+    }
+}
+
+/// One webseed to attach: the entry's position in the deduplicated
+/// url-list (its loopback address derives from it), the entry, and who
+/// asked for it.
+struct WebseedAttach<'a> {
+    index: usize,
+    url: &'a str,
+    origin: &'static str,
+}
+
+/// One webseed pseudo-peer. Nothing happens when there is no v1 face or
+/// the HTTP client fails to build.
+fn attach_webseed(
+    webseed: WebseedAttach<'_>,
+    name: Option<&str>,
+    state: &mut EngineLoop,
+    dial: &DialCtx,
+    token: &CancellationToken,
+) {
+    let WebseedAttach { index, url, origin } = webseed;
+    let Some(fi) = first_v1_face(state) else {
+        return;
+    };
+    // The production fetch implementation failed to build (TLS backend
+    // etc.) → abandon this URL (warn).
+    let fetch = match webseed::HttpRangeFetch::build() {
+        Ok(f) => std::sync::Arc::new(f),
+        Err(e) => {
+            warn!(target: "taiji::core::engine::webseed",
+                url = %taiji_bt::tracker::redact_url_for_log(url), %e,
+                "webseed http client build failed (url skipped)");
+            return;
+        }
+    };
+    let cuid = state.next_cuid;
+    state.next_cuid += 1;
+    state.webseed_cuids.insert(cuid);
+    state.webseed_live += 1;
+    // Face geometry/wiring snapshot (the face borrow ends inside the
+    // block, never overlapping state mutation).
+    let (
+        info_hash,
+        reserved,
+        addressing,
+        goffs,
+        lens,
+        pbytes,
+        block_tx,
+        block_senders,
+        sink,
+        block_arena,
+        avail_tx,
+    ) = {
+        let face = &state.faces[fi];
+        (
+            face.info_hash,
+            face.reserved,
+            face.addressing.clone(),
+            Arc::clone(&face.piece_goffs),
+            face.piece_bytes.to_vec(),
+            // Unsolicited block-coordinate upper-bound table (face-shared).
+            face.piece_bytes.clone(),
+            face.block_tx.clone(),
+            face.block_senders.clone(),
+            face.block_sink_for(cuid),
+            face.block_arena.clone(),
+            dial.avail_tx_face[fi].clone(),
+        )
+    };
+    // Debug-build assembly invariant (the FaceConfig equal-length
+    // guarantee, config.rs): both tables come from one piece count — a
+    // divergence would route every missing-span piece down the failure
+    // path (webseed.rs spawn_fetch's span-miss arm). Catch a broken
+    // assembly at the source instead.
+    debug_assert_eq!(
+        goffs.len(),
+        lens.len(),
+        "webseed face tables diverged (piece_goffs vs piece_bytes)"
+    );
+    let peer_id = webseed::webseed_peer_id(url);
+    let addr = SocketAddr::new(
+        IpAddr::V4(webseed::webseed_loopback_ip(index)),
+        webseed::url_endpoint_port(url),
+    );
+    let (local, remote) = tokio::io::duplex(webseed::WEBSEED_DUPLEX_BUF);
+    // The URL this source is fetched from (a trailing-slash entry of a
+    // single-file torrent resolves to the file inside the folder).
+    let fetch_url = webseed::webseed_fetch_url(url, name, webseed::webseed_name_append());
+    info!(target: "taiji::core::engine::webseed",
+        url = %taiji_bt::tracker::redact_url_for_log(&fetch_url), face = fi, cuid,
+        peer_addr = %addr, origin = %origin,
+        "webseed pseudo-peer attached (duplex wire responder)");
+    // Responder (the remote half speaks wire; a child of the engine token).
+    let run_bytes = taiji_io::knobs::webseed_run_bytes();
+    // What the engine asks this mirror for at once (None = piece by
+    // piece), and the request window holding four of those groups.
+    let request_group = webseed::request_group(
+        run_bytes,
+        lens.first().copied().unwrap_or(0),
+        u64::from(taiji_store::merkle::BLOCK_SIZE),
+    );
+    let request_window = request_group.map(|g| g.window);
+    let wire = webseed::WebseedResponder::new(
+        fetch, fetch_url, info_hash, peer_id, goffs, lens, run_bytes,
+    );
+    // A mirror that gives up on a piece reports it, and the engine asks
+    // elsewhere at once. Off with the run requests: a piece is then left
+    // in flight until the reissue window runs out, as before.
+    let wire = if run_bytes > 0 {
+        wire.reporting_failures_to(avail_tx.clone(), cuid)
+    } else {
+        wire
+    };
+    let wire_token = token.child_token();
+    tokio::spawn(wire.run(remote, wire_token));
+    // Local half: outbound handshake (info_hash check) → the full
+    // attach_peer chain. Throttled uses the same LimiterSet as the BT
+    // face (approximation note: the HTTP fetch side has no real gate;
+    // duplex backpressure propagation keeps the overshoot within the
+    // 4-concurrent-piece cap + 32 MiB cache).
+    let my_pid = dial.peer_id;
+    let reg_tx = dial.reg_tx.clone();
+    let leave_tx = dial.leave_tx.clone();
+    let violation_tx = dial.violation_tx.clone();
+    let ledger_tx = dial.ledger_tx.clone();
+    let ext = dial.ext.clone();
+    let limiter = dial.limiter.clone();
+    let parent = token.clone();
+    state.tasks.spawn(async move {
+        match handshake_exchange(local, &info_hash, &my_pid, reserved, MSE_HANDSHAKE_TIMEOUT).await
+        {
+            Ok((stream, theirs)) => {
+                attach_peer(
+                    Throttled::maybe(stream, limiter),
+                    fi,
+                    cuid,
+                    addr,
+                    // inbound=true: redial/PEX surfaces skip it
+                    // naturally (see the function doc).
+                    true,
+                    peer_id,
+                    mse::CryptoLevel::Plain,
+                    Transport::Tcp,
+                    addressing,
+                    pbytes,
+                    block_tx,
+                    block_senders,
+                    sink,
+                    ledger_tx,
+                    avail_tx,
+                    reg_tx,
+                    leave_tx,
+                    // Pure leecher view: the webseed never requests from
+                    // us (no upload service/read pool); the hash service
+                    // face is likewise absent (v1 has no hash request).
+                    None,
+                    None,
+                    violation_tx,
+                    ext,
+                    // Identity re-check callback default (no ext
+                    // handshake, so the `v` re-check is unreachable).
+                    None,
+                    // ut_holepunch neither advertised nor consumed (no ext bit in reserved).
+                    None,
+                    None,
+                    block_arena,
+                    parent,
+                    // DHT wiring default: the pseudo-peer's reserved has
+                    // no DHT bit → no PORT sent; the inbound PORT
+                    // forward face is likewise not consumed.
+                    None,
+                    false,
+                    // BEP-10 negotiation gate closed (transit.rs
+                    // attach_peer's peer_ext param — no ext bit in
+                    // the pseudo-peer reserved).
+                    false,
+                    // BEP-6 fast negotiation mirror = the handshake's
+                    // actual value (the responder's reserved has only the
+                    // fast bit, webseed.rs webseed_reserved — its HaveAll
+                    // output requires fast to be advertised).
+                    theirs.reserved.supports_fast(),
+                    request_window,
+                )
+                .await;
+            }
+            Err(e) => {
+                debug!(target: "taiji::core::engine::webseed", %e,
+                    "webseed pseudo-peer handshake failed (responder gone?)");
+            }
+        }
+    });
 }
 
 /// Protocol-violation event arm: violation/flood → immediate ban + a hot

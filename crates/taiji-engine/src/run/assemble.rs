@@ -330,6 +330,9 @@ pub(super) struct AssembledEngine {
     /// run() starts by `dial::attach_webseeds` — the pseudo-peer assembly
     /// surface).
     pub(super) webseeds: Vec<String>,
+    /// The torrent name for the BEP19 directory form (passed through from
+    /// `EngineConfig.webseed_name`; consumed with `webseeds`).
+    pub(super) webseed_name: Option<String>,
 }
 
 /// Engine assembly (extracted): a verbatim move of the original run
@@ -372,6 +375,7 @@ pub(super) async fn assemble_engine(
         // assembly/activation chain, and the assembly-side fallback is
         // BH_WEBSEED).
         webseeds,
+        webseed_name,
         // Preset progress bitfield (the --check-integrity bare-run recheck
         // surface): consumed at the build_faces bitfield-restore source (the
         // persist row first; applies when there is no row).
@@ -1287,16 +1291,21 @@ pub(super) async fn assemble_engine(
             // session start — the process-level atomics share that origin;
             // the 1s seed tick feeds deltas in tick.rs).
             hp_obs_prev: super::holepunch::HolepunchObs::default(),
-            // Webseed pseudo-peer cuid book (starts empty; pre-registered at
-            // assembly by dial::attach_webseeds before run() starts).
+            // Webseed pseudo-peer book (starts empty; filled by
+            // dial::attach_webseeds before run() starts and by the scout
+            // arm while run() turns).
             webseed_cuids: std::collections::HashSet::new(),
+            webseed_live: 0,
+            webseed_spare: std::collections::VecDeque::new(),
         },
         // The delivery seam receiver leaves with the state (select! arms
         // borrow separately — like the other event channels it is a run()
         // local binding).
         recovery_deliver_rx,
-        // BEP19 webseed set (consumed before run() starts).
+        // BEP19 webseed set + its directory-form name (consumed before
+        // run() starts).
         webseeds,
+        webseed_name,
     })
 }
 
@@ -1843,6 +1852,7 @@ async fn build_faces(
                 // starts at zero capacity — the first round grows it to the
                 // face's piece count).
                 dispatch_scratch: Default::default(),
+                dispatch_refill: false,
                 blocks_sent: std::collections::HashMap::new(),
                 // Face-level read pool: the serve-read service shared by all
                 // of the face's connections (disk reads move out of the peer

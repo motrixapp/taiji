@@ -24,7 +24,7 @@
 
     use crate::ban::{BanBook, SmartBanLedger, client_v_deny_check, client_violation};
     use crate::choke::{budget_derived_slots, choke_round, leecher_choke_round, preemptive_unchoke};
-    use crate::dispatch::{BlockState, ClaimedSet, DISPATCH_REISSUE_WINDOW, DispatchReply, ENDGAME_MAX_COPIES, NO_OWNER, PieceIssueCtx, PieceSentLedger, REISSUE_WINDOW_CEIL, STORE_PENDING_GUARD, checkout_occupancy, checkout_weight, dispatch_face, dispatch_face_selected, dispatch_face_selected_with_stream, drain_dispatch_replies_core, endgame_busy_admitted, endgame_busy_admitted_dispatch, endgame_busy_admitted_tiered, endgame_cursor_pick, endgame_fast_tier, endgame_inflight_copies, endgame_lastmile_active, endgame_lastmile_copies_limit, endgame_lastmile_peer_order, endgame_peer_busy_pieces, endgame_peer_inflight, endgame_peer_order, endgame_piece_holders, endgame_piece_holders_face, endgame_piece_overdue, endgame_tail_active, endgame_tail_window_floor, endgame_triggered, multi_piece_supply_budget, multi_piece_supply_budget_floored, multi_piece_supply_enabled, next_adjacent_supply_piece, next_adjacent_supply_piece_skipping, note_peer_bitfield, note_peer_have, note_peer_have_all, note_peer_have_none, on_block_arrived, parole_pick_piece, peer_holds_missing_piece, peer_with_piece, priority_mask, rates_median, rebuild_claimed, reissue_window, reissue_window_ceiled, remove_peer_avail, select_advertised_piece, select_advertised_piece_spread, selection_mask, store_pending_guard_scan, supply_adjacent_pieces, supply_adjacent_pieces_with, supply_cap};
+    use crate::dispatch::{BlockState, ClaimedSet, DISPATCH_REISSUE_WINDOW, DispatchReply, ENDGAME_MAX_COPIES, NO_OWNER, PieceIssueCtx, PieceSentLedger, REISSUE_WINDOW_CEIL, STORE_PENDING_GUARD, checkout_occupancy, checkout_weight, chain_start, dispatch_face, dispatch_face_selected, dispatch_face_selected_with_stream, drain_dispatch_replies_core, endgame_busy_admitted, endgame_busy_admitted_dispatch, endgame_busy_admitted_tiered, endgame_cursor_pick, endgame_fast_tier, endgame_inflight_copies, endgame_lastmile_active, endgame_lastmile_copies_limit, endgame_lastmile_peer_order, endgame_peer_busy_pieces, endgame_peer_inflight, endgame_peer_order, endgame_piece_holders, endgame_piece_holders_face, endgame_piece_overdue, endgame_tail_active, endgame_tail_window_floor, endgame_triggered, group_refill, grouped_supply_cap, multi_piece_supply_budget, multi_piece_supply_budget_floored, multi_piece_supply_enabled, next_adjacent_supply_piece, next_adjacent_supply_piece_skipping, note_peer_bitfield, note_peer_have, note_peer_have_all, note_peer_have_none, on_block_arrived, parole_pick_piece, peer_holds_missing_piece, peer_with_piece, priority_mask, rates_median, peer_request_group, rebuild_claimed, reissue_window, reissue_window_ceiled, release_failed_piece, release_left_mirror, remove_peer_avail, select_advertised_piece, select_advertised_piece_spread, selection_mask, store_pending_guard_scan, supply_adjacent_pieces, supply_adjacent_pieces_with, supply_cap, whole_group_start};
     use crate::faces::{FaceState, FaceView, PeerMeta, PeerRate, PeerState, PexCandidates, SwarmSnapshot, XorShift, on_piece_verified, on_piece_written, pex_note_left, pex_note_registered, pex_snapshot, recheck_face_completion};
     use crate::pipeline::DataFlushState;
     use crate::progress::{encode_v2_file_bits, restore_progress_bits};
@@ -1292,6 +1292,7 @@
             dispatch_replies: Vec::new(),
             // dispatch-round scratch persists on the face
             dispatch_scratch: Default::default(),
+            dispatch_refill: false,
             endgame_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             endgame_edge: None,
             endgame_cum: Duration::ZERO,
@@ -1938,6 +1939,750 @@
         assert_eq!(supply_cap(500, 0, 2), 2, "row 3: capped by channel headroom");
         assert_eq!(supply_cap(8, 2, 2), 2, "row 4: both constraints take the smaller");
         assert_eq!(supply_cap(0, 0, 64), 0, "row 5: zero target (the pre-window-floor shape) = 0");
+    }
+
+    /// [`grouped_supply_cap`]: an ordinary peer keeps its cap; a mirror
+    /// asked for whole groups gets the cap untouched while it has nothing
+    /// in flight (the first group goes out as far as the command channel
+    /// takes it) and whole groups only once it has.
+    #[test]
+    fn grouped_supply_cap_decision_table() {
+        let group = crate::webseed::RequestGroup {
+            pieces: 4,
+            blocks: 64,
+            window: 256,
+        };
+        assert_eq!(grouped_supply_cap(50, None, 0), 50, "an ordinary peer, nothing in flight");
+        assert_eq!(grouped_supply_cap(50, None, 7), 50, "an ordinary peer, requests in flight");
+        assert_eq!(grouped_supply_cap(64, Some(group), 0), 64, "the first group: as much as the channel takes");
+        assert_eq!(grouped_supply_cap(31, Some(group), 0), 31, "a narrow channel is not rounded down");
+        assert_eq!(
+            grouped_supply_cap(63, Some(group), 1),
+            0,
+            "in flight: under one group nothing is added"
+        );
+        assert_eq!(grouped_supply_cap(64, Some(group), 1), 64, "in flight: one whole group");
+        assert_eq!(grouped_supply_cap(129, Some(group), 100), 128, "in flight: two groups, the rest waits");
+        assert_eq!(grouped_supply_cap(0, Some(group), 5), 0, "a full window stays full");
+    }
+
+    /// [`group_refill`]: a grouped mirror whose window still has room for
+    /// a whole group asks for the next round at once — after a round that
+    /// queued a group, and after a round the command channel kept from
+    /// queuing one — unless that round had room for a group and queued
+    /// nothing (nothing left to ask for).
+    #[test]
+    fn group_refill_decision_table() {
+        let group = crate::webseed::RequestGroup {
+            pieces: 4,
+            blocks: 64,
+            window: 256,
+        };
+        assert!(
+            !group_refill(64, 256, 64, None),
+            "an ordinary peer never asks for a follow-up round"
+        );
+        assert!(
+            group_refill(64, 256, 64, Some(group)),
+            "a fresh mirror: a group queued, three more fit"
+        );
+        assert!(
+            group_refill(60, 256, 60, Some(group)),
+            "a burst cut a little short by other queued commands still counts"
+        );
+        assert!(
+            !group_refill(64, 40, 40, Some(group)),
+            "the window, not the channel, set the limit"
+        );
+        assert!(
+            group_refill(0, 256, 0, Some(group)),
+            "a full channel kept the group back: the round is retried once it drains"
+        );
+        assert!(
+            group_refill(60, 192, 0, Some(group)),
+            "four blocks short of a group in the channel: retried as well"
+        );
+        assert!(
+            !group_refill(64, 256, 0, Some(group)),
+            "room for a group and nothing queued: no piece was left to ask for"
+        );
+        assert!(
+            !group_refill(0, 60, 0, Some(group)),
+            "under a group of window left: full, channel or not"
+        );
+        assert!(
+            !group_refill(64, 100, 64, Some(group)),
+            "36 blocks of window left: under a group"
+        );
+        assert!(
+            group_refill(64, 128, 64, Some(group)),
+            "exactly one more group fits"
+        );
+    }
+
+    /// [`whole_group_start`]: a mirror's group starts where the stretch of
+    /// free pieces around the pick is a whole group long — at the pick, or
+    /// at the start of the stretch once the pieces before the pick count;
+    /// the pick never gives way to another stretch.
+    #[test]
+    fn whole_group_start_decision_table() {
+        fn start(from: u64, pieces: u64, free: impl Fn(u64) -> bool) -> u64 {
+            whole_group_start(from, pieces, free)
+        }
+        assert_eq!(start(10, 4, |p| p <= 20), 10, "free from the pick: the pick");
+        assert_eq!(
+            start(10, 1, |p| p <= 20),
+            10,
+            "a group of one has nothing to line up"
+        );
+        assert_eq!(
+            start(12, 4, |p| (9..=14).contains(&p)),
+            9,
+            "the pick's stretch is a group long with what lies before it: as far back as a whole group reaches"
+        );
+        assert_eq!(
+            start(12, 4, |p| (10..=14).contains(&p)),
+            10,
+            "a stretch longer than a group: the group leans back, the pick stays inside"
+        );
+        assert_eq!(
+            start(12, 4, |p| p <= 13),
+            9,
+            "the last stretch of the torrent counts the same"
+        );
+        assert_eq!(
+            start(12, 4, |p| (11..=13).contains(&p) || p >= 17),
+            12,
+            "too short on both sides: the pick stays, whatever lies after it"
+        );
+        assert_eq!(start(12, 4, |p| p >= 13), 12, "a held pick: the pick stays");
+        assert_eq!(start(12, 4, |_| false), 12, "nothing free: the pick stays");
+    }
+
+    /// [`PinStrategy`] on the grouped face: the name the group dispatch
+    /// is keyed to, and a run that starts at piece 0 whatever the shuffle.
+    struct RunFromZero;
+    impl PieceSelectionStrategy for RunFromZero {
+        fn name(&self) -> &'static str {
+            "rarest_first"
+        }
+        fn select_piece(&self, _ctx: &SelectionCtx<'_>) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// The rounds after the first: a grouped mirror with small pieces
+    /// fills its whole window round after round — four groups of sixteen
+    /// pieces — where either cross-piece limit would stop an ordinary
+    /// peer's supply. The mirror's command channel still carries the last
+    /// group's requests when the next round comes: no whole group fits it,
+    /// and that round asks for the one after it instead of leaving the
+    /// mirror on one group until its first block arrives. Four groups are
+    /// four times the checkout cap's pieces, the rate gate aside.
+    #[tokio::test]
+    async fn a_grouped_mirror_fills_its_window_round_after_round() {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        const PIECES: u64 = 64;
+        let group = crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        };
+        let root = CancellationToken::new();
+        let mut face = adv_face(PIECES as usize);
+        face.piece_bytes = vec![4 * blk; PIECES as usize].into();
+        face.piece_goffs = Arc::new((0..PIECES).map(|k| k * 4 * blk).collect());
+        face.progress = ProgressModel::from_lengths(&[4 * blk * PIECES], (4 * blk) as u32);
+        let config = taiji_bt::peer::PeerConfig {
+            request_window: Some(256),
+            ..taiji_bt::peer::PeerConfig::flat()
+        };
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+        remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.is_choking_us() {
+            assert!(
+                Instant::now() < deadline,
+                "the unchoke mirror did not flip within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &[0xFF; (PIECES / 8) as usize]);
+        face.peer_state_row(1).request_group = Some(group);
+        let tracked = |face: &FaceState| {
+            face.blocks_sent
+                .values()
+                .map(|ledger| ledger.tracked_count())
+                .sum::<usize>()
+        };
+        // (blocks queued, the next round is asked for): one group a round
+        // until the window is full; a full window queues nothing more.
+        let rounds = [(64, true), (64, true), (64, true), (64, false), (0, false)];
+        for (round, (issued, refill)) in rounds.into_iter().enumerate() {
+            if round > 0 {
+                // The peer task has taken the last round's requests: its
+                // book counts them and its channel is empty again.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while face.peers[0].in_flight() != 64 * round as u64
+                    || face.peers[0].command_capacity() != 64
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}: the peer task did not take the last round's requests"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            let before = tracked(&face);
+            dispatch_face_selected(&mut face, 0, None, &RunFromZero);
+            assert_eq!(tracked(&face) - before, issued, "round {round}");
+            assert_eq!(
+                face.dispatch_refill, refill,
+                "round {round}: the next round is asked for while the window has room for a group"
+            );
+            if round == 0 {
+                // The channel still carries the group just queued (the
+                // peer task has not run on this thread): no whole group
+                // fits it, and that is not left for a block to unpick.
+                dispatch_face_selected(&mut face, 0, None, &RunFromZero);
+                assert_eq!(
+                    tracked(&face) - before,
+                    64,
+                    "a channel full of the last group's requests takes no second group"
+                );
+                assert!(
+                    face.dispatch_refill,
+                    "the round that could not queue a group asks for the next one"
+                );
+            }
+        }
+        // Sixteen pieces a group, four groups, one run: every block of
+        // every piece once.
+        let asked: Vec<u64> = (0..PIECES).collect();
+        assert!(
+            asked
+                .iter()
+                .all(|p| face.blocks_sent[p].tracked_count() == 4),
+            "every block of pieces 0..64 asked once"
+        );
+        assert_eq!(tracked(&face), 256, "the window, and nothing past it");
+        root.cancel();
+    }
+
+    /// A strategy with the name the group dispatch is keyed to that picks
+    /// one given piece wherever the claims are — the piece a rarity order
+    /// lands on in a file other sources are fetching.
+    struct PinPick(u64);
+    impl PieceSelectionStrategy for PinPick {
+        fn name(&self) -> &'static str {
+            "rarest_first"
+        }
+        fn select_piece(&self, _ctx: &SelectionCtx<'_>) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    /// A grouped mirror on a fresh face: `pieces` pieces of four blocks,
+    /// the mirror attached, unchoked and asked for whole groups of
+    /// sixteen, nothing asked for yet; each piece of `held` is in flight
+    /// at another peer (owner 1).
+    async fn grouped_face_with_held(
+        pieces: u64,
+        held: &[u64],
+    ) -> (FaceState, tokio::io::DuplexStream, CancellationToken) {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let root = CancellationToken::new();
+        let mut face = adv_face(pieces as usize);
+        face.piece_bytes = vec![4 * blk; pieces as usize].into();
+        face.piece_goffs = Arc::new((0..pieces).map(|k| k * 4 * blk).collect());
+        face.progress = ProgressModel::from_lengths(&[4 * blk * pieces], (4 * blk) as u32);
+        let config = taiji_bt::peer::PeerConfig {
+            request_window: Some(256),
+            ..taiji_bt::peer::PeerConfig::flat()
+        };
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+        remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.is_choking_us() {
+            assert!(
+                Instant::now() < deadline,
+                "the unchoke mirror did not flip within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &vec![0xFF; (pieces / 8) as usize]);
+        face.peer_state_row(1).request_group = Some(crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        });
+        let now = face.clock.now();
+        for &piece in held {
+            let mut ledger = PieceSentLedger::new(4, now);
+            for bi in 0..4 {
+                ledger.set_inflight((bi as u64 * blk) as u32, Some(1), now);
+            }
+            face.blocks_sent.insert(piece, ledger);
+        }
+        // The stream's other end stays open for as long as the test
+        // holds it: dropped, the peer task sees a closed connection.
+        (face, remote, root)
+    }
+
+    /// The pieces the mirror (peer 0) has been asked for, with the count
+    /// of its blocks still tracked for each, in piece order.
+    fn asked_pieces(face: &FaceState) -> Vec<(u64, usize)> {
+        let mut asked: Vec<(u64, usize)> = (0..face.piece_count as u64)
+            .filter_map(|p| face.blocks_sent.get(&p).map(|ledger| (p, ledger)))
+            .filter(|(_, ledger)| {
+                ledger
+                    .slots()
+                    .iter()
+                    .any(|slot| slot.owner == 0 && slot.state != BlockState::None)
+            })
+            .map(|(p, ledger)| (p, ledger.tracked_count()))
+            .collect();
+        asked.sort_unstable();
+        asked
+    }
+
+    /// Waits until the mirror's peer task has taken everything the last
+    /// round queued: its book counts the requests and its command channel
+    /// is empty again.
+    async fn wait_requests_taken(face: &mut FaceState, in_flight: u64) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while face.peers[0].in_flight() != in_flight || face.peers[0].command_capacity() != 64 {
+            assert!(
+                Instant::now() < deadline,
+                "the peer task did not take the round's requests (in flight {}, room {})",
+                face.peers[0].in_flight(),
+                face.peers[0].command_capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A grouped mirror in a file other sources are fetching pieces of:
+    /// its group is the stretch of free pieces the strategy's pick lies
+    /// in, once that stretch is a group long. Held pieces follow the pick
+    /// here, so a group grown from the pick would stop at them — or,
+    /// skipping them, spread over pieces that do not lie next to each
+    /// other, which is one range request each. The group starts where the
+    /// stretch begins instead: sixteen pieces in a row with the pick
+    /// inside, and the held pieces are left alone.
+    #[tokio::test]
+    async fn a_grouped_mirrors_group_is_the_free_stretch_its_pick_lies_in() {
+        let (mut face, _remote, root) = grouped_face_with_held(64, &[15, 40]).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(30));
+        let expected: Vec<(u64, usize)> = (16..32).map(|p| (p, 4)).collect();
+        assert_eq!(
+            asked_pieces(&face),
+            expected,
+            "the whole stretch around the picked piece, and nothing held"
+        );
+        assert_eq!(
+            face.peers[0].in_flight() + (64 - face.peers[0].command_capacity()) as u64,
+            64,
+            "one group's worth of blocks queued"
+        );
+        root.cancel();
+    }
+
+    /// A grouped mirror whose chain is cut — the piece after the last one
+    /// it is still sending is held by another peer — does not sit on that
+    /// chain: its next group starts where the strategy sends it, whole.
+    #[tokio::test]
+    async fn a_grouped_mirror_whose_chain_is_cut_starts_a_whole_group_elsewhere() {
+        let (mut face, _remote, root) = grouped_face_with_held(64, &[16]).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(0));
+        assert_eq!(
+            asked_pieces(&face),
+            (0..16).map(|p| (p, 4)).collect::<Vec<_>>(),
+            "the first group: the picked piece and the fifteen after it"
+        );
+        wait_requests_taken(&mut face, 64).await;
+        dispatch_face_selected(&mut face, 0, None, &PinPick(40));
+        let after: Vec<u64> = asked_pieces(&face)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|&p| p >= 16)
+            .collect();
+        assert_eq!(
+            after,
+            (40..56).collect::<Vec<u64>>(),
+            "the next group starts at the picked piece, not at the cut chain"
+        );
+        root.cancel();
+    }
+
+    /// Endgame as its ETA switches it on, with pieces nobody holds still
+    /// left: a mirror asked for whole groups gets a whole group, not the
+    /// one piece the endgame cursor hands out, and goes on that way; with
+    /// every piece left held by another peer it gets no group — at most
+    /// one duplicate copy, like anyone else.
+    #[tokio::test]
+    async fn a_grouped_mirror_keeps_its_groups_in_endgame_while_pieces_are_unheld() {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let group = crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        };
+        let root = CancellationToken::new();
+        let mut face = adv_face(64);
+        face.piece_bytes = vec![4 * blk; 64].into();
+        face.piece_goffs = Arc::new((0..64).map(|k| k * 4 * blk).collect());
+        face.progress = ProgressModel::from_lengths(&[4 * blk * 64], (4 * blk) as u32);
+        let config = taiji_bt::peer::PeerConfig {
+            request_window: Some(256),
+            ..taiji_bt::peer::PeerConfig::flat()
+        };
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+        remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (other_local, mut other_remote) = tokio::io::duplex(64 * 1024);
+        let (other, _other_join, _other_data) =
+            taiji_bt::peer::PeerTask::spawn(&root, other_local, taiji_bt::peer::PeerConfig::flat());
+        other_remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.is_choking_us() || other.is_choking_us() {
+            assert!(
+                Instant::now() < deadline,
+                "the unchoke mirror did not flip within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &[0xFF; 8]);
+        face.peer_state_row(1).request_group = Some(group);
+        face.peers.push(other);
+        face.peer_cuids.push(2);
+        note_peer_bitfield(&mut face, 2, &[0xFF; 8]);
+        // 4 MiB left at 8 MiB/s: half a second, well inside the endgame
+        // ETA, with nothing in flight.
+        face.peer_state_row(1).down_window = Some(down_windows_for(8.0 * 1024.0 * 1024.0));
+        let owed = |face: &FaceState, owner: u32| {
+            face.blocks_sent
+                .values()
+                .map(|ledger| {
+                    ledger
+                        .slots()
+                        .iter()
+                        .filter(|slot| {
+                            slot.owner == owner && slot.state != BlockState::None
+                        })
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        dispatch_face_selected(&mut face, 0, None, &RunFromZero);
+        assert_eq!(owed(&face, 0), 64, "the mirror: a whole group, not the cursor's one piece");
+        assert!(
+            owed(&face, 1) <= 4,
+            "the ordinary peer: the cursor's one piece ({})",
+            owed(&face, 1)
+        );
+        // The mirror has taken its requests, and the other peer now holds
+        // every other piece.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while face.peers[0].in_flight() != 64 || face.peers[0].command_capacity() != 64 {
+            assert!(
+                Instant::now() < deadline,
+                "the peer task did not take the round's requests"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let now = face.clock.now();
+        for piece in 16..64u64 {
+            let mut ledger = PieceSentLedger::new(4, now);
+            for bi in 0..4 {
+                ledger.set_inflight((bi as u64 * blk) as u32, Some(1), now);
+            }
+            face.blocks_sent.insert(piece, ledger);
+        }
+        dispatch_face_selected(&mut face, 0, None, &RunFromZero);
+        assert!(
+            (64..=68).contains(&owed(&face, 0)),
+            "nothing left that nobody holds: no group, at most one duplicate copy ({})",
+            owed(&face, 0)
+        );
+        root.cancel();
+    }
+
+    /// [`release_failed_piece`]: the blocks a mirror still owes of a piece
+    /// it gave up on go back to the pool — their marks cleared, their
+    /// slots cancelled in the mirror's request book — while a block of the
+    /// piece that already arrived, and every block another peer holds,
+    /// stay where they are.
+    #[tokio::test]
+    async fn a_piece_a_mirror_gives_up_on_goes_back_to_the_pool() {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let group = crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        };
+        let root = CancellationToken::new();
+        let mut face = adv_face(64);
+        face.piece_bytes = vec![4 * blk; 64].into();
+        face.piece_goffs = Arc::new((0..64).map(|k| k * 4 * blk).collect());
+        face.progress = ProgressModel::from_lengths(&[4 * blk * 64], (4 * blk) as u32);
+        let config = taiji_bt::peer::PeerConfig {
+            request_window: Some(256),
+            ..taiji_bt::peer::PeerConfig::flat()
+        };
+        let (local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+        remote
+            .write_all(&[0, 0, 0, 1, 1])
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.is_choking_us() {
+            assert!(
+                Instant::now() < deadline,
+                "the unchoke mirror did not flip within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &[0xFF; 8]);
+        face.peer_state_row(1).request_group = Some(group);
+        dispatch_face_selected(&mut face, 0, None, &RunFromZero);
+        // The peer task has taken the requests: 64 slots in its book.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while face.peers[0].in_flight() != 64 || face.peers[0].command_capacity() != 64 {
+            assert!(
+                Instant::now() < deadline,
+                "the peer task did not take the round's requests"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // One block of piece 1 arrived (the store has it); one block of
+        // piece 2 was taken over by another peer.
+        face.blocks_sent
+            .get_mut(&1)
+            .unwrap_or_else(|| panic!("piece 1 in flight"))
+            .arrive(0);
+        face.blocks_sent
+            .get_mut(&2)
+            .unwrap_or_else(|| panic!("piece 2 in flight"))
+            .set_owner(blk as u32, Some(1));
+        assert_eq!(release_failed_piece(&mut face, 0, 9), 4, "a piece the mirror owes whole");
+        assert_eq!(
+            release_failed_piece(&mut face, 0, 1),
+            3,
+            "the block that arrived is data, not a request"
+        );
+        assert_eq!(
+            release_failed_piece(&mut face, 0, 2),
+            3,
+            "the other peer's block is not the mirror's to give up"
+        );
+        assert_eq!(
+            release_failed_piece(&mut face, 0, 40),
+            0,
+            "a piece the mirror was never asked for"
+        );
+        assert_eq!(
+            release_failed_piece(&mut face, 7, 5),
+            0,
+            "a peer that holds nothing of the piece"
+        );
+        assert!(!face.blocks_sent.contains_key(&9), "an emptied row is dropped");
+        assert_eq!(
+            face.blocks_sent[&1].block_state(0),
+            BlockState::Settling,
+            "the arrived block stays"
+        );
+        assert_eq!(
+            face.blocks_sent[&2].owner_of(blk as u32),
+            Some(1),
+            "the other peer's block stays"
+        );
+        assert_eq!(
+            face.blocks_sent[&2].owner_of(0),
+            None,
+            "the mirror's blocks of the piece are unowned"
+        );
+        // The mirror's request book gave the ten slots up.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while face.peers[0].in_flight() != 64 - 10 {
+            assert!(
+                Instant::now() < deadline,
+                "the mirror's book still holds {:?} of the cancelled requests",
+                64u64.saturating_sub(face.peers[0].in_flight())
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        root.cancel();
+    }
+
+    /// [`release_left_mirror`]: a mirror that left takes every block it
+    /// still owed back with it — across its whole chain — while a block
+    /// that already arrived stays as data.
+    #[test]
+    fn a_mirror_that_leaves_takes_what_it_owes_back() {
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let mut face = adv_face(32);
+        let now = face.clock.now();
+        let blocks = 4;
+        for piece in 0..16u64 {
+            let mut ledger = PieceSentLedger::new(blocks, now);
+            for bi in 0..blocks {
+                ledger.set_inflight((bi as u64 * blk) as u32, Some(0), now);
+            }
+            face.blocks_sent.insert(piece, ledger);
+        }
+        face.blocks_sent
+            .get_mut(&15)
+            .unwrap_or_else(|| panic!("piece 15 in flight"))
+            .arrive(0);
+        assert_eq!(release_left_mirror(&mut face, 0), 4 * 16 - 1, "its whole chain, less the block that arrived");
+        assert_eq!(face.blocks_sent.len(), 1, "an emptied row is dropped");
+        assert_eq!(
+            face.blocks_sent[&15].block_state(0),
+            BlockState::Settling,
+            "the arrived block stays as data"
+        );
+        assert_eq!(release_left_mirror(&mut face, 0), 0, "nothing left to give back");
+    }
+
+
+    /// [`chain_start`]: a mirror asked for whole groups starts its next
+    /// group where the chain it is still sending ends — the piece after
+    /// the last piece in flight of that chain — and nowhere when it has no
+    /// chain, when the chain is cut (claimed), or when the chain reaches
+    /// the last piece.
+    #[tokio::test]
+    async fn chain_start_follows_the_chain_in_flight() {
+        let root = CancellationToken::new();
+        let mut face = adv_face(8);
+        let (handle, _remote) = choke_peer_pair(&root).await;
+        face.peers.push(handle);
+        face.peer_cuids.push(1);
+        note_peer_bitfield(&mut face, 1, &[0b1111_1111]);
+        let done = vec![false; 8];
+        let mut claimed = ClaimedSet::with_len(8);
+        let start = |face: &FaceState, claimed: &ClaimedSet| {
+            chain_start(face, Some(1), &done, claimed, 0)
+        };
+        assert_eq!(start(&face, &claimed), None, "no chain: the strategy's pick stands");
+        assert_eq!(
+            chain_start(&face, Some(9), &done, &claimed, 0),
+            None,
+            "a peer without a row"
+        );
+        // Pieces 2 and 3 in flight as the mirror's chain: the next group
+        // starts at 4.
+        let now = Instant::now();
+        seed_blocks_sent(&mut face, 2, now, &[(0, BlockState::InFlight)]);
+        seed_blocks_sent(&mut face, 3, now, &[(0, BlockState::InFlight)]);
+        face.peer_state_row(1).extra_pieces = vec![2, 3];
+        assert_eq!(start(&face, &claimed), Some(4), "after the chain in flight");
+        // The chain's head is finished: the front is the last piece still
+        // in flight, which is the same piece.
+        face.blocks_sent.remove(&2);
+        assert_eq!(start(&face, &claimed), Some(4), "a finished head does not move the front back");
+        // Piece 4 is claimed by another peer this round: the chain is cut.
+        claimed.mark_claimed(4);
+        assert_eq!(start(&face, &claimed), None, "the next piece is claimed elsewhere");
+        // The chain reaches the last piece: nothing follows it.
+        face.blocks_sent.remove(&3);
+        seed_blocks_sent(&mut face, 7, now, &[(0, BlockState::InFlight)]);
+        face.peer_state_row(1).extra_pieces = vec![7];
+        assert_eq!(start(&face, &claimed), None, "the chain ends with the torrent");
+        root.cancel();
+    }
+
+    /// The dispatch round for a mirror asked for whole groups: a real peer
+    /// task with a fixed request window of 256 blocks over 4-block pieces.
+    /// The first round queues one group (64 blocks = the command channel's
+    /// room) and — the window holding three more groups — asks for the next
+    /// round at once ([`FaceState::dispatch_refill`]). An ordinary peer
+    /// with the same window queues the same supply (the checkout cap) and
+    /// asks for nothing: its next supply waits for its blocks.
+    #[tokio::test]
+    async fn a_grouped_mirror_asks_for_the_next_round_at_once() {
+        use tokio::io::AsyncWriteExt as _;
+        let blk = u64::from(merkle::BLOCK_SIZE);
+        let group = crate::webseed::RequestGroup {
+            pieces: 16,
+            blocks: 64,
+            window: 256,
+        };
+        for grouped in [true, false] {
+            let root = CancellationToken::new();
+            let mut face = adv_face(64);
+            face.piece_bytes = vec![4 * blk; 64].into();
+            face.piece_goffs = Arc::new((0..64).map(|k| k * 4 * blk).collect());
+            face.progress = ProgressModel::from_lengths(&[4 * blk * 64], (4 * blk) as u32);
+            let config = taiji_bt::peer::PeerConfig {
+                request_window: Some(256),
+                ..taiji_bt::peer::PeerConfig::flat()
+            };
+            let (local, mut remote) = tokio::io::duplex(64 * 1024);
+            let (handle, _join, _data) = taiji_bt::peer::PeerTask::spawn(&root, local, config);
+            // Unchoke + wait for the mirror to flip (the dispatch choke gate).
+            remote
+                .write_all(&[0, 0, 0, 1, 1])
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while handle.is_choking_us() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the unchoke mirror did not flip within the deadline"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            face.peers.push(handle);
+            face.peer_cuids.push(1);
+            note_peer_bitfield(&mut face, 1, &[0xFF; 8]);
+            if grouped {
+                face.peer_state_row(1).request_group = Some(group);
+            }
+            assert_eq!(
+                peer_request_group(&face, 0),
+                grouped.then_some(group),
+                "the row carries the group (and only a grouped mirror's does)"
+            );
+            dispatch_face(&mut face, 0);
+            assert_eq!(
+                face.dispatch_replies.len(),
+                64,
+                "one round queues the channel's 64 blocks"
+            );
+            assert_eq!(
+                face.dispatch_refill, grouped,
+                "only the grouped mirror asks for the next round at once"
+            );
+            root.cancel();
+        }
     }
 
     /// Supply-cap dispatch wiring: a real PeerTask handle with

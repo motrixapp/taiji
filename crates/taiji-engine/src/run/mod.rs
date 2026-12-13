@@ -470,16 +470,29 @@ pub(super) async fn run(
         // Recovery delivery-seam receiver (the main-loop event channel
         // convention — locally bound so select! arms borrow separately).
         mut recovery_deliver_rx,
-        // The BEP19 webseed set (engine-face assembly input).
+        // The BEP19 webseed set (engine-face assembly input) and the
+        // torrent name a directory-form entry resolves against.
         webseeds,
+        webseed_name,
     } = parts;
 
     // Webseed pseudo-peer assembly (engine face): with the BH_WEBSEED
     // switch on and a non-empty set, one duplex wire + attach_peer per
     // URL (v1 faces only; wired once before the main loop starts;
     // register events flow through the leave/avail/reg arms on the
-    // first round — see the webseed module docs).
-    dial::attach_webseeds(&webseeds, &mut state, &dial, &token);
+    // first round — see the webseed module docs). The entries past the
+    // assembly cap are probed by the scout, which hands the alive ones
+    // to the scout arm below (a run() local binding, like the other
+    // event channels).
+    let (webseed_scout_tx, mut webseed_scout_rx) = tokio::sync::mpsc::channel(16);
+    dial::attach_webseeds(
+        &webseeds,
+        webseed_name.as_deref(),
+        &mut state,
+        &dial,
+        &token,
+        webseed_scout_tx,
+    );
 
     // Resume-as-complete: tasks whose restored bitmap is already
     // complete (finished in a previous session; this session resumes
@@ -625,7 +638,7 @@ pub(super) async fn run(
                 }
             }
             Some((fi, cuid, kind)) = leave_rx.recv() => {
-                if handle_peer_left(
+                let left = handle_peer_left(
                     fi,
                     cuid,
                     kind,
@@ -634,11 +647,29 @@ pub(super) async fn run(
                     &session_up,
                     &session_down,
                     pex_enabled,
-                )
-                .is_break()
-                {
+                );
+                if left.is_break() {
                     continue;
                 }
+                // A webseed that left frees its slot to a probed entry.
+                dial::webseed_left(
+                    cuid,
+                    webseed_name.as_deref(),
+                    &mut state,
+                    &dial,
+                    &token,
+                );
+            }
+            // Scout arm: a probed url-list entry to attach (no sender once
+            // the scout is done — the arm disables itself).
+            Some(scouted) = webseed_scout_rx.recv() => {
+                dial::promote_webseed(
+                    scouted,
+                    webseed_name.as_deref(),
+                    &mut state,
+                    &dial,
+                    &token,
+                );
             }
             Some((fi, file_idx, evt)) = fetch_rx.recv() => {
                 if handle_hash_fetch((fi, file_idx, evt), &mut state).is_break() {

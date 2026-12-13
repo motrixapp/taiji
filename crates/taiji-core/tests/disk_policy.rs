@@ -178,6 +178,7 @@ fn engine_cfg(
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     }
 }
 

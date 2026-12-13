@@ -91,6 +91,7 @@ fn spawn_test_engine(root: &CancellationToken, dest: &std::path::Path) -> Engine
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let (engine, _join) = DownloadEngine::spawn_controlled(
         cfg,

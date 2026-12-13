@@ -806,6 +806,56 @@ async fn bdp_target_window_cap_and_mirror_wiring() {
     );
 }
 
+/// `PeerConfig::request_window` (a fixed depth): the book starts there —
+/// published at attach, no slow-start ramp — and takes a command
+/// channel's worth of requests past it (the engine may queue that much in
+/// the moment before the book registers what it has just taken from the
+/// channel); past that the dispatch gate refuses. The configured cap
+/// still clamps the window like any other value.
+#[tokio::test]
+async fn a_fixed_request_window_starts_deep() {
+    let (_root, handle, _join, _w, _r, _data) = setup(PeerConfig {
+        request_window: Some(64),
+        ..PeerConfig::flat()
+    })
+    .await;
+    assert_eq!(
+        handle.target_request_window(),
+        64,
+        "published at attach: no ramp from the initial depth"
+    );
+    for i in 0..128u32 {
+        assert!(
+            request_via(&handle, PieceId::V1(i), 0).await.is_ok(),
+            "i={i}: the window and one channel's worth past it"
+        );
+    }
+    let err = request_via(&handle, PieceId::V1(200), 0).await;
+    assert!(
+        matches!(
+            err,
+            Err(DispatchError::WindowFull {
+                window: 64,
+                outstanding: 128
+            })
+        ),
+        "the fixed window is the dispatch gate: {err:?}"
+    );
+
+    // Under a lower cap the fixed window is clamped.
+    let (_root, handle, _join, _w, _r, _data) = setup(PeerConfig {
+        request_window: Some(200),
+        max_out_request_queue: 100,
+        ..PeerConfig::flat()
+    })
+    .await;
+    assert_eq!(
+        handle.target_request_window(),
+        100,
+        "never above the configured cap"
+    );
+}
+
 /// Piece match → data delivery; the slot is removed after the match and
 /// the window budget recovers.
 #[tokio::test]

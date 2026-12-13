@@ -331,6 +331,7 @@ async fn main_loop_stays_alive_while_disk_write_is_gated() {
         nat: None,   // no NAT on the test face (EngineConfig::nat default unchanged)
         stats: None, // no metrics fed on the test face (EngineConfig::stats default unchanged)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 

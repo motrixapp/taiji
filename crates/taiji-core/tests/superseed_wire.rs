@@ -275,6 +275,7 @@ async fn superseed_duplex_and_upload_only_advertisement() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let _engine = DownloadEngine::spawn(cfg, &root);
 

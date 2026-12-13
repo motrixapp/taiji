@@ -336,13 +336,20 @@ pub(super) struct EngineLoop {
     /// `SessionMetrics::note_holepunch`; the same pattern as the two-phase
     /// baseline, always zero at session start).
     pub(super) hp_obs_prev: super::holepunch::HolepunchObs,
-    /// Webseed pseudo-peer cuid book (pre-registered at assembly by
-    /// `attach_webseeds`; the lookup behind the [`Self::is_webseed`]
-    /// exemption — turnover, slow-churn, and stall sweeps all skip these
-    /// rows). Entries are not removed on leave (cuids are per-connection
-    /// unique and a webseed never reappears; capacity bound = the assembly
-    /// limit of 8).
+    /// Webseed pseudo-peer cuid book (registered as each one is attached,
+    /// at assembly or by the scout arm; the lookup behind the
+    /// [`Self::is_webseed`] exemption — turnover, slow-churn, and stall
+    /// sweeps all skip these rows). An entry leaves the book with its
+    /// webseed (cuids are per-connection unique and a webseed never
+    /// reappears); the live count stays under the assembly cap plus the
+    /// scouted extra.
     pub(super) webseed_cuids: std::collections::HashSet<u64>,
+    /// Webseeds attached and not yet left (the slot count the scout arm
+    /// and the leave backfill decide against).
+    pub(super) webseed_live: usize,
+    /// Probed entries waiting for a webseed to leave, in the order their
+    /// probes completed (the nearest first).
+    pub(super) webseed_spare: std::collections::VecDeque<crate::webseed::ScoutedWebseed>,
     /// In-flight dial count (data source for the 30s pool-curve `dial_ifl`
     /// line): incremented synchronously at spawn (counted even before the
     /// task is polled — the observation lower bound is the truth),

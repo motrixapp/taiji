@@ -108,6 +108,8 @@ mod completions;
 mod conf;
 mod create_torrent;
 mod db_lock;
+#[cfg(unix)]
+mod fd_limit;
 mod http;
 mod import;
 mod media;
@@ -1989,6 +1991,14 @@ fn main() {
         std::process::exit(code);
     }
 
+    // Open-files soft limit (unix; `fd_limit`): raised before the first
+    // socket. The shim above keeps the limits it was given, so this runs
+    // after it; the outcome is logged once tracing is up.
+    #[cfg(unix)]
+    let nofile = taiji_io::knobs::nofile_raise_enabled()
+        .then(fd_limit::raise_nofile)
+        .flatten();
+
     // Version string uses the frozen taiji/<semver> format; clap needs
     // a &'static str and the process starts once, so leaking it is
     // fine.
@@ -2069,6 +2079,14 @@ fn main() {
         cli.enable_color,
         log_target,
     );
+    #[cfg(unix)]
+    if let Some(raised) = nofile {
+        info!(
+            from = raised.from,
+            to = raised.to,
+            "open-files limit raised"
+        );
+    }
 
     // BH_* knob startup scan (once, after the subscriber is up so the
     // warnings land in the log): deprecated knobs warn naming their

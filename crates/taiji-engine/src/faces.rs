@@ -461,6 +461,13 @@ pub(super) struct PeerState {
     /// invalidate lazily like `piece` (done/`blocks_sent` cleared =
     /// returned); empty = no secondary pieces.
     pub(super) extra_pieces: Vec<u64>,
+    /// The group of adjacent pieces the engine asks this url-list mirror
+    /// for at once — one HTTP range request on the mirror's side — with
+    /// the request window that keeps several of them in flight
+    /// (`webseed::request_group`). The registration arm sets it for a
+    /// webseed whose pieces are fetched several per request; None for
+    /// every other peer.
+    pub(super) request_group: Option<crate::webseed::RequestGroup>,
 }
 
 impl PeerState {
@@ -485,6 +492,7 @@ impl PeerState {
             utp_mute_since: None,
             piece: None,
             extra_pieces: Vec::new(),
+            request_group: None,
         }
     }
 
@@ -505,6 +513,7 @@ impl PeerState {
             utp_mute_since: None,
             piece: None,
             extra_pieces: Vec::new(),
+            request_group: None,
         }
     }
 }
@@ -688,6 +697,12 @@ pub(super) struct FaceState {
     /// allocation later rounds are zero-alloc). Single writer on the
     /// dispatch path (the engine main loop), no concurrency face.
     pub(super) dispatch_scratch: crate::dispatch::DispatchScratch,
+    /// Set by a dispatch round that queued a whole request group to a
+    /// url-list mirror and could queue the next one at once (the mirror's
+    /// command channel, not its request window, set the limit). The debt
+    /// flush reads it after the round and settles another round right
+    /// away (`dispatch::group_refill`); every round resets it first.
+    pub(super) dispatch_refill: bool,
     /// PEX outbound-candidate bookkeeping: outbound connections and
     /// leaves within a 60s window — the window projection of aria2
     /// `peerStorage` getUsedPeers/getDroppedPeers; the tick pushes a

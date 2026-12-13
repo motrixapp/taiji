@@ -1235,6 +1235,7 @@ async fn pex_engine_iter(i: usize) -> Result<(usize, usize, f64, usize), String>
         nat: None,
         stats: Some(Arc::clone(&metrics)),
         webseeds: Vec::new(),
+        webseed_name: None,
     };
 
     let root = CancellationToken::new();

@@ -303,6 +303,7 @@ async fn loopback_saturation_stack_ceiling() {
         nat: None,
         stats: Some(Arc::clone(&metrics)),
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 

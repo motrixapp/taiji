@@ -134,6 +134,7 @@ pub(crate) fn recovery_face(piece_count: usize, piece_len: u32) -> FaceState {
         dispatch_replies: Vec::new(),
         // Dispatch-round scratch pool starts empty.
         dispatch_scratch: Default::default(),
+        dispatch_refill: false,
         endgame_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         endgame_edge: None,
         endgame_cum: Duration::ZERO,

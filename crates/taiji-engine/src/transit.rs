@@ -396,6 +396,10 @@ pub(super) async fn attach_peer<S>(
     // SetUploadOnly) gate on the peer's bit alone, staying
     // deliverable in seeding state even when the local ext services
     // (metadata / ut_pex) are off.)
+    // A fixed request window in blocks for this peer's request book
+    // (None = the usual window). Set for url-list mirrors, which the
+    // engine asks for whole groups of pieces.
+    request_window: Option<usize>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -465,6 +469,7 @@ pub(super) async fn attach_peer<S>(
         // state-update resends (SetListenPort / SetUploadOnly) stay
         // correctly gated in every configuration.
         peer_ext,
+        request_window,
         ..PeerConfig::flat()
     };
     let (handle, mut join, mut data_rx) = PeerTask::spawn(&parent, stream, config);
@@ -1240,6 +1245,7 @@ pub(super) async fn peer_connect(job: DialJob) {
                     // BEP6 fast negotiation mirror (the outbound
                     // Reject gate).
                     peer_fast,
+                    None,
                 )
                 .await;
                 return;
@@ -1330,6 +1336,7 @@ pub(super) async fn peer_connect(job: DialJob) {
                     // BEP6 fast negotiation mirror (the outbound
                     // Reject gate).
                     peer_fast,
+                    None,
                 )
                 .await;
                 return;
@@ -1548,6 +1555,7 @@ async fn punch_connect_window(job: DialJob) {
                     peer_ext,
                     // BEP6 fast negotiation mirror (the outbound Reject gate).
                     peer_fast,
+                    None,
                 )
                 .await;
                 return;

@@ -428,6 +428,7 @@ async fn in_process_dht_swarm_announce_peers_found_dial() {
         nat: None,   // no NAT face in tests (EngineConfig::nat default)
         stats: None, // no metrics fed in tests (EngineConfig::stats default)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let engine = DownloadEngine::spawn(cfg, &root);
@@ -604,6 +605,7 @@ async fn udp_tracker_announce_via_demux() {
         nat: None,   // no NAT face in tests (EngineConfig::nat default)
         stats: None, // no metrics fed in tests (EngineConfig::stats default)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn(cfg, &root);
 
@@ -706,6 +708,7 @@ async fn dht_state_roundtrip() {
         nat: None,   // no NAT face in tests (EngineConfig::nat default)
         stats: None, // no metrics fed in tests (EngineConfig::stats default)
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let engine = DownloadEngine::spawn_with(
         cfg,
@@ -983,6 +986,7 @@ async fn dht_peers_found_hygiene_rejects_bogon_values_p122() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let engine = DownloadEngine::spawn(cfg, &root);
@@ -1104,6 +1108,7 @@ async fn hot_enable_revives_stalled_trackerless_engine() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let (handle, engine) = DownloadEngine::spawn_controlled(
@@ -1199,6 +1204,7 @@ async fn hot_disable_then_reenable_is_reversible_and_idempotent() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let (handle, engine) = DownloadEngine::spawn_controlled(
@@ -1279,6 +1285,7 @@ async fn hot_toggle_repeated_cycles_remain_idempotent() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let (handle, engine) = DownloadEngine::spawn_controlled(
@@ -1374,6 +1381,7 @@ async fn hot_enable_is_rejected_for_private_engine_bep27() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
     let dest = cfg.dest.clone();
     let (handle, engine) = DownloadEngine::spawn_controlled(

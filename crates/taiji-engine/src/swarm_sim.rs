@@ -353,6 +353,7 @@ impl Swarm {
             refetch: Vec::new(),
             dispatch_replies: Vec::new(),
             dispatch_scratch: Default::default(),
+            dispatch_refill: false,
             endgame_live: Arc::new(AtomicBool::new(false)),
             endgame_edge: None,
             endgame_cum: Duration::ZERO,

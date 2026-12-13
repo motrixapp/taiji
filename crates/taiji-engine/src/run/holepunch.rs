@@ -727,6 +727,7 @@ mod tests {
             dispatch_replies: Vec::new(),
             // Dispatch-round scratch pool starts resident.
             dispatch_scratch: Default::default(),
+            dispatch_refill: false,
             endgame_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             endgame_edge: None,
             endgame_cum: Duration::ZERO,

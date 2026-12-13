@@ -277,6 +277,7 @@ async fn download_completes_against_null_store() {
         nat: None,
         stats: None,
         webseeds: Vec::new(),
+        webseed_name: None,
     };
 
     let t0 = std::time::Instant::now();

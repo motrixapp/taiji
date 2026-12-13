@@ -255,7 +255,12 @@ fn writer_loop(
             }
             PersistJob::LoadTaskGids { reply } => {
                 let result = (|| -> Result<Vec<String>, StoreError> {
-                    let mut stmt = conn.prepare("SELECT gid FROM torrent UNION SELECT gid FROM http_task UNION SELECT gid FROM media_task")?;
+                    // The session's GID allocator already reserves into a set.
+                    // Avoid building a second sorted temporary index in SQLite.
+                    let mut stmt = conn.prepare(
+                        "SELECT gid FROM torrent UNION ALL SELECT gid FROM http_task
+                         UNION ALL SELECT gid FROM media_task",
+                    )?;
                     Ok(stmt
                         .query_map([], |row| row.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?)

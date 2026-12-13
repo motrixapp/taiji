@@ -3153,6 +3153,7 @@ mod rename_file;
 mod reserved_pause;
 mod seed_transition;
 mod startup_authorization;
+mod startup_recovery;
 /// Periodic task summary log (the `--summary-interval` feed; pub(crate)
 /// so the `taiji http` / bare-run doc face can reference the summary
 /// format from the same source — a format golden test lives in the

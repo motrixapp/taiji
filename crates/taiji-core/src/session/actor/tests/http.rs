@@ -8613,3 +8613,39 @@ async fn http_error_cookie_clears_on_terminal_all_modes_with_alert() {
         let _ = std::fs::remove_file(&db);
     }
 }
+
+#[tokio::test]
+async fn startup_pending_renames_keep_the_first_claim_across_probe_batches() {
+    let dir = temp_dir("http-startup-claim-order");
+    let db = tmp_db("http-startup-claim-order");
+    let len = legacy_body().len() as i64;
+    for i in 0..9 {
+        seed_paused_row(
+            &dir,
+            &db,
+            &format!("{:016x}", 30 + i),
+            &format!("other-{i}"),
+            len,
+        )
+        .await;
+    }
+    let (_, _, first, _) = seed_legacy_row_in(&dir, &db, "8000000000000a01", len, ".part").await;
+    let (_, _, second, _) = seed_legacy_row_in(&dir, &db, "8000000000000a02", len, ".other").await;
+    let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "writer");
+    let active = ok(persist.recover_http().await, "active set");
+    assert_eq!(active.rows.len(), 9);
+    let claimed = ok(
+        http_publication::adopt_pending_renames(&persist, &active.rows).await,
+        "adopt",
+    );
+    assert_eq!(claimed.rows, vec![first]);
+    assert!(claimed.errors.is_empty());
+    assert_eq!(
+        http_row_of(&db, &second).map(|row| row.0),
+        Some("done".into())
+    );
+    drop(persist);
+    let _ = writer.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&db);
+}

@@ -387,3 +387,49 @@ fn engine_config_defaults_to_no_preset_progress() {
         "the default must be None (zero behavior delta)"
     );
 }
+
+/// A seeding activation may run indefinitely. No mirror should be contacted
+/// when the initial selection has already been verified and written.
+#[tokio::test]
+async fn restored_seeder_does_not_probe_webseeds() {
+    let mirror = ok(tokio::net::TcpListener::bind("127.0.0.1:0").await, "mirror");
+    let content = test_content();
+    let raw = build_v1_torrent("http://127.0.0.1:1/announce", &content);
+    let meta = ok(Metainfo::parse(&raw), "parse metainfo");
+    let root = tmp_root("seeder-no-probe");
+    ok(std::fs::create_dir_all(&root), "mkdir");
+    ok(std::fs::write(root.join("blob.bin"), &content), "payload");
+    let measured = rescan(&meta, &root, &AtomicU64::new(0));
+    let mut cfg = ok(
+        engine_config(
+            &meta,
+            root.clone(),
+            0,
+            *b"-TJ0001-PRESETENGIN3",
+            CompletionMode::Seed,
+        ),
+        "engine config",
+    );
+    cfg.preset_progress = Some(preset_from_outcome(&measured));
+    cfg.webseeds = vec![format!(
+        "http://{}/blob.bin",
+        ok(mirror.local_addr(), "address")
+    )];
+    let token = CancellationToken::new();
+    let (handle, engine) = DownloadEngine::spawn_controlled(
+        cfg,
+        taiji_core::engine::TrackerWireConfig::default(),
+        &token,
+        taiji_bt::utp::PeerConnectionType::default(),
+    );
+    let status = ok(
+        tokio::time::timeout(Duration::from_secs(10), handle.query_status()).await,
+        "status timeout",
+    );
+    assert!(ok(status, "status").seeder);
+    let contacted = tokio::time::timeout(Duration::from_millis(300), mirror.accept()).await;
+    token.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), engine).await;
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(contacted.is_err(), "restored seeder contacted a mirror");
+}

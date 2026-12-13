@@ -216,6 +216,19 @@ async fn await_all_finished(handles: &Handles) -> bool {
     }
 }
 
+/// Resolves once the source has been asked for `n` segments (`true`),
+/// or after a bounded wait (`false`).
+async fn wait_for_hits(hits: Arc<AtomicU64>, n: u64) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hits.load(Ordering::SeqCst) < n {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
@@ -260,10 +273,15 @@ async fn watchdog_dies_on_outer_cancel() {
         let run = dl.run(&url, &ledger);
         tokio::pin!(run);
         // Mid-track cancel: the first slow segment is in flight (the
-        // driver is inside the track fetch, past the spawn).
+        // driver is inside the track fetch, past the spawn). The source
+        // says when that is: on a loaded machine the first request takes
+        // longer than any fixed wait that is still shorter than the
+        // segment's own delay.
         tokio::select! {
             _ = &mut run => panic!("the slow source must not finish before the cancel"),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            asked = wait_for_hits(Arc::clone(&hits), 1) => {
+                assert!(asked, "the source was never asked for a segment");
+            }
         }
         // Drop happens here (the pinned future goes out of scope).
     }

@@ -3,6 +3,8 @@
 //! The download driver waits here without occupying a payload admission slot.
 use super::TaskNotice;
 use super::http_task::{HttpLive, HttpPersistConfig, HttpTaskRun, PersistJournal};
+use futures::{StreamExt, stream};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -128,35 +130,20 @@ pub(super) async fn adopt_pending_renames(
     if rows.is_empty() {
         return Ok(adopted);
     }
-    let mut taken: Vec<OutputPaths> = Vec::new();
-    for snap in active {
-        let cfg = HttpPersistConfig::from_json(&snap.row.config_json);
-        let suffix = IncompleteSuffix::restore_from_config(
-            Some(&cfg.incomplete_suffix),
-            &IncompleteSuffix::default(),
-        )
-        .map(|s| s.as_str().to_string())
-        .unwrap_or(cfg.incomplete_suffix);
-        if let Some(paths) = output_paths(&snap.row.dir, &snap.row.out, &suffix).await {
-            taken.push(paths);
-        }
-        // A storage move the restart finds in flight: the file may sit in
-        // the row's directory or already in the target one.
-        if let Some(pending) = &cfg.move_pending {
-            if let Some(paths) = output_paths(&pending.to_dir, &snap.row.out, &suffix).await {
-                taken.push(paths);
-            }
+    // Resolve independent active owners concurrently. Finish indexing both
+    // sides of pending moves before adopting anything, then commit legacy
+    // rows serially so the first accepted claimant keeps its paths.
+    let mut taken = HashSet::new();
+    let mut claims = stream::iter(active).map(active_paths).buffer_unordered(4);
+    while let Some(paths) = claims.next().await {
+        for output in paths.into_iter().flatten() {
+            taken.extend([output.key_part, output.key_final]);
         }
     }
     for row in rows {
-        let Some(record) = legacy_record(&row, &taken).await else {
+        let Some((record, keys)) = legacy_record(&row, &taken).await else {
             continue;
         };
-        let adopted_paths = OutputPaths::new(
-            record.intent.part_path.clone(),
-            record.intent.final_path.clone(),
-        )
-        .await;
         let payload = {
             let mut cfg = HttpPersistConfig::from_json(&row.config_json);
             cfg.publication = Some(record);
@@ -170,7 +157,7 @@ pub(super) async fn adopt_pending_renames(
             Ok(PersistOutcome::Written) => {
                 tracing::info!(target: "taiji::core::session", gid = %gid,
                     "pre-publication pending-rename row adopted (finalizing)");
-                taken.push(adopted_paths);
+                taken.extend(keys);
                 adopted.rows.push(gid);
             }
             Ok(_) => {
@@ -208,17 +195,22 @@ impl OutputPaths {
             key_final,
         }
     }
+}
 
-    /// Either of one output's two paths being either of the other's.
-    /// Across kinds too: an output name may end with the suffix, which
-    /// puts one task's final file where another's `.part` goes.
-    fn shares_a_path_with(&self, other: &OutputPaths) -> bool {
-        self.keys().iter().any(|key| other.keys().contains(key))
-    }
-
-    fn keys(&self) -> [&PathBuf; 2] {
-        [&self.key_part, &self.key_final]
-    }
+async fn active_paths(snap: &HttpTaskSnapshot) -> [Option<OutputPaths>; 2] {
+    let cfg = HttpPersistConfig::from_json(&snap.row.config_json);
+    let suffix = IncompleteSuffix::restore_from_config(
+        Some(&cfg.incomplete_suffix),
+        &IncompleteSuffix::default(),
+    )
+    .map(|s| s.as_str().to_string())
+    .unwrap_or(cfg.incomplete_suffix);
+    let current = output_paths(&snap.row.dir, &snap.row.out, &suffix).await;
+    let moved = match cfg.move_pending {
+        Some(pending) => output_paths(&pending.to_dir, &snap.row.out, &suffix).await,
+        None => None,
+    };
+    [current, moved]
 }
 
 async fn path_key(path: &std::path::Path) -> PathBuf {
@@ -275,7 +267,10 @@ async fn output_paths(dir: &str, out: &str, suffix: &str) -> Option<OutputPaths>
 /// stamps. Anything else is not adopted either: a file of another
 /// length, a non-regular file, or an output another task uses is left
 /// where it is.
-async fn legacy_record(row: &HttpTaskRow, taken: &[OutputPaths]) -> Option<PublicationRecord> {
+async fn legacy_record(
+    row: &HttpTaskRow,
+    taken: &HashSet<PathBuf>,
+) -> Option<(PublicationRecord, [PathBuf; 2])> {
     let cfg = HttpPersistConfig::from_json(&row.config_json);
     if cfg.publication.is_some() {
         return None;
@@ -303,7 +298,8 @@ async fn legacy_record(row: &HttpTaskRow, taken: &[OutputPaths]) -> Option<Publi
             "pending-rename row names no output; left as it is");
         return None;
     };
-    if taken.iter().any(|t| paths.shares_a_path_with(t)) {
+    // A final name may itself end with the incomplete suffix.
+    if taken.contains(&paths.key_part) || taken.contains(&paths.key_final) {
         tracing::warn!(target: "taiji::core::session", gid = %row.gid,
             path = %paths.final_path.display(),
             "pending-rename row: its output is taken by another task; left as it is");
@@ -352,23 +348,26 @@ async fn legacy_record(row: &HttpTaskRow, taken: &[OutputPaths]) -> Option<Publi
     }
     tracing::info!(target: "taiji::core::session", gid = %row.gid, shape,
         "pending-rename row: data found for the row");
-    Some(PublicationRecord {
-        intent: RenameIntent {
-            gid: row.gid.clone(),
-            part_path: paths.part,
-            final_path: paths.final_path,
-            expected_len,
-            // Minted by the finalizer's own prepare step.
-            reservation_token: String::new(),
-            // The rule every publication follows ([`finish`]): imported
-            // data meeting an occupied target is a conflict, never a
-            // silent rename; anything else takes a numbered name.
-            auto_rename: !cfg.imported_progress || cfg.host_finalize,
+    Some((
+        PublicationRecord {
+            intent: RenameIntent {
+                gid: row.gid.clone(),
+                part_path: paths.part,
+                final_path: paths.final_path,
+                expected_len,
+                // Minted by the finalizer's own prepare step.
+                reservation_token: String::new(),
+                // The rule every publication follows ([`finish`]): imported
+                // data meeting an occupied target is a conflict, never a
+                // silent rename; anything else takes a numbered name.
+                auto_rename: !cfg.imported_progress || cfg.host_finalize,
+            },
+            phase: PublicationPhase::Publishing,
+            external: false,
+            error: None,
         },
-        phase: PublicationPhase::Publishing,
-        external: false,
-        error: None,
-    })
+        [paths.key_part, paths.key_final],
+    ))
 }
 
 /// What one of the row's two paths holds on disk.

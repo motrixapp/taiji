@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::session::queue::RetireOutcome;
+use futures::StreamExt;
 
 fn save_error(error: taiji_store::error::StoreError) -> SessionError {
     SessionError::failed(format!("saveSession persist failed: {error}"))
@@ -104,7 +105,8 @@ impl SessionActor {
         // bootstrap log — the admission count meter).
         let mut checked_restarts = 0usize;
         let total = snaps.len();
-        for snap in snaps {
+        let mut recovered = startup_recovery::parse_torrents(snaps);
+        while let Some((snap, parsed)) = recovered.next().await {
             let mut row = snap.row;
             let gid_hex = row.gid.clone();
             let Ok(raw_gid) = u64::from_str_radix(&gid_hex, 16) else {
@@ -139,7 +141,7 @@ impl SessionActor {
             if self.global.motrix_startup_hold {
                 self.queue.startup_held.insert(gid, !paused);
             }
-            match self.rebuild_from_row(&gid, &row, &cfg).await {
+            match startup_recovery::rebuild(&row, &cfg, parsed) {
                 Rebuilt::Torrent(boxed) => {
                     let (mut metainfo, tiers) = *boxed;
                     // renameFile crash close-out: a journal in the row
@@ -672,59 +674,6 @@ impl SessionActor {
                 "session bootstrap: active http tasks restored (GID reserved)");
         }
         reserved
-    }
-
-    /// Single-row rebuild dispatch: a parseable metadata BLOB -> torrent
-    /// payload; otherwise a known magnet URI -> metadata-state re-run;
-    /// neither -> unrecoverable.
-    pub(super) async fn rebuild_from_row(
-        &self,
-        gid: &Gid,
-        row: &TorrentRow,
-        cfg: &PersistedTaskConfig,
-    ) -> Rebuilt {
-        if let Some(bytes) = &row.metadata {
-            let parsed = {
-                let bytes = bytes.clone();
-                tokio::task::spawn_blocking(move || Metainfo::parse(&bytes)).await
-            };
-            match parsed {
-                Ok(Ok(mut meta)) => {
-                    if let Err(error) = super::output_paths::apply(&mut meta, &cfg.output_paths) {
-                        return Rebuilt::Unrecoverable(error.to_string());
-                    }
-                    // RPC renameFile replay: wire-path overrides on top
-                    // of the output mapping (identity untouched — the
-                    // raw BLOB and both infohashes never move).
-                    if let Err(error) =
-                        super::rename_file::apply_renames(&mut meta, &cfg.file_renames)
-                    {
-                        return Rebuilt::Unrecoverable(error.to_string());
-                    }
-                    let tiers = if cfg.tiers.is_empty() {
-                        single_tier_from_announce(&meta.announce)
-                    } else {
-                        cfg.tiers.clone()
-                    };
-                    return Rebuilt::Torrent(Box::new((meta, tiers)));
-                }
-                Ok(Err(e)) => {
-                    warn!(target: "taiji::core::session", gid = %gid, %e,
-                        "startup metadata unparseable; falling back to metadata state");
-                }
-                Err(e) => {
-                    warn!(target: "taiji::core::session", gid = %gid, %e,
-                        "startup metadata parse join failed");
-                }
-            }
-        }
-        match &cfg.magnet_uri {
-            Some(uri) => Rebuilt::Magnet(uri.clone()),
-            None => Rebuilt::Unrecoverable(format!(
-                "no metadata and no magnet uri (state '{}', SPEC §5.4 metadata fallback unavailable)",
-                row.state
-            )),
-        }
     }
 
     /// saveSession (per the SessionSerializer.cc save semantics):

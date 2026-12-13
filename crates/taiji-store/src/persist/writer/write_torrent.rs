@@ -235,7 +235,7 @@ pub(super) fn delete_torrent(
 /// Read back the torrent file-row set (file_index order; the read face
 /// shared by comparison and recovery).
 fn load_torrent_files(conn: &Connection, gid: &str) -> Result<Vec<TorrentFileRow>, StoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT gid, file_index, path, length, attr, pieces_root, piece_layer,
                 v1_offset, selected, priority
          FROM torrent_file WHERE gid = ?1 ORDER BY file_index",

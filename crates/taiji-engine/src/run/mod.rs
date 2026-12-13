@@ -476,24 +476,6 @@ pub(super) async fn run(
         webseed_name,
     } = parts;
 
-    // Webseed pseudo-peer assembly (engine face): with the BH_WEBSEED
-    // switch on and a non-empty set, one duplex wire + attach_peer per
-    // URL (v1 faces only; wired once before the main loop starts;
-    // register events flow through the leave/avail/reg arms on the
-    // first round — see the webseed module docs). The entries past the
-    // assembly cap are probed by the scout, which hands the alive ones
-    // to the scout arm below (a run() local binding, like the other
-    // event channels).
-    let (webseed_scout_tx, mut webseed_scout_rx) = tokio::sync::mpsc::channel(16);
-    dial::attach_webseeds(
-        &webseeds,
-        webseed_name.as_deref(),
-        &mut state,
-        &dial,
-        &token,
-        webseed_scout_tx,
-    );
-
     // Resume-as-complete: tasks whose restored bitmap is already
     // complete (finished in a previous session; this session resumes
     // into seeding/teardown) get their face completion flag set before
@@ -509,11 +491,27 @@ pub(super) async fn run(
     // are equal by construction — the written criterion is used
     // explicitly to prevent a verified-leads-written imbalance from
     // recurring).
-    crate::faces::apply_file_selection(
+    let complete = crate::faces::apply_file_selection(
         &mut state.faces,
         &state.required,
         state.selected_mask.as_deref(),
     );
+
+    // Never probe a mirror for a restored selection that needs no bytes.
+    // Adding a missing piece later reopens the selection in a new activation.
+    let (webseed_scout_tx, mut webseed_scout_rx) = tokio::sync::mpsc::channel(16);
+    if !complete {
+        dial::attach_webseeds(
+            &webseeds,
+            webseed_name.as_deref(),
+            &mut state,
+            &dial,
+            &token,
+            webseed_scout_tx,
+        );
+    } else {
+        drop(webseed_scout_tx);
+    }
 
     // Recovery activation emission point (the activation chain): when
     // the set of files whose post-assembly bookkeeping is still

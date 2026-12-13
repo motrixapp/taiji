@@ -876,3 +876,54 @@ async fn torrent_pause_commits_before_acknowledgement_and_can_retry() {
     let _ = wjoin.await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn startup_metadata_window_preserves_order_bytes_and_fallbacks() {
+    use futures::StreamExt;
+    use taiji_store::persist::TorrentSnapshot;
+
+    let mut rows = Vec::new();
+    for n in 0..12 {
+        let metadata = match n % 3 {
+            0 => Some(build_v2_torrent(&[n as u8; 16384], &dead_tracker())),
+            1 => None,
+            _ => Some(b"invalid".to_vec()),
+        };
+        rows.push(TorrentSnapshot {
+            row: StoreTorrentRow {
+                gid: format!("{:016x}", 100 - n),
+                name: "restored".into(),
+                state: "paused".into(),
+                queue_pos: n,
+                dir: ".".into(),
+                config_json: r#"{"magnet_uri":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111"}"#.into(),
+                kind: "v2".into(),
+                v1_infohash: None,
+                v2_infohash: None,
+                is_private: false,
+                metadata,
+                error_code: None,
+                error_msg: None,
+                created_at: 0,
+                updated_at: 0,
+            },
+            files: Vec::new(),
+        });
+    }
+    let mut ready = startup_recovery::parse_torrents(rows.clone());
+    for (n, expected) in rows.into_iter().enumerate() {
+        let (snap, parsed) = ready
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("missing row {n}"));
+        assert_eq!(snap, expected);
+        let cfg = PersistedTaskConfig::from_json(&snap.row.config_json);
+        let rebuilt = startup_recovery::rebuild(&snap.row, &cfg, parsed);
+        if n % 3 == 0 {
+            assert!(matches!(rebuilt, Rebuilt::Torrent(_)));
+        } else {
+            assert!(matches!(rebuilt, Rebuilt::Magnet(_)));
+        }
+    }
+    assert!(ready.next().await.is_none());
+}

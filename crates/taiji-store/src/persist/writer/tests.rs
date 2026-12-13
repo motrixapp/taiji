@@ -1117,6 +1117,12 @@ async fn load_max_queue_pos_spans_torrent_and_http_tables() {
         ok(handle.upsert_http_task(http).await, "http upsert"),
         PersistOutcome::Written
     );
+    let mut reserved = ok(handle.load_task_gids().await, "startup identities");
+    reserved.sort();
+    assert_eq!(
+        reserved,
+        ["8000000000000040", "8000000000000041", "8000000000000042"]
+    );
     assert_eq!(
         ok(handle.load_max_queue_pos().await, "max"),
         9,

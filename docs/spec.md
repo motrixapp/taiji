@@ -492,8 +492,10 @@ JSON-RPC 2.0 at `POST/GET /jsonrpc` (HTTP and WebSocket; optional TLS with
 methods are rejected without a secret. The aria2 method surface (~40
 methods) is committed verbatim; taiji extensions (`taiji.addUriWithCookies`,
 `taiji.setTaskCookies`, `taiji.forceRecheck`, `taiji.createTorrent`,
-metalink intake) use canonical `taiji.*` names. Batch and subcall caps
-bound amplification. A Prometheus metrics endpoint exposes engine
+metalink intake, and the media line — `taiji.addMedia`,
+`taiji.probeMedia`, `taiji.getMediaFormats`, `taiji.getMediaPreview`,
+`taiji.stopRecording`, `taiji.clearMediaArchive`) use canonical `taiji.*`
+names. Batch and subcall caps bound amplification. A Prometheus metrics endpoint exposes engine
 gauges/counters/histograms (`crates/taiji-rpc/src/metrics.rs` is the family
 inventory).
 

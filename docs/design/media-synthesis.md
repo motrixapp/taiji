@@ -86,6 +86,7 @@ Consumption faces:
 | native channel | the typed entries + archive + init files directly (the m3u8 text is a product, not a native input) |
 | ffmpeg fallback | the `local-<label>.m3u8` **is** the HLS-demuxer input (`-protocol_whitelist file -allowed_extensions ALL -i local-v.m3u8`) |
 | ffprobe dual-run | probes the synthesized **product**: duration ∈ ΣEXTINF ×[0.98,1.02], stream count = selected content tracks |
+| play-while-downloading preview | the same rewrite form over the **delivered prefix** while the track downloads (`preview.rs`, [media-preview.md](media-preview.md)) |
 
 ## 2. Native write side — the qualification-gate matrix
 

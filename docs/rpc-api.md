@@ -383,3 +383,126 @@ edge piece, ordinary pieces can progress. This does not create a playback
 cursor. Magnet confirmation persists this preference together with the output
 paths and selection before admitting payload work; a replay with a different
 preference is rejected.
+
+## Media Task Request Options (`taiji.addMedia`, `taiji.probeMedia`)
+
+A media task makes several kinds of request — the manifest, each track's
+playlist, the init sections, the segments and the decryption keys — and a
+source that checks who is asking (a Referer rule, a token header, HTTP
+authentication) has to see the same identity on all of them. `addMedia` takes
+the request keys of the HTTP task face, under the same names and with the same
+value domains as `addUri`:
+[header, user-agent, referer, http-user, http-passwd, all-proxy, https-proxy, check-certificate, ca-certificate, timeout, connect-timeout, max-tries, retry-wait]
+
+- `header`: one `Name: value` per line, lines joined with `\n` (the `addUri`
+  form). While the task carries structured cookies, a manual `Cookie:` line is
+  not sent — the structured set is authoritative, the `addUriWithCookies`
+  rule — whether the set came with the add or from `setTaskCookies` later.
+- `user-agent`, `referer`: sent on every request of the task. A `referer` key
+  together with a `Referer:` line in `header` sends two values; the CLI
+  rejects the pair, the RPC face does not (the `addUri` rule).
+- `http-user` / `http-passwd`: the Basic credentials, sent up front; the same
+  pair answers a Digest challenge.
+- `all-proxy`, `https-proxy`: an `http://` or `https://` proxy URL (`socks`
+  schemes are rejected); credentials ride the URL's userinfo. `https-proxy`
+  serves https targets ahead of `all-proxy`. Every request of the task goes
+  through the proxy. A proxy that fails fails the task: the engine never
+  sends the same request directly instead. The private-address judgment
+  (`media-allow-private-key-url`) still runs on the engine's side; the
+  connection itself is made by the proxy.
+- `check-certificate` (default `true`) and `ca-certificate` (a PEM file that
+  replaces the platform trust roots) apply to every https request of the
+  task.
+- `timeout`, `connect-timeout`: whole seconds, at least 1; the HTTP task's
+  defaults (60) apply to every request of the task.
+- `max-tries` (default 5, `0` = unlimited) and `retry-wait` (whole seconds) are
+  the retry budget of one segment, init-section or key fetch: a failed fetch is
+  retried until the budget is spent, a quarter of a second apart by default
+  (an explicit `retry-wait` replaces that wait). The manifest and the track
+  playlists are each fetched once; the retry keys do not cover them.
+
+The keys are per task: the session globals of the same names are not inherited
+by a media task. `changeOption` edits them on a media task that is waiting,
+paused, active or synthesizing — a key present replaces its member (the
+`header` key, the whole header set), a key absent keeps its value and a blank
+value counts as absent, the `addUri` rule; a running task restarts with the
+new values, a waiting or paused one takes them when it next starts. The values
+are held in memory only, as the HTTP task face holds its credentials and its
+proxy: none of them is written to the session store, and neither do they enter
+the digest an `addMedia` call that names its own `gid` is recognized by — a
+re-sent call that differs in the request keys alone is the same request and
+answers the same GID. `getOption` lists the keys that differ from the defaults
+while the task is in the session. A task restored after a restart therefore
+starts from the default face: a host that resumes such a task gives it the
+keys again through `changeOption` first. (A task in the result state does not
+take `changeOption`.) A direct link (a plain media file) is converted to an
+HTTP task on the same GID that keeps the face.
+`taiji.probeMedia(url, options?)` takes the request keys but the retry pair:
+[header, user-agent, referer, http-user, http-passwd, all-proxy, https-proxy, check-certificate, ca-certificate, timeout, connect-timeout]
+— its one request is a single attempt, so the two retry keys would do nothing.
+Any other key is `taiji.option.invalid` (unknown media option). `addMedia`
+keeps refusing the HTTP scheduling keys (`split`,
+`max-connection-per-server`, `min-split-size`, the `http-*` family; segment
+concurrency is `media-segment-concurrency`) with the same error naming the
+key. `taiji media download` carries the same flags (`--header`,
+`--user-agent`, `--referer`, `--http-user`, `--http-passwd`,
+`--all-proxy`/`--http-proxy`, `--https-proxy` and their credential flags,
+`--check-certificate`, `--ca-certificate`, `--timeout`, `--connect-timeout`,
+`--max-tries`, `--retry-wait`).
+
+## Media Preview While Downloading (`taiji.getMediaPreview`)
+
+`taiji.getMediaPreview(gid)` reports what of an HLS task is playable
+while it is still downloading. Read-only: it passes without a secret.
+Every HLS track is downloaded as one archive file that grows as a
+contiguous prefix of the presentation, so the engine writes an HLS
+playlist addressing the bytes already on disk (`EXT-X-BYTERANGE` into
+the archive plus its init sections) and a player opens that path
+locally. No HTTP server is involved: the host keeps the task's staging
+tree and gives the player access to it.
+
+| Key | Meaning |
+|---|---|
+| `status` | `ready` \| `pending` \| `unsupported` \| `finished` |
+| `reason` | Why the status is not `ready` (`null` when it is) |
+| `playlist` | Absolute path of the entry playlist (`ready` only) |
+| `complete` | Every HLS track of the task is complete: the playlist is the whole presentation |
+| `durationMs` / `totalDurationMs` | Playback time the playlist covers / of the whole presentation |
+| `outputPath` | Absolute path of the product (`finished` only) |
+| `tracks[]` | `{label, kind, segmentsListed, segmentsDelivered, segmentsTotal, bytes}` per track: segments the playlist lists, segments and plaintext bytes on disk, the track's segment count |
+
+- `ready` — a VOD playlist of the delivered prefix is on disk. Every
+  player starts a VOD playlist at its first segment; the growing form
+  is not used because players disagree on where a playlist without an
+  end marker starts. Ask again for the newer part and reopen the same
+  path: the entry is always `preview.m3u8`, with one
+  `preview-<label>.m3u8` per listed track under it when the task has
+  several tracks. Files live in the task's staging directory
+  (`.taiji-b/<gid>/` beside the output directory unless
+  `media-staging-dir` is set), are replaced atomically as the prefix
+  grows, and leave with the staging tree when the task completes.
+- `pending` — nothing of the primary track is on disk yet. Audio
+  renditions download before the video track, so a preview has sound
+  as soon as it has picture. A task restored after a daemon restart
+  reports `the primary track's downloaded part has no ledger
+  checkpoint yet` when its track was still downloading when the daemon
+  stopped: that track has no durable segment boundaries. Resume the
+  task once to preview it.
+- `unsupported` — the task has no HLS media playlist to render (a DASH
+  source), or its staging tree predates per-track playlist archiving.
+- `finished` — the task is done and its staging tree is gone; open
+  `outputPath`.
+
+The cut rule: no track runs past the primary (video) track's delivered
+prefix, and a track that is still downloading holds the others to the
+time it covers, so audio never ends before the picture. A complete
+rendition that is simply shorter than the variant does not cut it.
+A track written positionally rather than in playlist order previews
+only once it completes.
+
+Other task families and unknown GIDs answer
+`GID#<gid> is not a media task`. While a track downloads,
+`tellStatus` shows its progress per segment: `media.tracks[].segmentsDone`
+and `completedLength` move with every delivered segment instead of at
+track boundaries. See [media-preview.md](design/media-preview.md) for
+the design.

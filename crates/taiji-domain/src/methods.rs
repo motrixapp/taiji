@@ -139,17 +139,21 @@ pub const RPC_METHODS: &[&str] = &[
     // (spawn_blocking core + 600s timeout).
     "taiji.createTorrent",
     // Media line: addMedia/probeMedia/
-    // getMediaFormats/stopRecording. addMedia = a write face (task
-    // addition); probeMedia = the probe **action face** (an
+    // getMediaFormats/getMediaPreview/stopRecording. addMedia = a write
+    // face (task addition); probeMedia = the probe **action face** (an
     // outbound request + the format-tree snapshot cache — no secret
     // means the same fail-closed posture as the write faces);
-    // getMediaFormats = a pure gid query; stopRecording = a write face
+    // getMediaFormats = a pure gid query; getMediaPreview = a pure gid
+    // query too (the play-while-downloading face — its only disk effect
+    // is the derived preview playlists inside the task's own staging
+    // tree); stopRecording = a write face
     // (registration + dispatch; the LIVE executor lands in 0.4 —
     // a non-recording task answers an explicit error, never
     // a silent no-op).
     "taiji.addMedia",
     "taiji.probeMedia",
     "taiji.getMediaFormats",
+    "taiji.getMediaPreview",
     "taiji.stopRecording",
     // The download-archive destructive clear:
     // a whole-table delete of browsing-history-class
@@ -603,8 +607,11 @@ pub const RPC_METHOD_INFO: &[RpcMethodDescriptor] = &[
     // snapshot cache; with no secret it fails closed exactly like the
     // write faces); getMediaFormats **true** (a pure
     // format-tree query off the media_format row / the live snapshot);
-    // stopRecording **false** (a task-mutating face — registration +
-    // dispatch; the LIVE execution semantics land in 0.4).
+    // getMediaPreview **true** (a pure task query: it reads the task's
+    // own staging tree and writes only the derived preview playlists
+    // inside it — no session or task state changes); stopRecording
+    // **false** (a task-mutating face — registration + dispatch; the
+    // LIVE execution semantics land in 0.4).
     RpcMethodDescriptor {
         name: "taiji.addMedia",
         read_only: false,
@@ -617,6 +624,11 @@ pub const RPC_METHOD_INFO: &[RpcMethodDescriptor] = &[
     },
     RpcMethodDescriptor {
         name: "taiji.getMediaFormats",
+        read_only: true,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.getMediaPreview",
         read_only: true,
         kind: RpcMethodKind::Control,
     },

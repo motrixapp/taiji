@@ -10,8 +10,21 @@
 //! ├─ archive-a.m4s …
 //! ├─ archive-s0.vtt …
 //! ├─ init-<track>-<n>.mp4 # EXT-X-MAP init sections (parser name face)
-//! └─ source.m3u8 # raw manifest archive
+//! ├─ source.m3u8 # raw manifest archive
+//! ├─ source-<track>.m3u8 # each HLS track's raw media playlist
+//! │                     # (the play-while-downloading preview's input)
+//! ├─ plan.json # the run's track plan (which tracks were planned /
+//! │            # started) — the preview's no-driver plan source
+//! ├─ preview.m3u8 # the preview's entry playlist (a VOD snapshot of
+//! │              # the delivered prefix, replaced as it grows)
+//! └─ preview-<track>.m3u8 # one per listed track under a master
+//!                         # (derived products; no synthesis consumer)
 //! ```
+//!
+//! Consumer-linkage note for the additions: the synthesis line reads
+//! none of the `source-<track>` / `plan.json` / `preview*` files —
+//! they are the preview line's inputs and products ([`crate::preview`]),
+//! and all leave with the staging tree.
 //!
 //! # Staging permission predicate (design input: Motrix PR #2205)
 //!
@@ -244,6 +257,20 @@ pub fn init_section_path(gid_dir: &Path, track: &str, index: usize) -> PathBuf {
 /// Raw-manifest archive path (`source.m3u8`).
 pub fn source_manifest_path(gid_dir: &Path, kind: &str) -> PathBuf {
     gid_dir.join(format!("source.{kind}"))
+}
+
+/// An HLS track's raw media-playlist archive path
+/// (`source-<track>.m3u8`): written when the track starts, read by the
+/// preview line to render a snapshot without a network round trip.
+pub fn track_playlist_path(gid_dir: &Path, track: &str) -> PathBuf {
+    gid_dir.join(format!("source-{track}.m3u8"))
+}
+
+/// The persisted track plan's path (`plan.json`): written by the
+/// download driver, read by the preview line for a task no run covers
+/// in the current session.
+pub fn plan_file_path(gid_dir: &Path) -> PathBuf {
+    gid_dir.join("plan.json")
 }
 
 /// Recovery reconciliation (pure; the product spec's "bitmap byte count vs

@@ -1140,17 +1140,18 @@ async fn watermark_violation_fails_the_task() {
         .unwrap_or_else(|| panic!("quota run must fail with Err"));
     assert_eq!(err.code(), "taiji.media.staging_quota_exceeded");
 
-    // The first (required, video) track completed and persisted; the
-    // later tracks never ran.
+    // The first track in run order (the audio rendition — audio
+    // renditions run first) completed and persisted; the later tracks
+    // never ran.
     let staging_root = rig.out_dir.join(".taiji-b");
     let gid_dir = staging_root.join("8000000000000091");
     assert!(
-        gid_dir.join("archive-v.m4s").is_file(),
-        "video prefix durable for resume"
+        gid_dir.join("archive-a.ts").is_file(),
+        "audio prefix durable for resume"
     );
     assert!(
-        !gid_dir.join("archive-a.ts").is_file(),
-        "audio never started after the violation"
+        !gid_dir.join("archive-v.m4s").is_file(),
+        "video never started after the violation"
     );
     drop(ledger);
     join.await.ok();

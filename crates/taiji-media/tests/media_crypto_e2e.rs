@@ -38,7 +38,7 @@ use aes::cipher::{
 };
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures::future::BoxFuture;
@@ -289,6 +289,15 @@ fn is_cipher(i: usize) -> Vec<u8> {
 // mock source
 // ---------------------------------------------------------------------------
 
+/// The identity a gated mock insists on before it serves a key or a
+/// segment (the request-context e2e).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    header: (&'static str, &'static str),
+    referer: &'static str,
+    user_agent: &'static str,
+}
+
 #[derive(Clone, Default)]
 struct MockState {
     key_hits: Arc<std::sync::Mutex<Vec<String>>>,
@@ -296,9 +305,46 @@ struct MockState {
     blob_hits: Arc<AtomicU64>,
     blob_ranges: Arc<std::sync::Mutex<Vec<String>>>,
     fail_paths: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The identity gate over the key and segment routes (`None` =
+    /// the open mock).
+    required: Arc<std::sync::Mutex<Option<Identity>>>,
+    /// Every gated request: its path and whether it carried the
+    /// identity.
+    gated_log: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
 }
 
 impl MockState {
+    fn gate(&self, identity: Identity) {
+        *self.required.lock().unwrap_or_else(|e| e.into_inner()) = Some(identity);
+    }
+
+    fn gated_log(&self) -> Vec<(String, bool)> {
+        self.gated_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The key/segment routes' admission: `true` = serve. An open mock
+    /// serves everything; a gated one serves only a request carrying
+    /// the identity. Every check is logged.
+    fn admits(&self, path: &str, headers: &HeaderMap) -> bool {
+        let Some(required) = *self.required.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return true;
+        };
+        let has = |name: &str, value: &str| {
+            headers.get(name).and_then(|v| v.to_str().ok()) == Some(value)
+        };
+        let carried = has(required.header.0, required.header.1)
+            && has(header::REFERER.as_str(), required.referer)
+            && has(header::USER_AGENT.as_str(), required.user_agent);
+        self.gated_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.to_string(), carried));
+        carried
+    }
+
     fn fail(&self, path: &str) {
         self.fail_paths
             .lock()
@@ -340,9 +386,13 @@ fn body(bytes: Vec<u8>) -> Response {
 
 async fn key_route(
     State(st): State<MockState>,
+    headers: HeaderMap,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Response {
     let path = format!("/k/{name}");
+    if !st.admits(&path, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if st
         .fail_paths
         .lock()
@@ -371,9 +421,13 @@ async fn key_route(
 
 async fn seg_route(
     State(st): State<MockState>,
+    headers: HeaderMap,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Response {
     let path = format!("/s/{name}");
+    if !st.admits(&path, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if st
         .fail_paths
         .lock()
@@ -703,6 +757,7 @@ fn fast_fetch() -> TrackFetchConfig {
         max_tries: 2,
         retry_wait: std::time::Duration::from_millis(10),
         watermark: None,
+        prefix: None,
     }
 }
 
@@ -715,12 +770,18 @@ impl Rig {
     }
 
     fn download(&self, allow_private: bool) -> MediaDownload {
+        self.download_as(allow_private, RequestCtx::default())
+    }
+
+    /// The driver under a given request context (the request-context
+    /// e2e hands in the task's identity).
+    fn download_as(&self, allow_private: bool, ctx: RequestCtx) -> MediaDownload {
         let client =
             HttpClient::new(ClientConfig::default()).unwrap_or_else(|e| panic!("client: {e}"));
         MediaDownload::new(
             "8000000000000092",
             client,
-            RequestCtx::default(),
+            ctx,
             MediaDownloadConfig {
                 output_dir: self.out_dir.clone(),
                 fetch: fast_fetch(),
@@ -932,6 +993,94 @@ async fn rotation_end_to_end_and_key_persistence() {
 /// decrypt side splits at sub-segment boundaries with per-sub-segment
 /// sequence IVs; the archive is the decrypted concatenation and the
 /// ledger rows carry the plaintext lengths.
+/// The task's request context rides the key fetch and the segment
+/// fetches alike: a source that serves its keys and segments only to
+/// the task's header, Referer and User-Agent answers the bare context
+/// with a refusal at the key fetch (no segment is ever served) and the
+/// task's context with the complete, correctly decrypted archive.
+#[tokio::test]
+async fn key_and_segment_requests_carry_the_request_context() {
+    const TOKEN: Identity = Identity {
+        header: ("x-token", "t0k"),
+        referer: "https://example.test/page",
+        user_agent: "ua/1",
+    };
+    let expect: Vec<u8> = (0..8).flat_map(rot_plain).collect();
+
+    // The bare context: the manifest is open, the key fetch is refused
+    // (retried and refused again), no segment is served.
+    let bare = rig("ctx-bare").await;
+    bare.state.gate(TOKEN);
+    let manifest = format!("http://{}/rot.m3u8", bare.addr);
+    let (ledger, join) = bare.ledger().await;
+    let outcome = bare.download(true).run(&manifest, &ledger).await;
+    drop(ledger);
+    join.await.ok();
+    assert!(
+        !matches!(
+            &outcome,
+            Ok(report) if matches!(report.verdict, TrackSetVerdict::Complete { .. })
+        ),
+        "the bare context must not download a gated source: {outcome:?}"
+    );
+    let log = bare.state.gated_log();
+    assert!(!log.is_empty(), "the key fetch reached the source");
+    assert!(
+        log.iter()
+            .all(|(path, carried)| path.starts_with("/k/") && !carried),
+        "only key requests, none carrying the identity: {log:?}"
+    );
+
+    // The task's context: every key and segment request carries the
+    // identity, and the archive is the plaintext.
+    let keyed = rig("ctx-keyed").await;
+    keyed.state.gate(TOKEN);
+    let manifest = format!("http://{}/rot.m3u8", keyed.addr);
+    let (ledger, join) = keyed.ledger().await;
+    let download = keyed.download_as(
+        true,
+        RequestCtx {
+            user_agent: Some(TOKEN.user_agent.to_string()),
+            referer: Some(TOKEN.referer.to_string()),
+            headers: vec![(TOKEN.header.0.to_string(), TOKEN.header.1.to_string())],
+            ..RequestCtx::default()
+        },
+    );
+    let report = download
+        .run(&manifest, &ledger)
+        .await
+        .unwrap_or_else(|e| panic!("run: {e}"));
+    drop(ledger);
+    join.await.ok();
+    assert!(
+        matches!(report.verdict, TrackSetVerdict::Complete { ref degraded } if degraded.is_empty()),
+        "verdict: {:?}",
+        report.verdict
+    );
+    let log = keyed.state.gated_log();
+    assert_eq!(
+        log.iter()
+            .filter(|(path, _)| path.starts_with("/k/"))
+            .count(),
+        2,
+        "both http keys requested: {log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|(path, _)| path.starts_with("/s/"))
+            .count(),
+        8,
+        "every segment requested: {log:?}"
+    );
+    assert!(
+        log.iter().all(|(_, carried)| *carried),
+        "every key and segment request carried the identity: {log:?}"
+    );
+    let archive = std::fs::read(report.staging_dir.join("archive-v.ts"))
+        .unwrap_or_else(|e| panic!("read archive: {e}"));
+    assert_eq!(archive, expect, "the decrypted archive");
+}
+
 #[tokio::test]
 async fn merged_transport_decrypt_split() {
     let rig = rig("merge").await;

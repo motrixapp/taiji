@@ -188,7 +188,10 @@ impl SessionActor {
                         label: t.label.clone(),
                         kind: t.kind.to_string(),
                         state: t.state,
-                        segments_done: t.segments_done,
+                        // The live cursor's count while the track's
+                        // driver advances one (per segment); the
+                        // note-time count otherwise.
+                        segments_done: st.segments_done_of(t),
                         segments_total: t.segments_total,
                     })
                     .collect(),
@@ -348,7 +351,10 @@ impl SessionActor {
                 .and_then(|t| t.backend.media_live().cloned())
             {
                 if let Ok(st) = live.lock() {
-                    view.completed_length = st.bytes_done;
+                    // Per-segment liveness: a track's live cursor
+                    // replaces its note-time byte count.
+                    let bytes_on_disk = st.bytes_on_disk();
+                    view.completed_length = bytes_on_disk;
                     view.download_speed = st.rate;
                     if let Some(name) = &st.output_name {
                         view.files = vec![super::super::view::FileEntryView {
@@ -357,7 +363,7 @@ impl SessionActor {
                             selected: file_selected(None, Some(0)),
                             priority: 0,
                             length: 0,
-                            completed_length: st.bytes_done,
+                            completed_length: bytes_on_disk,
                             uris: vec![super::super::view::UriEntryView {
                                 uri: mj.cfg.url.clone(),
                                 status: super::super::view::UriStatus::Used,

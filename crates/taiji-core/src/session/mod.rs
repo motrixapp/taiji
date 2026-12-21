@@ -100,8 +100,9 @@ pub use crate::engine::metrics::{
 };
 pub use actor::{SessionActor, SessionHandle};
 pub use command::{
-    CommandReply, OffsetMode, RPC_METHOD_INFO, RPC_METHODS, RpcMethodDescriptor, RpcMethodKind,
-    SessionCommand, SessionEnvelope, SessionError, TaskCookieSpec,
+    CommandReply, MediaPreviewReply, MediaPreviewTrack, OffsetMode, RPC_METHOD_INFO, RPC_METHODS,
+    RpcMethodDescriptor, RpcMethodKind, SessionCommand, SessionEnvelope, SessionError,
+    TaskCookieSpec,
 };
 pub use events::{
     EVENT_BUS_CAPACITY, EventKind, MEDIA_PHASE_EVENT_METHOD, MediaEvent, MediaWarning,

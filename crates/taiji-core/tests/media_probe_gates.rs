@@ -117,7 +117,12 @@ async fn probe(
     session: &taiji_core::session::SessionHandle,
     url: String,
 ) -> Result<CommandReply, taiji_core::session::SessionError> {
-    session.call(SessionCommand::ProbeMedia { url }).await
+    session
+        .call(SessionCommand::ProbeMedia {
+            url,
+            options: Default::default(),
+        })
+        .await
 }
 
 /// Gate ① fail-closed: the registered `read_only` bit is false — the
@@ -133,13 +138,21 @@ fn gate_fail_closed_read_only_bit() {
         .iter()
         .find(|d| d.name == "taiji.probeMedia")
         .unwrap_or_else(|| panic!("the probe method is registered"));
-    assert!(!row.read_only, "probeMedia is a write/action face");
-    // The four-method face is exactly four (no silent growth — the
+    assert!(!row.read_only, "probeMedia is the write/action face");
+    // The preview query is the family's other read-only face: it
+    // changes no task or session state, so it passes the write gate.
+    let preview = RPC_METHOD_INFO
+        .iter()
+        .find(|d| d.name == "taiji.getMediaPreview")
+        .unwrap_or_else(|| panic!("the preview method is registered"));
+    assert!(preview.read_only, "getMediaPreview is a read-only query");
+    // The five-method face is exactly five (no silent growth — the
     // governance anchors live in command.rs's frozen tests).
-    const MEDIA_METHODS: [&str; 4] = [
+    const MEDIA_METHODS: [&str; 5] = [
         "taiji.addMedia",
         "taiji.probeMedia",
         "taiji.getMediaFormats",
+        "taiji.getMediaPreview",
         "taiji.stopRecording",
     ];
     let media: Vec<&str> = RPC_METHOD_INFO

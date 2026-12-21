@@ -21,10 +21,13 @@ use tokio_util::sync::CancellationToken;
 use taiji_media::MediaPhase;
 use taiji_media::options::{FfmpegPathSpec, MuxerSpec, OutputFormat, SubtitleMode};
 
-use crate::session::media::{MediaLive, MediaNote, MediaNoteSink, MediaRunConfig};
+use crate::session::media::{
+    MediaLive, MediaNote, MediaNoteSink, MediaRequestOptions, MediaRunConfig, media_default_retry,
+};
 use crate::session::options::{TaskOptionPatch, parse_task_options};
 
 use super::SessionActor;
+use super::{http_task, http_task_runtime_options};
 use crate::gid::Gid;
 use crate::session::command::TaskCookieSpec;
 use crate::session::events::{MediaEvent, MediaWarning};
@@ -43,7 +46,8 @@ pub(crate) struct MediaJob {
 
 /// The accepted media option keys (the addMedia options face — the
 /// unified registration's per-task parse set; unknown keys fail
-/// explicitly through the shared option face).
+/// explicitly through the shared option face). The request keys
+/// ([`MEDIA_REQUEST_KEYS`]) ride the same list.
 pub(crate) const MEDIA_OPTION_KEYS: &[&str] = &[
     "gid",
     "dir",
@@ -66,7 +70,276 @@ pub(crate) const MEDIA_OPTION_KEYS: &[&str] = &[
     "media-variant-policy",
     "probe-token",
     "pause",
+    // The request face (the HTTP task runtime keys that decide how a
+    // request is formed, where it is sent and how long it waits).
+    "header",
+    "user-agent",
+    "referer",
+    "http-user",
+    "http-passwd",
+    "all-proxy",
+    "https-proxy",
+    "check-certificate",
+    "ca-certificate",
+    "timeout",
+    "connect-timeout",
+    "max-tries",
+    "retry-wait",
 ];
+
+/// The request keys a media task accepts: the HTTP task runtime face's
+/// request-identity, proxy, trust and timing keys — the same names and
+/// value domains, parsed by the HTTP table's own drivers. They ride
+/// every fetch of the task (manifest, playlists, init sections,
+/// segments, keys). The HTTP face's scheduling keys (split, connection
+/// counts, the `http-*` scheduler family) are not media options.
+pub(crate) const MEDIA_REQUEST_KEYS: &[&str] = &[
+    "header",
+    "user-agent",
+    "referer",
+    "http-user",
+    "http-passwd",
+    "all-proxy",
+    "https-proxy",
+    "check-certificate",
+    "ca-certificate",
+    "timeout",
+    "connect-timeout",
+    "max-tries",
+    "retry-wait",
+];
+
+/// The retry keys: the budget of the segment, init-section and key
+/// fetches (each of them retries every failure up to `max-tries`,
+/// waiting `retry-wait` between attempts; `0` = unlimited). The
+/// manifest and the track playlists are fetched once, as before.
+pub(crate) const MEDIA_RETRY_KEYS: &[&str] = &["max-tries", "retry-wait"];
+
+/// The request keys the probe takes: everything above but the retry
+/// keys — the probe's one fetch is a single attempt, and a key without
+/// an effect there would be refused rather than accepted.
+pub(crate) const MEDIA_PROBE_KEYS: &[&str] = &[
+    "header",
+    "user-agent",
+    "referer",
+    "http-user",
+    "http-passwd",
+    "all-proxy",
+    "https-proxy",
+    "check-certificate",
+    "ca-certificate",
+    "timeout",
+    "connect-timeout",
+];
+
+/// A fresh face's base: the media retry cadence over the session's
+/// egress bind.
+fn media_request_base(interface: Option<std::net::IpAddr>) -> http_task::HttpTaskOpts {
+    http_task::HttpTaskOpts {
+        retry: media_default_retry(),
+        ..http_task::HttpTaskOpts::default()
+    }
+    .with_session_interface(interface)
+}
+
+/// Parse the request keys of `options` over a base face. A key present
+/// replaces its member (the `header` key replaces the whole header set);
+/// an absent key keeps the base's value — the merge rule of the HTTP
+/// face's changeOption. The HTTP table's drivers own the value domains:
+/// a violation is `taiji.option.invalid` with the HTTP wording.
+fn media_request_over(
+    options: &BTreeMap<String, String>,
+    keys: &[&str],
+    base: &http_task::HttpTaskOpts,
+) -> Result<MediaRequestOptions, crate::session::SessionError> {
+    let subset: BTreeMap<String, String> = options
+        .iter()
+        .filter(|(key, _)| keys.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Ok(MediaRequestOptions::from(&http_task_runtime_options(
+        &subset, base,
+    )?))
+}
+
+/// The addMedia face: the request keys over a fresh base.
+pub(super) fn media_request_options(
+    options: &BTreeMap<String, String>,
+    interface: Option<std::net::IpAddr>,
+) -> Result<MediaRequestOptions, crate::session::SessionError> {
+    media_request_over(options, MEDIA_REQUEST_KEYS, &media_request_base(interface))
+}
+
+/// The probe face (`taiji.probeMedia`): the probe's keys over the same
+/// base — its one fetch and the task it precedes must present the same
+/// identity to the origin. A probe owns no task-level option, so every
+/// other key is unknown here, with the addMedia wording; the retry keys
+/// are named for what they are (the probe's one fetch is a single
+/// attempt — accepted, they would have no effect).
+pub(super) fn media_probe_request(
+    options: &BTreeMap<String, String>,
+    interface: Option<std::net::IpAddr>,
+) -> Result<MediaRequestOptions, crate::session::SessionError> {
+    for key in options.keys() {
+        if MEDIA_PROBE_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let why = if MEDIA_RETRY_KEYS.contains(&key.as_str()) {
+            "the probe makes a single attempt"
+        } else {
+            "the probe accepts the request keys alone"
+        };
+        return Err(crate::session::SessionError::failed(format!(
+            "taiji.option.invalid: unknown media option {key:?} ({why}: {MEDIA_PROBE_KEYS:?})"
+        )));
+    }
+    media_request_over(options, MEDIA_PROBE_KEYS, &media_request_base(interface))
+}
+
+/// Whether an options payload carries a request key (the changeOption
+/// media arm's trigger).
+pub(super) fn has_media_request_key(options: &BTreeMap<String, String>) -> bool {
+    options
+        .keys()
+        .any(|key| MEDIA_REQUEST_KEYS.contains(&key.as_str()))
+}
+
+/// The changeOption face: the request keys present in the payload over
+/// the task's current face. The result is held in memory only — the
+/// request face is never written to the store (the HTTP face's rule:
+/// identity items stay out of the store), so this is also how a host
+/// restores a task's identity after a restart.
+pub(super) fn media_request_patch(
+    options: &BTreeMap<String, String>,
+    current: &MediaRequestOptions,
+) -> Result<MediaRequestOptions, crate::session::SessionError> {
+    media_request_over(
+        options,
+        MEDIA_REQUEST_KEYS,
+        &http_task::HttpTaskOpts::from(current),
+    )
+}
+
+/// The request face as getOption echoes it: the keys that differ from a
+/// fresh face (an unset key is omitted, the reference's rule), in the
+/// HTTP face's value forms. Headers are the lines the task sends — a
+/// manual `Cookie:` line yields to structured cookies here too.
+pub(super) fn media_request_option_echo(
+    face: &MediaRequestOptions,
+    cookies: &[(String, String)],
+) -> BTreeMap<String, String> {
+    use taiji_segment::traits::AuthScheme;
+    let fresh = MediaRequestOptions::default();
+    let mut m = BTreeMap::new();
+    let identity = &face.identity;
+    if identity.user_agent != fresh.identity.user_agent
+        && let Some(ua) = &identity.user_agent
+    {
+        m.insert("user-agent".into(), ua.clone());
+    }
+    if identity.referer != fresh.identity.referer
+        && let Some(referer) = &identity.referer
+    {
+        m.insert("referer".into(), referer.clone());
+    }
+    let headers = crate::session::media::media_request_headers(face, cookies);
+    if headers != fresh.identity.headers {
+        let lines: Vec<String> = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect();
+        m.insert("header".into(), lines.join("\n"));
+    }
+    if let Some(AuthScheme::Basic { user, passwd } | AuthScheme::Digest { user, passwd }) =
+        &identity.auth
+    {
+        m.insert("http-user".into(), user.clone());
+        m.insert("http-passwd".into(), passwd.clone());
+    }
+    if let Some(proxy) = &face.client.proxy {
+        m.insert("all-proxy".into(), proxy.clone());
+    }
+    if let Some(proxy) = &face.client.proxy_https {
+        m.insert("https-proxy".into(), proxy.clone());
+    }
+    if face.client.accept_invalid_certs != fresh.client.accept_invalid_certs {
+        m.insert(
+            "check-certificate".into(),
+            (!face.client.accept_invalid_certs).to_string(),
+        );
+    }
+    if let Some(path) = &face.client.ca_cert_path {
+        m.insert("ca-certificate".into(), path.display().to_string());
+    }
+    if face.client.read_timeout != fresh.client.read_timeout {
+        m.insert(
+            "timeout".into(),
+            face.client.read_timeout.as_secs().to_string(),
+        );
+    }
+    if face.client.connect_timeout != fresh.client.connect_timeout {
+        m.insert(
+            "connect-timeout".into(),
+            face.client.connect_timeout.as_secs().to_string(),
+        );
+    }
+    if face.retry.max_tries != fresh.retry.max_tries {
+        m.insert(
+            "max-tries".into(),
+            if face.retry.max_tries == u32::MAX {
+                "0".into()
+            } else {
+                face.retry.max_tries.to_string()
+            },
+        );
+    }
+    if face.retry.base_wait != fresh.retry.base_wait {
+        m.insert(
+            "retry-wait".into(),
+            face.retry.base_wait.as_secs().to_string(),
+        );
+    }
+    m
+}
+
+impl From<&http_task::HttpTaskOpts> for MediaRequestOptions {
+    fn from(opts: &http_task::HttpTaskOpts) -> Self {
+        Self {
+            client: opts.to_client_config(),
+            identity: taiji_segment::traits::RequestCtx {
+                user_agent: opts.user_agent.clone(),
+                referer: opts.referer.clone(),
+                headers: opts.headers.clone(),
+                auth: opts.auth.clone(),
+                ..taiji_segment::traits::RequestCtx::default()
+            },
+            retry: opts.retry.clone(),
+        }
+    }
+}
+
+/// The HTTP task a direct link converts to keeps the media task's
+/// request face: the same headers, proxy, trust, timeouts and retry
+/// budget (its scheduling face is the HTTP default).
+impl From<&MediaRequestOptions> for http_task::HttpTaskOpts {
+    fn from(request: &MediaRequestOptions) -> Self {
+        Self {
+            read_timeout: request.client.read_timeout,
+            connect_timeout: request.client.connect_timeout,
+            retry: request.retry.clone(),
+            proxy: request.client.proxy.clone(),
+            proxy_https: request.client.proxy_https.clone(),
+            referer: request.identity.referer.clone(),
+            auth: request.identity.auth.clone(),
+            user_agent: request.identity.user_agent.clone(),
+            headers: request.identity.headers.clone(),
+            accept_invalid_certs: request.client.accept_invalid_certs,
+            ca_cert_path: request.client.ca_cert_path.clone(),
+            local_address: request.client.local_address,
+            ..Self::default()
+        }
+    }
+}
 
 /// The global-defaults merge: a per-task value present in the payload
 /// wins; an absent key falls back to the session global's value; an
@@ -257,6 +530,7 @@ pub(super) fn media_cfg_from_options(
             .iter()
             .map(|c| (c.name.clone(), c.value.clone()))
             .collect(),
+        request: Box::new(media_request_options(options, global.interface)?),
         allow_private_key_url,
         segment_concurrency,
         staging_quota_gib,
@@ -274,6 +548,10 @@ pub(super) fn media_cfg_from_options(
         // pairs it with the actor's permit map); the parse face passes
         // None (the bare-run passthrough shape).
         gate: None,
+        // The job's own play-while-downloading registry: every run
+        // publishes its plan here, the session's preview and progress
+        // faces read it between runs too.
+        preview: Some(Arc::new(taiji_media::PreviewFeed::default())),
     })
 }
 
@@ -454,6 +732,8 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     /// The global-defaults merge is live (the changeGlobalOption face
@@ -518,6 +798,424 @@ mod tests {
         );
         assert_eq!(cfg.subtitles, SubtitleMode::Sidecar);
         assert!(!cfg.allow_private_key_url);
+    }
+
+    fn parse(options: &[(&str, &str)], cookies: &[TaskCookieSpec]) -> MediaRunConfig {
+        let options: BTreeMap<String, String> = options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        media_cfg_from_options(
+            "https://x.test/m.m3u8",
+            &options,
+            cookies,
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("parse: {e}"))
+    }
+
+    fn parse_error(options: &[(&str, &str)]) -> String {
+        let options: BTreeMap<String, String> = options
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        media_cfg_from_options("https://x.test/m.m3u8", &options, &[], &Default::default())
+            .err()
+            .unwrap_or_else(|| panic!("{options:?} must be rejected"))
+            .to_string()
+    }
+
+    /// The request keys are the HTTP task face's own: same names, same
+    /// value domains, parsed by its drivers. Everything given lands on
+    /// the task's request face (identity, transport, retry budget).
+    #[test]
+    fn media_request_keys_parse_through_the_http_face() {
+        let cfg = parse(
+            &[
+                ("header", "Referer: https://x.test/page\nX-Token: abc"),
+                ("user-agent", "motrix/1"),
+                ("http-user", "u"),
+                ("http-passwd", "p"),
+                ("all-proxy", "http://127.0.0.1:7890"),
+                ("https-proxy", "http://127.0.0.1:7891"),
+                ("check-certificate", "false"),
+                ("timeout", "30"),
+                ("connect-timeout", "7"),
+                ("max-tries", "9"),
+                ("retry-wait", "3"),
+            ],
+            &[],
+        );
+        let request = &cfg.request;
+        assert_eq!(request.identity.user_agent.as_deref(), Some("motrix/1"));
+        assert_eq!(
+            request.identity.headers,
+            vec![
+                ("Referer".to_string(), "https://x.test/page".to_string()),
+                ("X-Token".to_string(), "abc".to_string()),
+            ]
+        );
+        assert!(
+            matches!(
+                &request.identity.auth,
+                Some(taiji_segment::traits::AuthScheme::Basic { user, passwd })
+                    if user == "u" && passwd == "p"
+            ),
+            "{:?}",
+            request.identity.auth
+        );
+        assert_eq!(
+            request.client.proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            request.client.proxy_https.as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert!(request.client.accept_invalid_certs);
+        assert_eq!(request.client.read_timeout, Duration::from_secs(30));
+        assert_eq!(request.client.connect_timeout, Duration::from_secs(7));
+        assert_eq!(request.retry.max_tries, 9);
+        assert_eq!(request.retry.base_wait, Duration::from_secs(3));
+        // A task without keys is unchanged: the default transport, no
+        // identity, the media retry cadence (not the HTTP face's 0 s).
+        let bare = parse(&[], &[]);
+        assert!(
+            *bare.request == MediaRequestOptions::default(),
+            "a task without request keys starts from the default face"
+        );
+        assert_eq!(bare.request.retry.base_wait, Duration::from_millis(250));
+        assert_eq!(bare.request.client.proxy, None);
+        assert!(bare.request.identity.headers.is_empty());
+    }
+
+    /// `referer` is its own key (the HTTP face's domain-2 knob), and the
+    /// session's egress bind lands on the task's transport.
+    #[test]
+    fn media_request_referer_and_session_egress() {
+        let options = BTreeMap::from([("referer".to_string(), "https://x.test/".to_string())]);
+        let cfg =
+            media_cfg_from_options("https://x.test/m.m3u8", &options, &[], &Default::default())
+                .unwrap_or_else(|e| panic!("parse: {e}"));
+        assert_eq!(
+            cfg.request.identity.referer.as_deref(),
+            Some("https://x.test/")
+        );
+        assert_eq!(cfg.request.client.local_address, None);
+        let global = crate::session::options::GlobalOptions {
+            interface: Some(
+                "192.0.2.10"
+                    .parse()
+                    .unwrap_or_else(|_| panic!("literal address")),
+            ),
+            ..Default::default()
+        };
+        let cfg = media_cfg_from_options("https://x.test/m.m3u8", &options, &[], &global)
+            .unwrap_or_else(|e| panic!("parse: {e}"));
+        assert_eq!(
+            cfg.request.client.local_address,
+            Some(
+                "192.0.2.10"
+                    .parse()
+                    .unwrap_or_else(|_| panic!("literal address"))
+            )
+        );
+    }
+
+    /// A value violation is the HTTP face's own rejection
+    /// (`taiji.option.invalid`, its wording); the HTTP face's
+    /// scheduling keys are not media options.
+    #[test]
+    fn media_request_keys_reject_out_of_domain_values() {
+        for (key, value, needle) in [
+            ("all-proxy", "socks5://127.0.0.1:7891", "--all-proxy"),
+            ("https-proxy", "not a url", "--https-proxy"),
+            ("header", "X-Broken", "--header"),
+            ("check-certificate", "maybe", "--check-certificate"),
+            ("timeout", "0", "--timeout"),
+            ("connect-timeout", "0", "--connect-timeout"),
+            ("max-tries", "-1", "--max-tries"),
+            ("retry-wait", "1.5", "--retry-wait"),
+        ] {
+            let error = parse_error(&[(key, value)]);
+            assert!(error.contains("taiji.option.invalid"), "{key}: {error}");
+            assert!(error.contains(needle), "{key}: {error}");
+        }
+        for key in [
+            "split",
+            "min-split-size",
+            "max-connection-per-server",
+            "http-scheduler",
+            "http-block-size",
+            "http-accept-gzip",
+            "http-protocol",
+            "load-cookies",
+            "http-resume-context",
+            "http-incomplete-suffix",
+        ] {
+            let error = parse_error(&[(key, "1")]);
+            assert!(
+                error.contains("unknown media option"),
+                "{key}: not a media option: {error}"
+            );
+        }
+    }
+
+    /// changeOption's media arm merges like the HTTP face: a key
+    /// present replaces its member (the `header` key, the whole set), an
+    /// absent key keeps its value, a blank value counts as absent. The
+    /// face stays in memory — the patch returns it, nothing is written.
+    #[test]
+    fn media_request_patch_merges_like_the_http_face() {
+        let current = &parse(
+            &[
+                ("header", "X-Token: abc\nAccept: */*"),
+                ("referer", "https://x.test/"),
+                ("user-agent", "motrix/1"),
+                ("all-proxy", "http://127.0.0.1:7890"),
+                ("timeout", "30"),
+            ],
+            &[],
+        )
+        .request;
+        let patch = |keys: &[(&str, &str)]| {
+            let options: BTreeMap<String, String> = keys
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            media_request_patch(&options, current)
+        };
+        let next = patch(&[("referer", "https://y.test/"), ("header", "Y: 2")])
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(next.identity.referer.as_deref(), Some("https://y.test/"));
+        assert_eq!(
+            next.identity.headers,
+            vec![("Y".to_string(), "2".to_string())]
+        );
+        // The keys the payload did not name keep their values.
+        assert_eq!(next.identity.user_agent.as_deref(), Some("motrix/1"));
+        assert_eq!(next.client.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(next.client.read_timeout, Duration::from_secs(30));
+        // A blank value is an absent key (the HTTP convention: the
+        // merge adds and replaces, it does not remove a member).
+        let kept = patch(&[("header", "  "), ("referer", "")]).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            kept == **current,
+            "a blank value is an absent key: the face is unchanged"
+        );
+        // The egress bind survives a patch (the patch base is the
+        // task's face, not a fresh one).
+        let bound = media_request_options(
+            &BTreeMap::from([("referer".to_string(), "https://x.test/".to_string())]),
+            Some(
+                "192.0.2.10"
+                    .parse()
+                    .unwrap_or_else(|_| panic!("literal address")),
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let next = media_request_patch(
+            &BTreeMap::from([("user-agent".to_string(), "motrix/2".to_string())]),
+            &bound,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            next.client.local_address,
+            Some(
+                "192.0.2.10"
+                    .parse()
+                    .unwrap_or_else(|_| panic!("literal address"))
+            )
+        );
+        // A violation rejects the whole call with the HTTP wording and
+        // leaves nothing to apply.
+        let error = patch(&[("user-agent", "motrix/2"), ("timeout", "0")])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("taiji.option.invalid"), "{error}");
+        assert!(error.contains("--timeout"), "{error}");
+    }
+
+    /// getOption echoes the face in the HTTP face's value forms: the
+    /// keys that differ from a fresh face, the header lines the task
+    /// sends (a manual `Cookie:` line is not among them once the task
+    /// carries structured cookies), `max-tries` unlimited as "0".
+    #[test]
+    fn media_request_echo_shows_the_lines_the_task_sends() {
+        assert!(media_request_option_echo(&MediaRequestOptions::default(), &[]).is_empty());
+        let face = parse(
+            &[
+                ("header", "X-Token: abc"),
+                ("user-agent", "motrix/1"),
+                ("referer", "https://x.test/"),
+                ("http-user", "u"),
+                ("http-passwd", "p"),
+                ("all-proxy", "http://127.0.0.1:7890"),
+                ("https-proxy", "http://127.0.0.1:7891"),
+                ("check-certificate", "false"),
+                ("timeout", "30"),
+                ("connect-timeout", "7"),
+                ("max-tries", "0"),
+                ("retry-wait", "3"),
+            ],
+            &[],
+        )
+        .request;
+        let echo = media_request_option_echo(&face, &[]);
+        let as_map: BTreeMap<&str, &str> =
+            echo.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            as_map,
+            BTreeMap::from([
+                ("header", "X-Token: abc"),
+                ("user-agent", "motrix/1"),
+                ("referer", "https://x.test/"),
+                ("http-user", "u"),
+                ("http-passwd", "p"),
+                ("all-proxy", "http://127.0.0.1:7890"),
+                ("https-proxy", "http://127.0.0.1:7891"),
+                ("check-certificate", "false"),
+                ("timeout", "30"),
+                ("connect-timeout", "7"),
+                ("max-tries", "0"),
+                ("retry-wait", "3"),
+            ])
+        );
+        // A manual cookie line yields to the structured set at the
+        // point of use, so it is not echoed as a line the task sends.
+        let face = parse(&[("header", "Cookie: a=1\nX-Keep: yes")], &[]).request;
+        let echo = media_request_option_echo(&face, &[]);
+        assert_eq!(
+            echo.get("header").map(String::as_str),
+            Some("Cookie: a=1\nX-Keep: yes")
+        );
+        let echo = media_request_option_echo(&face, &[("sid".to_string(), "s3".to_string())]);
+        assert_eq!(echo.get("header").map(String::as_str), Some("X-Keep: yes"));
+    }
+
+    /// The request keys are registered on the option face (the unknown-
+    /// key gate lists them) and are exactly the parsed set.
+    #[test]
+    fn media_request_keys_are_option_keys() {
+        for key in MEDIA_REQUEST_KEYS {
+            assert!(
+                MEDIA_OPTION_KEYS.contains(key),
+                "{key}: missing from MEDIA_OPTION_KEYS"
+            );
+        }
+    }
+
+    /// The probe face takes the request keys but the retry pair (its
+    /// one fetch is a single attempt) over the same base (the media
+    /// retry cadence, the session's egress bind) and nothing else: a
+    /// task-level key and a retry key are unknown there, a bad value
+    /// keeps the HTTP wording.
+    #[test]
+    fn probe_takes_the_request_keys_but_the_retry_pair() {
+        let interface = Some(
+            "192.0.2.10"
+                .parse()
+                .unwrap_or_else(|_| panic!("literal address")),
+        );
+        let options = BTreeMap::from([
+            ("referer".to_string(), "https://x.test/".to_string()),
+            ("header".to_string(), "X-Token: abc".to_string()),
+            ("all-proxy".to_string(), "http://127.0.0.1:7890".to_string()),
+        ]);
+        let request = media_probe_request(&options, interface).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(request.identity.referer.as_deref(), Some("https://x.test/"));
+        assert_eq!(request.identity.headers.len(), 1);
+        assert_eq!(
+            request.client.proxy.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(request.retry, media_default_retry());
+        assert_eq!(request.client.local_address, interface);
+
+        for key in [
+            "dir",
+            "probe-token",
+            "media-selector",
+            "split",
+            "max-tries",
+            "retry-wait",
+        ] {
+            let error =
+                media_probe_request(&BTreeMap::from([(key.to_string(), "3".to_string())]), None)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+            assert!(
+                error.contains(&format!("unknown media option {key:?}")),
+                "{key}: {error}"
+            );
+        }
+        let error = media_probe_request(
+            &BTreeMap::from([("max-tries".to_string(), "3".to_string())]),
+            None,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(error.contains("single attempt"), "{error}");
+        let error = media_probe_request(
+            &BTreeMap::from([("timeout".to_string(), "0".to_string())]),
+            None,
+        )
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+        assert!(error.contains("--timeout"), "{error}");
+        // The two probe-refused keys are exactly the retry pair, and
+        // the task's request keys are the probe's plus that pair.
+        let mut union: Vec<&str> = MEDIA_PROBE_KEYS.to_vec();
+        union.extend_from_slice(MEDIA_RETRY_KEYS);
+        union.sort_unstable();
+        let mut task_keys = MEDIA_REQUEST_KEYS.to_vec();
+        task_keys.sort_unstable();
+        assert_eq!(union, task_keys);
+    }
+
+    /// The HTTP task a direct link converts to carries the media task's
+    /// request face member for member.
+    #[test]
+    fn direct_link_keeps_the_media_request_face() {
+        let cfg = parse(
+            &[
+                ("header", "X-Token: abc"),
+                ("user-agent", "motrix/1"),
+                ("referer", "https://x.test/"),
+                ("http-user", "u"),
+                ("http-passwd", "p"),
+                ("all-proxy", "http://127.0.0.1:7890"),
+                ("timeout", "30"),
+                ("max-tries", "9"),
+                ("retry-wait", "3"),
+            ],
+            &[],
+        );
+        let http = http_task::HttpTaskOpts::from(&*cfg.request);
+        assert_eq!(http.headers, cfg.request.identity.headers);
+        assert_eq!(http.user_agent, cfg.request.identity.user_agent);
+        assert_eq!(http.referer, cfg.request.identity.referer);
+        assert_eq!(http.auth, cfg.request.identity.auth);
+        assert_eq!(http.proxy, cfg.request.client.proxy);
+        assert_eq!(http.proxy_https, cfg.request.client.proxy_https);
+        assert_eq!(
+            http.accept_invalid_certs,
+            cfg.request.client.accept_invalid_certs
+        );
+        assert_eq!(http.read_timeout, cfg.request.client.read_timeout);
+        assert_eq!(http.connect_timeout, cfg.request.client.connect_timeout);
+        assert_eq!(http.retry, cfg.request.retry);
+        // The scheduling face is the HTTP default, not something the
+        // media keys could have touched.
+        assert_eq!(http.split, http_task::HttpTaskOpts::default().split);
+        assert_eq!(
+            http.max_conn_per_server,
+            http_task::HttpTaskOpts::default().max_conn_per_server
+        );
     }
 
     /// Panic-gate unit: a panicking pipeline future maps

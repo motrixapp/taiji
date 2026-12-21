@@ -143,6 +143,26 @@ pub(crate) fn encode_reply(reply: CommandReply) -> Result<Value, CommandReply> {
             "kind": tree.kind,
             "formats": tree.formats.iter().map(format_node_json).collect::<Vec<_>>(),
         })),
+        // taiji.getMediaPreview reply: the play-while-downloading state
+        // (a taiji.* extension dict; `playlist`/`outputPath`/`reason`
+        // are null outside the statuses that carry them).
+        CommandReply::MediaPreview(reply) => Ok(json!({
+            "status": reply.status,
+            "reason": reply.reason,
+            "playlist": reply.playlist,
+            "complete": reply.complete,
+            "durationMs": reply.duration_ms,
+            "totalDurationMs": reply.total_duration_ms,
+            "outputPath": reply.output_path,
+            "tracks": reply.tracks.iter().map(|t| json!({
+                "label": t.label,
+                "kind": t.kind,
+                "segmentsListed": t.segments_listed,
+                "segmentsDelivered": t.segments_delivered,
+                "segmentsTotal": t.segments_total,
+                "bytes": t.bytes,
+            })).collect::<Vec<_>>(),
+        })),
         CommandReply::StartupTasks{session_id,hold_enabled,tasks,next_after} => Ok(json!({
             "sessionId":session_id,"holdEnabled":hold_enabled,
             "tasks": tasks.into_iter().map(|(gid,resume)|json!({"gid":gid.to_string(),"resume":resume})).collect::<Vec<_>>(),

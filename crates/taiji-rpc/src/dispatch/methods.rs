@@ -1086,8 +1086,12 @@ pub(crate) async fn execute_session_method(
                 })
             }
             "taiji.probeMedia" => {
-                // probeMedia(url) — the probe action face (a write face
-                // through the gate: no secret → fail-closed).
+                // probeMedia(url, options?) — the probe action face (a
+                // write face through the gate: no secret →
+                // fail-closed). `options` carries the request keys
+                // addMedia takes (headers, proxy, trust, timeouts): the
+                // probe's fetch and the task it precedes present one
+                // identity.
                 let url = match required(&params, 0)? {
                     Value::String(s) => s.clone(),
                     _ => return Err(param_error(0, false)),
@@ -1095,9 +1099,14 @@ pub(crate) async fn execute_session_method(
                 if url.trim().is_empty() {
                     return Err(RpcError::generic(E_MSG_URL_NOT_PROVIDED));
                 }
-                Ok(SessionCommand::ProbeMedia { url })
+                let options = opt_options(&params, 1)?;
+                crate::aria2::option::note_option_intake(&options, "probeMedia");
+                Ok(SessionCommand::ProbeMedia { url, options })
             }
             "taiji.getMediaFormats" => Ok(SessionCommand::GetMediaFormats {
+                gid: gid_param(&params, 0)?,
+            }),
+            "taiji.getMediaPreview" => Ok(SessionCommand::GetMediaPreview {
                 gid: gid_param(&params, 0)?,
             }),
             "taiji.stopRecording" => Ok(SessionCommand::StopRecording {

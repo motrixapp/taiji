@@ -155,7 +155,7 @@ pub fn rewrite_track_with_cancel(
         .iter()
         .map(|init| init_section_filename(label, init.index))
         .collect();
-    let text = render_text(playlist, &entries, archive, label);
+    let text = render_text(playlist, &entries, archive, label, 0);
     Ok(TrackRewrite {
         label: label.to_string(),
         archive: archive.to_string(),
@@ -173,16 +173,21 @@ pub fn rewrite_track_with_cancel(
 const CANCEL_POLL_SEGMENTS: usize = 64;
 
 /// Render the rewritten playlist text (the exact form asserted by the
-/// golden tests).
-fn render_text(
+/// golden tests). `min_version` raises `EXT-X-VERSION` when the
+/// caller's use of the text needs a higher protocol version than the
+/// source declared (the rewrite itself passes 0: the source's word
+/// stands).
+pub(crate) fn render_text(
     playlist: &MediaPlaylist,
     entries: &[RewriteEntry],
     archive: &str,
     label: &str,
+    min_version: u32,
 ) -> String {
     let mut t = String::from("#EXTM3U\n");
-    if let Some(v) = playlist.version {
-        t.push_str(&format!("#EXT-X-VERSION:{v}\n"));
+    let version = playlist.version.unwrap_or(0).max(min_version);
+    if version > 0 {
+        t.push_str(&format!("#EXT-X-VERSION:{version}\n"));
     }
     if let Some(d) = playlist.target_duration {
         // Rendered as an integer ceiling (the tag's declared semantic).

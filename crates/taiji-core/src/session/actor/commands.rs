@@ -1002,16 +1002,27 @@ impl SessionActor {
                 let _ = reply.send(result);
                 self.pump_all().await;
             }
-            C::ProbeMedia { url } => {
+            C::ProbeMedia { url, options } => {
                 // The probe action face runs on a spawned task (the
                 // fetch must not block the command loop; the shared
                 // ProbeFace enforces the in-flight cap 2 + the
-                // per-origin rate limit across concurrent probes).
-                self.spawn_probe(url, reply);
+                // per-origin rate limit across concurrent probes). Its
+                // request keys parse first thing there — before a rate
+                // slot is spent, and off the actor's thread (a
+                // `ca-certificate` file is read at parse).
+                let interface = self.global.interface;
+                self.spawn_probe(url, options, interface, reply);
             }
             C::GetMediaFormats { gid } => {
                 let r = match self.resolve_gid(&gid) {
                     Ok(g) => self.get_media_formats(g).await,
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(r);
+            }
+            C::GetMediaPreview { gid } => {
+                let r = match self.resolve_gid(&gid) {
+                    Ok(g) => self.get_media_preview(g).await,
                     Err(e) => Err(e),
                 };
                 let _ = reply.send(r);
@@ -1037,7 +1048,13 @@ impl SessionActor {
     /// classify + the format tree → the server-side snapshot under a
     /// fresh opaque token. The reply carries the token + the TTL +
     /// the tree (§4).
-    fn spawn_probe(&self, url: String, reply: oneshot::Sender<Result<CommandReply, SessionError>>) {
+    fn spawn_probe(
+        &self,
+        url: String,
+        options: BTreeMap<String, String>,
+        interface: Option<std::net::IpAddr>,
+        reply: oneshot::Sender<Result<CommandReply, SessionError>>,
+    ) {
         use crate::session::media::PROBE_TTL;
         let face = Arc::clone(&self.probe_face);
         let url_clone = url.clone();
@@ -1055,6 +1072,15 @@ impl SessionActor {
         // probe face is spec'd stricter as a pre-commit action face.
         let allow_private = self.global.media_allow_private_key_url;
         tokio::spawn(async move {
+            let reads_file = options.contains_key("ca-certificate");
+            let parse = move || media_task::media_probe_request(&options, interface);
+            let request = match parse_maybe_reading_a_file(reads_file, parse).await {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+            };
             let now = std::time::Instant::now();
             if let Err(wait) = face.admit_rate(&url_clone, now) {
                 // A plain rejection message, deliberately NOT a
@@ -1088,10 +1114,10 @@ impl SessionActor {
                 let _ = reply.send(Err(SessionError::failed(e.to_string())));
                 return;
             }
-            let ctx = taiji_segment::traits::RequestCtx::default();
-            let client = match taiji_http::client::HttpClient::new(
-                taiji_http::client::ClientConfig::default(),
-            ) {
+            // The probe's one fetch rides the request face (the task's
+            // identity; the transport its keys selected).
+            let ctx = request.identity.clone();
+            let client = match taiji_http::client::HttpClient::new(request.client.clone()) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = reply.send(Err(SessionError::failed(format!(
@@ -2476,6 +2502,27 @@ impl SessionActor {
             };
             strip_manual_cookie_headers(&mut options);
         }
+        // A media task's request keys edit its in-memory face (the
+        // keys present replace their members, the others keep their
+        // values — the HTTP merge rule). The face is never persisted,
+        // so this is also how a host restores a task's identity after a
+        // restart. Parsed before any mutation; applied below.
+        let media_request_current = match self.jobs.get(&gid) {
+            Some(Job::Media(mj)) if media_task::has_media_request_key(&options) => {
+                Some(mj.cfg.request.clone())
+            }
+            _ => None,
+        };
+        let mut media_request_apply = None;
+        if let Some(current) = media_request_current {
+            let keys = options.clone();
+            media_request_apply = Some(
+                parse_maybe_reading_a_file(keys.contains_key("ca-certificate"), move || {
+                    media_task::media_request_patch(&keys, &current)
+                })
+                .await?,
+            );
+        }
         // Option error semantics: an out-of-domain value for a known
         // HTTP per-task option rejects the whole call (no truncation,
         // no silent fallback to defaults) with `taiji.option.invalid`
@@ -2921,6 +2968,9 @@ impl SessionActor {
                 }
             }
             Some(Job::Media(mj)) => {
+                if let Some(face) = media_request_apply.take() {
+                    *mj.cfg.request = face;
+                }
                 if let Some(dir) = &patch.dir
                     && !self.queue.contains_active(gid)
                 {
@@ -3736,9 +3786,30 @@ pub(super) fn task_option_echo(job: Option<&Job>) -> BTreeMap<String, String> {
             if let Some(out) = &mj.cfg.out {
                 m.insert("out".into(), out.clone());
             }
+            // The request face, in memory only (the HTTP rule for
+            // identity items); the header lines shown are the ones sent.
+            m.extend(media_task::media_request_option_echo(
+                &mj.cfg.request,
+                &mj.cfg.cookies,
+            ));
         }
     }
     m
+}
+
+/// Run an option parse that may read a file: `ca-certificate` is
+/// loaded at parse (a bad path or PEM is rejected up front), so with
+/// that key present the parse runs off the actor's thread.
+async fn parse_maybe_reading_a_file<T: Send + 'static>(
+    reads_file: bool,
+    parse: impl FnOnce() -> Result<T, SessionError> + Send + 'static,
+) -> Result<T, SessionError> {
+    if !reads_file {
+        return parse();
+    }
+    tokio::task::spawn_blocking(parse)
+        .await
+        .map_err(|e| SessionError::failed(format!("option parse: {e}")))?
 }
 
 /// Torrent result-row projection (read back from the download_result

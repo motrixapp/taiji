@@ -33,10 +33,18 @@ impl SessionActor {
                 "taiji.option.invalid: media entries are http(s) URLs",
             ));
         }
+        // The admission digest identifies the task the store keeps, so
+        // it covers the task's own input and neither the host-chosen
+        // gid nor the request keys: those are held in memory only, and
+        // a credential does not belong in a persisted hash. A re-sent
+        // add that differs in them alone is therefore the same request
+        // — its task keeps the face it holds (changeOption edits it).
         let hash = if self.persist.is_some() {
             let identity_options: BTreeMap<_, _> = options
                 .iter()
-                .filter(|(key, _)| key.as_str() != "gid")
+                .filter(|(key, _)| {
+                    key.as_str() != "gid" && !media_task::MEDIA_REQUEST_KEYS.contains(&key.as_str())
+                })
                 .collect();
             let serialized = serde_json::to_vec(&(&url, identity_options, &cookies, position))
                 .map_err(|e| SessionError::failed(e.to_string()))?;
@@ -64,7 +72,20 @@ impl SessionActor {
         let paused = options
             .get("pause")
             .is_some_and(|v| v == "true" || v == "1");
-        let mut cfg = media_task::media_cfg_from_options(&url, &options, &cookies, &self.global)?;
+        // A `ca-certificate` key is read at parse (a bad path or PEM
+        // rejects the add): the parse runs off the actor's thread then.
+        let parsed = if options.contains_key("ca-certificate") {
+            let global = self.global.clone();
+            let (url, options, cookies) = (url.clone(), options.clone(), cookies.clone());
+            tokio::task::spawn_blocking(move || {
+                media_task::media_cfg_from_options(&url, &options, &cookies, &global)
+            })
+            .await
+            .map_err(|e| SessionError::failed(format!("addMedia parse: {e}")))?
+        } else {
+            media_task::media_cfg_from_options(&url, &options, &cookies, &self.global)
+        };
+        let mut cfg = parsed?;
         if let Some(token) = options
             .get("probe-token")
             .map(|s| s.trim())
@@ -167,6 +188,7 @@ impl SessionActor {
                 direct,
                 born: Instant::now(),
             });
+            cfg.bind_egress(self.global.interface);
             if self.global.motrix_startup_hold {
                 self.queue.startup_held.insert(gid, !row.paused);
             }

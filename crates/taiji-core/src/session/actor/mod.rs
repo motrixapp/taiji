@@ -3137,6 +3137,7 @@ mod http_source_rebind;
 pub(super) mod http_task;
 mod lifecycle;
 mod magnet;
+mod magnet_trackers;
 mod media_admission;
 /// `taiji.getMediaPreview`: the play-while-downloading face over the
 /// media task's registry / ledger / staging tree.

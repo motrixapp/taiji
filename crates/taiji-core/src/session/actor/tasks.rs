@@ -670,7 +670,11 @@ impl SessionActor {
                 let task_dht_enabled =
                     self.global.enable_dht && !mj.bt_disable_dht.unwrap_or(false);
                 let dht_lease = None;
-                let tiers = merge_global_trackers(&mj.tiers, &self.global.bt_tracker);
+                let tiers = if mj.options.tracker_revision.is_some() {
+                    mj.tiers.clone()
+                } else {
+                    merge_global_trackers(&mj.tiers, &self.global.bt_tracker)
+                };
                 let (tracker_updates, tracker_receiver) =
                     tokio::sync::watch::channel(tiers.clone());
                 let network = crate::nat::PeerNetworkBinding::new(self.rng.next_u64());
@@ -701,7 +705,15 @@ impl SessionActor {
                         generate_peer_id(self.global.peer_id_prefix.as_bytes(), || rng.byte())
                     },
                     options: MagnetOptions {
-                        task_trackers: Some(mj.tiers.iter().map(|(_, url)| url.clone()).collect()),
+                        // Preserve provenance even if discovery has been edited or restored.
+                        task_trackers: taiji_bt::magnet::parse(&mj.magnet_uri).ok().map(|magnet| {
+                            magnet
+                                .tr
+                                .iter()
+                                .filter(|entry| !entry.is_empty())
+                                .map(|url| String::from_utf8_lossy(url).into_owned())
+                                .collect()
+                        }),
                         ..mj.options.clone()
                     },
                     // Metadata-phase lease faces: LSD lease as above; DHT
@@ -2442,8 +2454,14 @@ impl SessionActor {
                 .enumerate()
                 .map(|(i, t)| (i, String::from_utf8_lossy(t).into_owned()))
                 .collect();
-            let tr_tiers =
-                merge_global_trackers(&tr_tiers, patch.bt_tracker.as_deref().unwrap_or(&[]));
+            let discovery_override = options.get("motrix-discovery-trackers");
+            let tr_tiers = if let Some(raw) = discovery_override {
+                let urls = split_bt_tracker(raw);
+                super::magnet_trackers::validate(&urls)?;
+                urls.into_iter().enumerate().collect()
+            } else {
+                merge_global_trackers(&tr_tiers, patch.bt_tracker.as_deref().unwrap_or(&[]))
+            };
             // Task-final hook set (global + per-task overrides, fixed at
             // add time).
             let hooks = resolve_hook_set(&self.global, &patch);
@@ -2463,6 +2481,11 @@ impl SessionActor {
             };
             let mut metadata_options = MagnetOptions {
                 holepunch: cfg.holepunch,
+                tracker_revision: (discovery_override.is_some()
+                    || options
+                        .get("motrix-isolate-magnet-trackers")
+                        .is_some_and(|v| v == "true"))
+                .then_some(0),
                 ..magnet_options_from_patch(&patch, self.global.bt_peer_connection_type)
             };
             if cfg.selection_pending {

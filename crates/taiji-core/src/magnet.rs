@@ -104,7 +104,9 @@ pub struct MagnetOptions {
     pub holepunch: bool,
     /// A verified cached info dictionary can establish privacy before discovery.
     pub known_private: bool,
-    /// Request-owned trackers, excluding session-wide supplements.
+    /// Some marks an authoritative discovery policy, including an intentional empty set.
+    pub tracker_revision: Option<u32>,
+    /// Only original tr entries may enter private or durable metadata.
     pub task_trackers: Option<Vec<String>>,
 }
 
@@ -119,6 +121,7 @@ impl Default for MagnetOptions {
             bt_peer_connection_type: taiji_bt::utp::PeerConnectionType::default(),
             holepunch: true,
             known_private: false,
+            tracker_revision: None,
             task_trackers: None,
         }
     }
@@ -624,10 +627,16 @@ struct MetaFace {
 /// sentinel follows libtorrent's bytes_left() fallback and avoids seed filtering.
 /// This view is tracker-only; it does not fabricate task progress or file size.
 struct MetaSwarmView {
+    resolution: Option<Arc<MagnetResolution>>,
     peers: Arc<AtomicUsize>,
 }
 
 impl taiji_bt::tracker::actor::SwarmView for MetaSwarmView {
+    fn tracker_result(&self, url: &str, returned: Option<usize>) {
+        if let Some(resolution) = &self.resolution {
+            resolution.tracker_result(url, returned);
+        }
+    }
     fn total_length(&self) -> u64 {
         16 * 1024
     }
@@ -893,6 +902,9 @@ async fn run(
         // disabled every discovery source; DHT magnets remain pending until
         // peers supply metadata or the caller cancels them.
         transit(&mut state, TorrentState::Error, cfg.gid);
+        if let Some(resolution) = &resolution {
+            resolution.no_sources();
+        }
         return MagnetEnd::Failed(
             "magnet carries no tr tracker list and no enabled peer discovery source".into(),
         );
@@ -941,7 +953,11 @@ async fn run(
     if metainfo.is_none() {
         if let Some(cached) = cached_metadata {
             let cache_origin = cached.origin;
-            let trackers = trs.clone();
+            let trackers = cfg
+                .options
+                .task_trackers
+                .clone()
+                .unwrap_or_else(|| trs.clone());
             let private_trackers = cfg.options.task_trackers.clone().unwrap_or_else(|| {
                 magnet
                     .tr
@@ -1025,6 +1041,9 @@ async fn run(
         && magnet.metadata_sources.is_empty()
         && cfg.web.as_ref().is_none_or(|web| web.templates.is_empty())
     {
+        if let Some(resolution) = &resolution {
+            resolution.no_sources();
+        }
         return MagnetEnd::Failed("no verified cached metadata or enabled discovery source".into());
     }
 
@@ -1065,7 +1084,12 @@ async fn run(
         (None, None) => unreachable!("phase or saved metadata must exist"),
     };
 
-    if let Some(updates) = &cfg.tracker_updates {
+    // Discovery-only URLs never become the metainfo's original announce
+    // list, including when a live edit races the last metadata block.
+    if let Some(original) = &cfg.options.task_trackers {
+        trs.clone_from(original);
+        tiers = trs.iter().cloned().enumerate().collect();
+    } else if let Some(updates) = &cfg.tracker_updates {
         tiers = updates.borrow().clone();
         trs = tiers.iter().map(|(_, url)| url.clone()).collect();
     }
@@ -1243,6 +1267,7 @@ async fn discover_and_fetch(
                 scrape_hashes: faces.iter().map(|f| f.info_hash).collect(),
             },
             Arc::new(MetaSwarmView {
+                resolution: resolution.clone(),
                 peers: swarm_peers.clone(),
             }),
             face_ev_tx,
@@ -1642,6 +1667,7 @@ async fn discover_and_fetch(
                 if ev.is_none() { dht_events = None; continue; }
                 let Some(DhtEvent::PeersFound { info_hash, peers, .. }) = ev else { continue };
                 let Some(face_i) = face_by_hash(&info_hash) else { continue };
+                if let Some(resolution) = &resolution { resolution.dht_candidates(peers.len()); }
                 for addr in peers {
                     queue_metadata_peer(&mut pending_peers, face_i, addr, "dht");
                 }

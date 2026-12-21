@@ -369,6 +369,7 @@ const PROMISED_TAIJI_EXTENSION_METHODS: &[&str] = &[
     "taiji.prepareBitTorrent",
     "taiji.notifyNetworkChange",
     "taiji.getMagnetResolution",
+    "taiji.setMagnetTrackers",
     "taiji.getTorrentManifest",
     "taiji.getTorrentMetadata",
     "taiji.confirmTorrentSelection",
@@ -953,6 +954,7 @@ async fn unauthenticated_write_is_refused_while_read_only_passes() {
         "taiji.renameFile",
         // Tracker editing: write face, goes through the gate (like
         // setDiskTier).
+        "taiji.setMagnetTrackers",
         "taiji.addTracker",
         "taiji.removeTracker",
         // Per-task cookies: write face, goes through the gate (like
@@ -988,6 +990,7 @@ async fn unauthenticated_write_is_refused_while_read_only_passes() {
         "taiji.renameFile",
         // Tracker editing: write face, goes through the gate (like
         // setDiskTier).
+        "taiji.setMagnetTrackers",
         "taiji.addTracker",
         "taiji.removeTracker",
         // Per-task cookies: write face, goes through the gate (like
@@ -5310,4 +5313,35 @@ fn native_v2_status_keeps_full_identity_before_key_filtering() {
         super::view::native_status_entry_json(&view)["infoHash"],
         "09".repeat(20)
     );
+}
+
+#[tokio::test]
+async fn magnet_tracker_compare_and_swap_is_ordered_and_guarded() {
+    let st = state(Some("t"));
+    let added=call_auth(&st,"addUri",vec![json!(["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&tr=http%3A%2F%2F127.0.0.1%3A1%2Foriginal"]),json!({"pause":"true"})]).await;
+    let gid = ok_str(&added);
+    let snapshot = call_auth(&st, "taiji.getMagnetResolution", vec![json!(gid)]).await;
+    let attempt = snapshot.payload["attemptId"].clone();
+    assert_eq!(snapshot.payload["trackerRevision"], 0);
+    let set = |rev, list: Value| {
+        call_auth(
+            &st,
+            "taiji.setMagnetTrackers",
+            vec![json!(gid), attempt.clone(), json!(rev), list],
+        )
+    };
+    let urls = json!(["http://127.0.0.1:2/a", "udp://127.0.0.1:3/b"]);
+    assert_eq!(set(0, urls.clone()).await.code, 0);
+    assert_eq!(set(0, urls).await.code, 0);
+    assert_ne!(set(0, json!([])).await.code, 0);
+    assert_ne!(set(1, json!(["http://127.0.0.1:4", null])).await.code, 0);
+    let actual = call_auth(&st, "tellStatus", vec![json!(gid)]).await;
+    assert_eq!(
+        actual.payload["bittorrent"]["announceList"],
+        json!([["http://127.0.0.1:2/a"], ["udp://127.0.0.1:3/b"]])
+    );
+    assert_eq!(set(1, json!([])).await.code, 0);
+    let snapshot = call_auth(&st, "taiji.getMagnetResolution", vec![json!(gid)]).await;
+    assert_eq!(snapshot.payload["trackerRevision"], 2);
+    assert_eq!(snapshot.payload["attemptId"], attempt);
 }

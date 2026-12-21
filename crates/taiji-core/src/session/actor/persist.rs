@@ -253,7 +253,7 @@ impl SessionActor {
                 seed_time_min: mj.seed.seed_time.as_secs_f64() / 60.0,
                 max_download_limit: mj.max_download_limit,
                 max_upload_limit: mj.max_upload_limit,
-                tiers: Vec::new(),
+                tiers: mj.tiers.clone(),
                 magnet_uri: Some(mj.magnet_uri.clone()),
                 torrent_url: None,
                 // BEP16 switch mirrors the task; the selection merge has

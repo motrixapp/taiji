@@ -112,6 +112,8 @@ pub trait SwarmView: Send + Sync {
     fn all_download_finished(&self) -> bool;
     /// Fewer peers than the min-peers target (true -> numwant=50).
     fn less_than_min_peers(&self) -> bool;
+    /// Optional, synchronous metadata diagnostics. None means an announce failure.
+    fn tracker_result(&self, _url: &str, _returned: Option<usize>) {}
 }
 
 /// Actor commands (TrackerCommand mpsc(16) + oneshot replies).
@@ -1469,6 +1471,9 @@ impl TrackerActor {
         // count proceed as usual, only the event surface is suppressed
         // (the log was already emitted by the debug! above).
         if !silent {
+            if !self.halt {
+                self.view.tracker_result(&url, None);
+            }
             let _ = self
                 .event_tx
                 .try_send(TrackerActorEvent::AnnounceFailed { url, reason });
@@ -1649,6 +1654,10 @@ impl TrackerActor {
             interval,
             min_interval,
         });
+        if !self.halt {
+            self.view
+                .tracker_result(&url, Some(resp.peers.len() + resp.peers6.len()));
+        }
         if !resp.peers.is_empty() || !resp.peers6.is_empty() {
             let _ = self.event_tx.try_send(TrackerActorEvent::Peers {
                 info_hash: self.cfg.info_hash,
@@ -1678,6 +1687,12 @@ impl TrackerActor {
                 interval: v,
                 min_interval: v,
             });
+        }
+        if !self.halt {
+            self.view.tracker_result(
+                &self.slots[i].url,
+                Some(reply.peers.len() + reply.peers6.len()),
+            );
         }
         if !reply.peers.is_empty() || !reply.peers6.is_empty() {
             // Peers land in the event fields by carrier family (a v4
@@ -2161,7 +2176,26 @@ impl TrackerActor {
                 self.private_active = None;
                 let (t, s) = build_tables(&self.cfg.tiers, &mut self.token_seq);
                 self.tiers = t;
-                self.slots = s;
+                let mut next = s;
+                // Editing a magnet must not reset the retry/min-interval clock
+                // of every retained URL. A cancelled in-flight slot is retried.
+                if self.budget.is_some() {
+                    let old: std::collections::HashMap<_, _> = self
+                        .slots
+                        .iter()
+                        .map(|s| ((s.url.as_str(), s.udp_family), s))
+                        .collect();
+                    for slot in &mut next {
+                        if let Some(prev) = old.get(&(slot.url.as_str(), slot.udp_family)) {
+                            slot.next_due = prev.next_due;
+                            slot.fails = prev.fails;
+                            slot.interval = prev.interval;
+                            slot.min_interval = prev.min_interval;
+                            slot.tracker_id.clone_from(&prev.tracker_id);
+                        }
+                    }
+                }
+                self.slots = next;
                 let _ = reply.send(Ok(()));
             }
             TrackerCommand::Stop { reply } => {

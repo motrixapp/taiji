@@ -36,6 +36,8 @@ pub(crate) struct PersistedMagnetFlags {
     pub follow: bool,
     pub pause_after: bool,
     pub load_saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracker_revision: Option<u32>,
 }
 impl Default for PersistedMagnetFlags {
     fn default() -> Self {
@@ -45,6 +47,7 @@ impl Default for PersistedMagnetFlags {
             follow: true,
             pause_after: false,
             load_saved: false,
+            tracker_revision: None,
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<&crate::magnet::MagnetOptions> for PersistedMagnetFlags {
             follow: options.follow_torrent,
             pause_after: options.pause_metadata,
             load_saved: options.bt_load_saved_metadata,
+            tracker_revision: options.tracker_revision,
         }
     }
 }
@@ -74,6 +78,7 @@ impl PersistedMagnetFlags {
             bt_peer_connection_type: connection,
             holepunch,
             known_private: false,
+            tracker_revision: self.tracker_revision,
             task_trackers: None,
         }
     }

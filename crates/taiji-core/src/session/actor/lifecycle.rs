@@ -450,7 +450,18 @@ impl SessionActor {
                             },
                             btih: row.v1_infohash.clone().and_then(|b| b.try_into().ok()),
                             btmh: row.v2_infohash.clone().and_then(|b| b.try_into().ok()),
-                            tiers: tr_tiers,
+                            // An empty table from pre-policy builds can mean "not persisted".
+                            // Once a revision exists an empty table is a deliberate exclusion.
+                            tiers: if cfg
+                                .magnet_flags
+                                .as_ref()
+                                .is_some_and(|flags| flags.tracker_revision.is_some())
+                                || !cfg.tiers.is_empty()
+                            {
+                                cfg.tiers.clone()
+                            } else {
+                                tr_tiers
+                            },
                             // BEP53 selection face restored from
                             // config_json (the select-file option value
                             // or the so= projection — back-filled at

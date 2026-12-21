@@ -2818,6 +2818,7 @@ mod tests {
             "taiji_rpc_requests_total{method=\"taiji.prepareBitTorrent\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.notifyNetworkChange\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.getMagnetResolution\"} 0",
+            "taiji_rpc_requests_total{method=\"taiji.setMagnetTrackers\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.getTorrentManifest\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.getTorrentMetadata\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.confirmTorrentSelection\"} 0",

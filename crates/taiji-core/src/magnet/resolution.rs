@@ -36,6 +36,13 @@ pub enum ResolutionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolutionSnapshot {
     pub state: ResolutionState,
+    pub tracker_revision: Option<u32>,
+    pub no_sources: bool,
+    pub active_peers: usize,
+    pub dht_candidates: usize,
+    pub trackers_ok: usize,
+    pub trackers_failed: usize,
+    pub trackers_empty: usize,
     pub attempt_id: u64,
     pub revision: u64,
     pub elapsed_ms: u64,
@@ -47,6 +54,10 @@ pub struct ResolutionSnapshot {
 
 #[derive(Default)]
 struct State {
+    no_sources: bool,
+    dht_candidates: usize,
+    // One bounded, salted endpoint key per observed URL. No passkeys or IPs.
+    tracker_results: BTreeMap<u64, Option<usize>>,
     claimed: bool,
     revision: u64,
     milestones: BTreeMap<ResolutionMilestone, u64>,
@@ -58,6 +69,7 @@ pub struct MagnetResolution {
     start: Instant,
     attempt_id: u64,
     state: Mutex<State>,
+    active: std::sync::atomic::AtomicUsize,
 }
 
 impl MagnetResolution {
@@ -66,6 +78,7 @@ impl MagnetResolution {
             start,
             attempt_id: rand::random(),
             state: Mutex::new(State::default()),
+            active: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     pub fn mark(&self, milestone: ResolutionMilestone) {
@@ -82,6 +95,41 @@ impl MagnetResolution {
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
         );
+        state.revision += 1;
+    }
+    pub(super) fn connected(&self) -> ActivePeer<'_> {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ActivePeer(self)
+    }
+    pub(super) fn dht_candidates(&self, count: usize) {
+        let mut state = crate::lock(&self.state);
+        state.dht_candidates = state.dht_candidates.saturating_add(count);
+        state.revision += 1;
+    }
+    fn key(&self, url: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (self.attempt_id, url).hash(&mut hash);
+        hash.finish()
+    }
+    pub(super) fn tracker_result(&self, url: &str, returned: Option<usize>) {
+        let mut state = crate::lock(&self.state);
+        let key = self.key(url);
+        if state.tracker_results.len() < 256 || state.tracker_results.contains_key(&key) {
+            state.tracker_results.insert(key, returned);
+            state.revision += 1;
+        }
+    }
+    pub(crate) fn tracker_ok(&self, url: &str) -> Option<bool> {
+        crate::lock(&self.state)
+            .tracker_results
+            .get(&self.key(url))
+            .map(Option::is_some)
+    }
+    pub(super) fn no_sources(&self) {
+        let mut state = crate::lock(&self.state);
+        state.no_sources = true;
         state.revision += 1;
     }
     pub fn cache_hit(&self, origin: CacheOrigin) {
@@ -105,6 +153,21 @@ impl MagnetResolution {
     pub fn snapshot(&self) -> ResolutionSnapshot {
         let state = crate::lock(&self.state);
         ResolutionSnapshot {
+            tracker_revision: None,
+            no_sources: state.no_sources,
+            active_peers: self.active.load(std::sync::atomic::Ordering::Relaxed),
+            dht_candidates: state.dht_candidates,
+            trackers_ok: state.tracker_results.values().flatten().count(),
+            trackers_failed: state
+                .tracker_results
+                .values()
+                .filter(|r| r.is_none())
+                .count(),
+            trackers_empty: state
+                .tracker_results
+                .values()
+                .filter(|r| **r == Some(0))
+                .count(),
             state: if state
                 .milestones
                 .contains_key(&ResolutionMilestone::MetadataReady)
@@ -125,6 +188,16 @@ impl MagnetResolution {
             info_validated_us: state.info_validated_us,
             cache: state.cache,
         }
+    }
+}
+
+pub(super) struct ActivePeer<'a>(&'a MagnetResolution);
+
+impl Drop for ActivePeer<'_> {
+    fn drop(&mut self) {
+        self.0
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

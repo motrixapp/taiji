@@ -289,6 +289,13 @@ pub enum SessionCommand {
     GetMagnetResolution {
         gid: String,
     },
+    /// Replace only the discovery table of this unresolved magnet attempt.
+    SetMagnetTrackers {
+        gid: String,
+        attempt: u64,
+        revision: u32,
+        urls: Vec<String>,
+    },
     GetTorrentMetadata {
         gid: String,
     },
@@ -854,6 +861,7 @@ mod tests {
         ("taiji.prepareBitTorrent", false),
         ("taiji.notifyNetworkChange", false),
         ("taiji.getMagnetResolution", true),
+        ("taiji.setMagnetTrackers", false),
         ("taiji.getTorrentManifest", true),
         ("taiji.getTorrentMetadata", true),
         ("taiji.confirmTorrentSelection", false),

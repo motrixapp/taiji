@@ -101,6 +101,7 @@ pub const RPC_METHODS: &[&str] = &[
     "taiji.prepareBitTorrent",
     "taiji.notifyNetworkChange",
     "taiji.getMagnetResolution",
+    "taiji.setMagnetTrackers",
     "taiji.getTorrentManifest",
     "taiji.getTorrentMetadata",
     "taiji.confirmTorrentSelection",
@@ -503,6 +504,11 @@ pub const RPC_METHOD_INFO: &[RpcMethodDescriptor] = &[
     RpcMethodDescriptor {
         name: "taiji.getMagnetResolution",
         read_only: true,
+        kind: RpcMethodKind::Control,
+    },
+    RpcMethodDescriptor {
+        name: "taiji.setMagnetTrackers",
+        read_only: false,
         kind: RpcMethodKind::Control,
     },
     RpcMethodDescriptor {

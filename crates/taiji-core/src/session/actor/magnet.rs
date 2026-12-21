@@ -43,6 +43,7 @@ pub(super) fn magnet_options_from_patch(
     MagnetOptions {
         holepunch: true,
         known_private: false,
+        tracker_revision: None,
         task_trackers: None,
         bt_save_metadata: patch.bt_save_metadata.unwrap_or(false),
         bt_metadata_only: patch.bt_metadata_only.unwrap_or(false),

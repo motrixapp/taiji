@@ -877,6 +877,7 @@ fn get_option_echo_keys_are_fully_declared() {
         dest: PathBuf::from("/m"),
         options: crate::magnet::MagnetOptions {
             known_private: false,
+            tracker_revision: None,
             task_trackers: None,
             holepunch: true,
             bt_save_metadata: true,

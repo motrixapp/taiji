@@ -701,6 +701,19 @@ pub(crate) async fn execute_session_method(
             "taiji.prepareBitTorrent" => Ok(SessionCommand::PrepareBitTorrent),
             "taiji.notifyNetworkChange" => Ok(SessionCommand::NotifyNetworkChange),
             "taiji.getMagnetResolution" => Ok(SessionCommand::GetMagnetResolution { gid: gid_param(&params, 0)? }),
+            "taiji.setMagnetTrackers" => {
+                let gid = gid_param(&params, 0)?;
+                let attempt = required(&params, 1)?.as_str()
+                    .filter(|v| v.len() == 16 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|v| u64::from_str_radix(v, 16).ok())
+                    .ok_or_else(|| param_error(1, false))?;
+                let revision = uint_value(required(&params, 2)?, 2, u64::from(u32::MAX))? as u32;
+                let urls = required(&params, 3)?.as_array()
+                    .filter(|entries| entries.len() <= 256)
+                    .and_then(|entries| entries.iter().map(|v| v.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| param_error(3, false))?;
+                Ok(SessionCommand::SetMagnetTrackers { gid, attempt, revision, urls })
+            }
             "taiji.getTorrentMetadata" | "taiji.getTorrentManifest" => Ok(SessionCommand::GetTorrentMetadata { gid: gid_param(&params, 0)? }),
             "taiji.confirmTorrentSelection" => Ok(SessionCommand::ConfirmTorrentSelection { gid: gid_param(&params, 0)?, options: opt_options(&params, 1)? }),
             "taiji.getTorrentResult" => Ok(SessionCommand::GetTorrentResult { gid: gid_param(&params, 0)? }),

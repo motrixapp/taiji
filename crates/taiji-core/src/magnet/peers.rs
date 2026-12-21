@@ -377,6 +377,10 @@ async fn peer_session(
             inbound,
         });
     }
+    let _active_peer = signals
+        .as_ref()
+        .and_then(|s| s.resolution.as_ref())
+        .map(|r| r.connected());
     if let Some(signals) = &signals {
         if let Some(resolution) = &signals.resolution {
             resolution.mark(super::ResolutionMilestone::FirstHandshake);

@@ -165,7 +165,11 @@ impl SessionActor {
             // the upgraded torrent job rebuilds its tiers from the
             // metainfo, so a private upgrade never carries the global
             // supplement).
-            for task in self.running.values_mut() {
+            for (gid, task) in &mut self.running {
+                if matches!(self.jobs.get(gid), Some(Job::Magnet(mj)) if mj.options.tracker_revision.is_some())
+                {
+                    continue;
+                }
                 if let TaskBackend::Metadata {
                     tracker_updates: Some(updates),
                 } = &task.backend
@@ -321,6 +325,17 @@ impl SessionActor {
                 taiji_io::dns::SharedDns::shared_default().network_changed();
                 let _ = reply.send(Ok(CommandReply::Accepted));
             }
+            C::SetMagnetTrackers {
+                gid,
+                attempt,
+                revision,
+                urls,
+            } => {
+                let _ = reply.send(
+                    self.replace_magnet_trackers(&gid, attempt, revision, urls)
+                        .await,
+                );
+            }
             C::GetMagnetResolution { gid } => {
                 let result = self.resolve_gid(&gid).and_then(|gid| {
                     self.magnet_services
@@ -340,6 +355,17 @@ impl SessionActor {
                                     }
                                     _ => snapshot.state,
                                 };
+                            }
+                            if let Some(Job::Magnet(job)) = self.jobs.get(&gid)
+                                && !job.upgraded
+                                && !matches!(
+                                    snapshot.state,
+                                    crate::magnet::ResolutionState::Ready
+                                        | crate::magnet::ResolutionState::Failed
+                                )
+                            {
+                                snapshot.tracker_revision =
+                                    Some(job.options.tracker_revision.unwrap_or(0));
                             }
                             CommandReply::MagnetResolution(snapshot)
                         })
@@ -2137,6 +2163,30 @@ impl SessionActor {
                 .unwrap_or_default();
             return Ok(CommandReply::Servers(views));
         }
+        if let Some(task) = self.running.get(&gid)
+            && let TaskBackend::Metadata {
+                tracker_updates: Some(_),
+            } = &task.backend
+            && let Some(resolution) = self.magnet_services.resolution(gid)
+        {
+            let views = task
+                .tiers
+                .iter()
+                .map(|(tier, url)| ServerEntryView {
+                    url: url.clone(),
+                    tier: i64::try_from(*tier).unwrap_or(i64::MAX),
+                    status: match resolution.tracker_ok(url) {
+                        Some(true) => ServerStatus::Working,
+                        Some(false) => ServerStatus::Error,
+                        None => ServerStatus::Waiting,
+                    },
+                    seeds: None,
+                    leechers: None,
+                    download_speed: 0,
+                })
+                .collect();
+            return Ok(CommandReply::Servers(views));
+        }
         let rows = match self
             .running
             .get(&gid)
@@ -2755,6 +2805,16 @@ impl SessionActor {
                     (next_sched != crate::engine::SchedulerPolicy::default()).then_some(next_sched);
                 let mut next_mopts = mj.options.clone();
                 apply_magnet_patch(&mut next_mopts, &patch);
+                if let Some(urls) = &patch.bt_tracker {
+                    cand_cfg.tiers = urls.iter().cloned().enumerate().collect();
+                    next_mopts.tracker_revision = Some(
+                        mj.options
+                            .tracker_revision
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .ok_or_else(|| SessionError::failed("tracker revision exhausted"))?,
+                    );
+                }
                 cand_cfg.magnet_flags = Some(crate::session::persist::PersistedMagnetFlags::from(
                     &next_mopts,
                 ));
@@ -2879,7 +2939,11 @@ impl SessionActor {
             Some(Job::Magnet(mj)) => {
                 if let Some(trackers) = &patch.bt_tracker {
                     mj.tiers = trackers.iter().cloned().enumerate().collect();
-                    let tiers = merge_global_trackers(&mj.tiers, &self.global.bt_tracker);
+                    // A live replacement is an exact task list, even if the session
+                    // has imported other trackers. The same rule applies on restore.
+                    mj.options.tracker_revision =
+                        Some(mj.options.tracker_revision.unwrap_or(0) + 1);
+                    let tiers = mj.tiers.clone();
                     if let Some(task) = self.running.get_mut(&gid) {
                         if let TaskBackend::Metadata {
                             tracker_updates: Some(updates),

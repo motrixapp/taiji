@@ -79,8 +79,8 @@ Naming-surface rules (one surface at a time, `--rpc-aria2-compat`, dispatch.rs:1
 | `taiji.addUriWithCookies` | (uris: string[], cookies[], options?, position?) | Motrix aria2 fork 有同名 `aria2.*` 方法;taiji 不做 compat 投影,`aria2.addUriWithCookies` 恒 "No such method"(taiji-domain methods.rs:113-121) | 写;http/https 方案门由 actor 防线背书(methods.rs:565-587) |
 | `taiji.setTaskCookies` | (gid, cookies[]) | 同上(fork 有 `aria2.setTaskCookies`) | 写(methods.rs:588-595) |
 | `taiji.createTorrent` | (files: string[]≥1, outputDir, options?: {pieceLength, format: v1\|v2\|hybrid, private, comment, announce, creationDate}) | taiji 扩展(aria2 无) | 写;绕过 SessionActor 直调 `taiji_core::create`(spawn_blocking + 600s 上限)(methods.rs:47-204) |
-| `taiji.addMedia` | (url: string, options?, position?) | taiji 扩展 | 写;options 携 dir/out/selector/subtitles/template/no-meta/media-* 族/probe-token/cookies(methods.rs:979-1013) |
-| `taiji.probeMedia` | (url) | taiji 扩展 | 写(动作面:外发请求+快照缓存,无 secret 同样 fail-closed)(methods.rs:1014-1025) |
+| `taiji.addMedia` | (url: string, options?, position?) | taiji 扩展 | 写;options 携 dir/out/selector/subtitles/template/no-meta/media-* 族/probe-token/cookies,以及 HTTP 任务面的请求键 header/user-agent/referer/http-user/http-passwd/all-proxy/https-proxy/check-certificate/ca-certificate/timeout/connect-timeout/max-tries/retry-wait(作用于任务的每个请求;见 §G)(methods.rs:1052-1087) |
+| `taiji.probeMedia` | (url, options?) | taiji 扩展 | 写(动作面:外发请求+快照缓存,无 secret 同样 fail-closed);options 仅接受上述请求键中除 max-tries/retry-wait 外的 11 个(探测单次尝试,重试键 = unknown media option),其他键同(methods.rs:1088-1105) |
 | `taiji.getMediaFormats` | (gid) | taiji 扩展 | 只读 |
 | `taiji.stopRecording` | (gid) | taiji 扩展 | 写;LIVE 执行语义声明落在 0.4(methods.rs:1029-1031) |
 | `taiji.clearMediaArchive` | () | taiji 扩展 | 写;全表破坏性清空,CLI 对应 `--media-archive-clear`(methods.rs:1032-1037) |
@@ -221,7 +221,7 @@ Note: aria2's 19/15/16 (NAME_RESOLVE/FILE_OPEN/FILE_CREATE) have no production-r
 | setFilePriority 缺 index(methods.rs:922-924) | `The parameter at 1 has invalid value: entry {n} misses index.` | 无对应 | |
 | setFilePriority 优先域(methods.rs:941-944) | `The parameter at 1 has invalid value: entry {n} priority must be an integer in -1..=7.` | 无对应 | |
 | unknown disk tier(methods.rs:970-974) | `unknown disk tier: {name} (expected one of […])` | 无对应 | taiji 扩展选项 |
-| addMedia/probeMedia URL 缺失(methods.rs:993,1022) | `URL is not provided.` | 对齐(文本同形) | |
+| addMedia/probeMedia URL 缺失(methods.rs:1066,1100) | `URL is not provided.` | 对齐(文本同形) | |
 | metalink auto-discover 值域(metalink.rs:367-372) | `taiji.option.invalid: --metalink-enable-auto-discover {v:?} (want true\|false)` | 无对应 | 注意:字符串码与 28 行同名,但此构造点 JSON error.code=1(非 errorCode 数字面) |
 | metalink base64 无效(metalink.rs:450-455) | `metalink data is not valid base64.` | 对齐(DECODE_FAILURE) | |
 | metalink join 失败(metalink.rs:456-461) | `metalink parse join failed: {e}` | 无对应 | spawn_blocking join 防御面 |
@@ -463,7 +463,9 @@ Method face (not counted in the entry totals):
 | ftp-reuse-connection | bool;默认 true | 同名 | |
 | ftp-pasv-address-check | peer\|strict\|off;默认 peer | taiji 扩展 | PASV/EPSV 地址裁决 |
 
-**G. `taiji.addMedia` option key set (`MEDIA_OPTION_KEYS` media_task.rs:47-68; unknown key = explicit `taiji.option.invalid` rejection) — task**
+**G. `taiji.addMedia` option key set (`MEDIA_OPTION_KEYS` media_task.rs:51-88; unknown key = explicit `taiji.option.invalid` rejection) — task**
+
+后 13 行是 HTTP 任务面的请求键(`MEDIA_REQUEST_KEYS`):同名、同值域,由 HTTP 选项表的解析器解析,作用于任务的每个请求(manifest/播放列表/init/分段/密钥;重试键只约束 init/分段/密钥请求);只按任务生效,只驻内存、不写入会话存储(与 HTTP 面对凭据/代理的规则一致),`changeOption` 在活动/等待/暂停的媒体任务上按 HTTP 合并规则修改,重启后恢复的任务从默认请求面开始,直链转 HTTP 任务时带过去。`taiji.probeMedia` 的 options 接受这 13 个键中除 `max-tries`/`retry-wait` 外的 11 个。
 
 | Name | Shape | aria2 counterpart | Notes |
 |---|---|---|---|
@@ -487,6 +489,18 @@ Method face (not counted in the entry totals):
 | media-muxer | auto\|… | taiji 扩展 | 仅本面 |
 | media-output-format | 默认 mp4 | taiji 扩展 | 仅本面 |
 | probe-token | 字符串 | taiji 扩展 | 探测令牌(仅本面) |
+| header | `Name: value` 行,`\n` 连接 | 同名(addUri) | 任务带结构化 Cookie 时不发送手写 `Cookie:` 行(使用点裁决:添加时给的集合与之后 setTaskCookies 设的集合同样生效) |
+| user-agent | 字符串 | 同名 | |
+| referer | 字符串 | 同名 | 与 header 里的 `Referer:` 行并存时发两个值 |
+| http-user / http-passwd | 字符串 | 同名 | Basic 预置 + Digest 挑战 |
+| all-proxy | http/https 代理 URL | 同名 | socks 拒绝;任务的每个请求都走代理,代理失败不回退直连 |
+| https-proxy | http/https 代理 URL | 同名 | https 专用槽,优先于 all-proxy |
+| check-certificate | bool;默认 true | 同名 | |
+| ca-certificate | PEM 路径 | 同名 | 替换平台信任根 |
+| timeout | 秒;≥1 | 同名 | 默认 60 |
+| connect-timeout | 秒;≥1 | 同名 | 默认 60 |
+| max-tries | 次数;默认 5;0=不限 | 同名 | 分段/init 段/密钥请求的重试预算;manifest 与播放列表不重试 |
+| retry-wait | 秒 | 同名(默认不同) | 媒体默认 250ms 定长间隔;显式值整体替换 |
 
 **H. addMetalink seam-accepted keys (`METALINK_ACCEPTED_SEAM_OPTION_NAMES` options.rs:2745-2755; taiji-rpc/metalink.rs:58-72) — task (addMetalink)**
 

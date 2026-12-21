@@ -312,3 +312,89 @@ tellStatus 轮询语义），会话数据库与任务行和 RPC 面完全同构 
 优先。文件选择、padding 排除和校验约束仍然生效。如果节点没有可下载的头尾
 分块，其他分块仍可继续。该功能不会创建播放位置。磁链确认在放行内容下载前，
 把此参数与输出路径、文件选择一起持久化；以不同参数重放确认会被拒绝。
+
+## 媒体任务请求选项（`taiji.addMedia`、`taiji.probeMedia`）
+
+一个媒体任务会发出多种请求 —— manifest、每条轨的播放列表、init 段、媒体分段和解密密钥 ——
+校验请求方身份的源站（Referer 规则、令牌头、HTTP 认证）必须在每一种请求上都看到同一身份。
+`addMedia` 接受 HTTP 任务面的请求键，键名与值域同 `addUri`：
+[header, user-agent, referer, http-user, http-passwd, all-proxy, https-proxy, check-certificate, ca-certificate, timeout, connect-timeout, max-tries, retry-wait]
+
+- `header`：每行一个 `Name: value`，各行以 `\n` 连接（`addUri` 的形式）。任务带有结构化
+  Cookie 时不发送手写的 `Cookie:` 行 —— 结构化集合为准，即 `addUriWithCookies` 的规则 ——
+  无论该集合是随添加给出，还是之后由 `setTaskCookies` 设置。
+- `user-agent`、`referer`：随任务的每个请求发送。`referer` 键与 `header` 里的 `Referer:` 行
+  同时出现会发出两个值；CLI 拒绝这种组合，RPC 面不拒绝（`addUri` 的规则）。
+- `http-user` / `http-passwd`：Basic 凭据，预先发送；同一对凭据也用于应答 Digest 挑战。
+- `all-proxy`、`https-proxy`：`http://` 或 `https://` 代理 URL（`socks` 协议被拒绝）；凭据放在
+  URL 的 userinfo 里。`https-proxy` 对 https 目标优先于 `all-proxy`。任务的每个请求都经过
+  代理。代理失败则任务失败：引擎不会改为直连重发同一请求。私网地址判断
+  （`media-allow-private-key-url`）仍在引擎一侧执行；连接本身由代理建立。
+- `check-certificate`（默认 `true`）与 `ca-certificate`（替换平台信任根的 PEM 文件）作用于
+  任务的每个 https 请求。
+- `timeout`、`connect-timeout`：整秒，最小为 1；对任务的每个请求沿用 HTTP 任务的默认值（60）。
+- `max-tries`（默认 5，`0` = 不限）与 `retry-wait`（整秒）是单个分段、init 段或密钥请求的
+  重试预算：请求失败后重试直到预算用尽，默认间隔四分之一秒（显式的 `retry-wait` 替换该
+  间隔）。manifest 与各轨播放列表各只取一次；重试键不覆盖它们。
+
+这些键只按任务生效：同名会话全局选项不会被媒体任务继承。对处于等待、暂停、活动或合成中的
+媒体任务，`changeOption` 可以修改它们 —— 出现的键替换其对应成员（`header` 键替换整个
+头部集合），未出现的键保持原值，空白值视为未出现，即 `addUri` 的规则；运行中的任务以新值
+重启，等待或暂停的任务在下一次启动时采用。这些值只保存在内存中，正如 HTTP 任务面对其凭据
+和代理的做法：没有一个会写入会话存储，也不进入 `addMedia` 自带 `gid` 时用来识别重复调用的
+摘要 —— 仅请求键不同的重发调用是同一请求，返回同一 GID。任务在会话期间，`getOption` 列出
+与默认值不同的键。因此重启后恢复的任务从默认请求面开始：续传此类任务前，宿主先通过
+`changeOption` 再次给出这些键。（处于结果状态的任务不接受 `changeOption`。）直链（普通
+媒体文件）转换为 HTTP 任务时沿用同一 GID 并保留请求面。
+`taiji.probeMedia(url, options?)` 接受除重试键之外的请求键：
+[header, user-agent, referer, http-user, http-passwd, all-proxy, https-proxy, check-certificate, ca-certificate, timeout, connect-timeout]
+—— 探测只发一个请求、只尝试一次，两个重试键对它没有作用。其他键一律
+`taiji.option.invalid`（unknown media option）。`addMedia` 仍然拒绝 HTTP 调度键
+（`split`、`max-connection-per-server`、`min-split-size`、`http-*` 族；分段并发用
+`media-segment-concurrency`），错误信息点名该键。`taiji media download` 提供同名旗标
+（`--header`、`--user-agent`、`--referer`、`--http-user`、`--http-passwd`、
+`--all-proxy`/`--http-proxy`、`--https-proxy` 及各自的凭据旗标、`--check-certificate`、
+`--ca-certificate`、`--timeout`、`--connect-timeout`、`--max-tries`、`--retry-wait`）。
+
+## 下载中的媒体预览（`taiji.getMediaPreview`）
+
+`taiji.getMediaPreview(gid)` 返回一个 HLS 任务在下载过程中已可播放的部分。
+只读：没有 secret 也可以调用。每个 HLS 轨都按播放列表顺序追加到同一个
+归档文件，落盘部分因此始终是节目的连续前缀；引擎据此写出一份指向已落盘
+字节的 HLS 播放列表（以 `EXT-X-BYTERANGE` 寻址归档，加上 init 段），播放器
+直接在本地打开该路径。这里不涉及 HTTP 服务：宿主保留任务的暂存目录，并让
+播放器能访问它。
+
+| 键 | 含义 |
+|---|---|
+| `status` | `ready` \| `pending` \| `unsupported` \| `finished` |
+| `reason` | 状态不是 `ready` 的原因（为 `ready` 时是 `null`） |
+| `playlist` | 入口播放列表的绝对路径（仅 `ready`） |
+| `complete` | 任务的每个 HLS 轨都已完成：播放列表即完整节目 |
+| `durationMs` / `totalDurationMs` | 播放列表覆盖的播放时长 / 完整节目的时长 |
+| `outputPath` | 成品的绝对路径（仅 `finished`） |
+| `tracks[]` | 每轨 `{label, kind, segmentsListed, segmentsDelivered, segmentsTotal, bytes}`：播放列表列出的分段数、已落盘的分段数与明文字节数、该轨的分段总数 |
+
+- `ready` —— 已落盘部分对应的一份 VOD 播放列表已经写好。任何播放器都从
+  VOD 播放列表的第一段开始播放；不采用增长形式，是因为各播放器对没有
+  结束标记的播放列表从何处开始并无一致行为。想要更新的部分就再次询问并
+  重新打开同一路径：入口固定是 `preview.m3u8`，任务有多轨时其下每条被列出
+  的轨对应一个 `preview-<label>.m3u8`。这些文件位于任务的暂存目录（未设置
+  `media-staging-dir` 时为输出目录旁的 `.taiji-b/<gid>/`），随前缀增长原子
+  替换，并随暂存目录在任务完成时一并清除。
+- `pending` —— 主轨还没有任何内容落盘。音轨先于视频轨下载，预览一旦有画面
+  就有声音。守护进程重启后恢复的任务，若其轨道在进程退出时仍在下载，会
+  返回 `the primary track's downloaded part has no ledger checkpoint yet`：
+  该轨没有持久的分段边界记录，恢复该任务一次即可预览。
+- `unsupported` —— 任务没有可渲染的 HLS 媒体播放列表（DASH 源），或其
+  暂存目录早于逐轨播放列表归档。
+- `finished` —— 任务已完成，暂存目录已清除；请打开 `outputPath`。
+
+截取规则：任何轨都不超出主（视频）轨已交付的前缀；仍在下载的轨会把其他
+轨限制在它已覆盖的时长内，声音不会先于画面结束。本就比变体短的完整音轨
+不参与截取。按位置而非按播放列表顺序写入的轨，要到完成后才能预览。
+
+其他任务族和未知 GID 返回 `GID#<gid> is not a media task`。轨道下载期间，
+`tellStatus` 按分段反映进度：`media.tracks[].segmentsDone` 与
+`completedLength` 每交付一段就前进，而不是在轨道边界才更新。设计见
+[media-preview.md](design/media-preview.md)。

@@ -13,8 +13,8 @@ crate's own change path — no shim, no fork, no media-private scheduler.
 
 | Base face | Media consumption site |
 |---|---|
-| `HttpClient` (`get`/`get_range`, manual redirects, identity encoding) | manifest/playlist/init-section fetches (`mediadl::http_get_bytes`, `trackdl::fetch_whole_or_range`); the (a)/(b) segment fetches ride the transports below |
-| `RequestCtx` | the per-source request context threaded through every transport call |
+| `HttpClient` (`get`/`get_range`, manual redirects, identity encoding) | manifest/playlist/init-section fetches (`mediadl::http_get_bytes`, `trackdl::fetch_whole_or_range`); the (a)/(b) segment fetches ride the transports below. The client is built from the task's request keys (`ClientConfig`: proxy, trust, timeouts — [media-request-face.md](media-request-face.md)) |
+| `RequestCtx` | the per-source request context threaded through every transport call; carries the task's identity (User-Agent, Referer, headers, credentials) over the structured cookies — [media-request-face.md](media-request-face.md) |
 | `taiji_http::reqwest` re-export | RFC 3986 relative-URI resolution against the manifest base (a minimal base face — one type re-export, no protocol logic) |
 | `PartFile` (+ `PartOpenPolicy`/`FileAllocation`) | per-track archives: positional (a)-layer writes, ordered-append (b)-layer writes, fsync-before-ledger ordering, symlink-refusal and create/reuse decisions (`.part` semantics reused verbatim for the archive reuse-by-length decision) |
 | `transport::HttpRangeTransport` / `transport::HttpBodyTransport` | the only HTTP protocol implementations the media line touches: Range GETs ((a) spans, BYTERANGE sub-ranges inside (b), init sections with BYTERANGE) and whole-body GETs ((b) segments, init sections); the 206-echo validation, over/under-send read loop and stream caps are the base's |

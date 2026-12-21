@@ -441,8 +441,10 @@ JSON-RPC 2.0 位于 `POST/GET /jsonrpc`（HTTP 与 WebSocket；可选 TLS，用
 （SHA-256 折叠后常数时间比较）与/或 HTTP Basic；无 secret 时写方法被
 拒绝。aria2 方法面（约 40 个方法）逐字原样承诺；taiji 扩展
 （`taiji.addUriWithCookies`、`taiji.setTaskCookies`、`taiji.forceRecheck`、
-`taiji.createTorrent`、metalink 摄取）使用规范 `taiji.*` 名。批量与子调用
-上限约束放大效应。Prometheus 指标端点暴露引擎 gauges/counters/histograms
+`taiji.createTorrent`、metalink 摄取，以及媒体线 —— `taiji.addMedia`、
+`taiji.probeMedia`、`taiji.getMediaFormats`、`taiji.getMediaPreview`、
+`taiji.stopRecording`、`taiji.clearMediaArchive`）使用规范 `taiji.*` 名。
+批量与子调用上限约束放大效应。Prometheus 指标端点暴露引擎 gauges/counters/histograms
 （`crates/taiji-rpc/src/metrics.rs` 是族清单）。
 
 ---

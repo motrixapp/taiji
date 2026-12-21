@@ -284,11 +284,11 @@
 
 - id: media-line-methods
   kind: taiji-extension
-  where: "taiji/crates/taiji-domain/src/methods.rs:130-147"
+  where: "taiji/crates/taiji-domain/src/methods.rs:142-162"
   what: >-
-    媒体线 5 个扩展方法 taiji.addMedia/probeMedia/getMediaFormats/stopRecording/clearMediaArchive(点分扩展字面量,无裸名/别名形态);probeMedia 返回不透明 token+TTL 10min,全局在途上限 2+按源 1/s 限速。
+    媒体线 6 个扩展方法 taiji.addMedia/probeMedia/getMediaFormats/getMediaPreview/stopRecording/clearMediaArchive(点分扩展字面量,无裸名/别名形态);probeMedia(url, options?)返回不透明 token+TTL 10min,全局在途上限 2+按源 1/s 限速,options 只接受请求键中除 max-tries/retry-wait 外的 11 个(探测单次尝试;addMedia 接受全部 13 个请求键,作用于任务的每个请求;这些键只驻内存、不写入会话存储,changeOption 可在活动/等待/暂停的媒体任务上修改);getMediaPreview 为只读的边下边播面(对已交付前缀写出 VOD 快照播放列表,只落在任务自己的暂存目录内,不改任务状态)。
   refs: >-
-    methods.rs:130-147(含 addMedia 直下任务零新面规则、probeMedia token+TTL、clearMediaArchive 破坏性整表清理 fail-closed 注释);docs/rpc-api-diff.md §1:40;媒体错误码族投影 aria2/error.rs:306-338
+    methods.rs:142-162(含 addMedia 直下任务零新面规则、probeMedia token+TTL、getMediaPreview 的暂存目录内落盘说明、clearMediaArchive 破坏性整表清理 fail-closed 注释);docs/rpc-api-diff.md §1:40;媒体错误码族投影 aria2/error.rs:306-338
 
 - id: force-recheck-rpc
   kind: taiji-extension

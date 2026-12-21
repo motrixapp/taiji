@@ -231,6 +231,30 @@ when payload download slots are occupied. Confirmation re-enters the payload
 queue under the existing task ID. Resolution timeouts should start at admission,
 not while waiting for a metadata slot.
 
+### Editing an unresolved magnet
+
+When `rpcExtensions` includes `taiji.setMagnetTrackers`, call
+`taiji.setMagnetTrackers(gid, attemptId, trackerRevision, urls)` with the
+full GID, the attempt and tracker revision from `getMagnetResolution` and
+an ordered array of unique HTTP(S)/UDP addresses. The authenticated write
+replaces the discovery list. An explicit empty array clears it. Invalid,
+stale or upgraded tasks reject the edit. A matching replay is idempotent.
+The actor commits the new table before returning `OK`. This receipt confirms
+the desired configuration. Observe actual responses with `getServers`.
+The discovery list survives restart until the magnet upgrades. The original
+`tr` values are retained separately for generated metainfo.
+
+For native creation, `motrix-isolate-magnet-trackers=true` suppresses implicit
+session trackers for discovery. `motrix-discovery-trackers` supplies an exact,
+comma-separated replacement on creation. Live `changeOption` with bt-tracker
+alone also replaces the table without restarting the task.
+
+`getMagnetResolution` adds nullable `trackerRevision`, `noSources` and
+`discovery`. The latter reports active handshakes, DHT candidates returned,
+and counts of the latest success, empty success or failure per observed URL
+in this attempt (up to 256). Empty responses are a subset of successful ones.
+DHT candidates may repeat. No URLs or peer addresses appear in the snapshot.
+
 ## Network context notification
 
 `taiji.notifyNetworkChange()` takes no arguments and returns `"OK"`. It is a

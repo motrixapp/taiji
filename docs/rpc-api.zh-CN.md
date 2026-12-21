@@ -189,6 +189,23 @@ aria2 面 —— 专供外部 aria2 前端直接替换使用与差分交叉验�
 解析。确认后保持同一任务 ID，重新按下载槽位排队。解析超时应从准入开始
 计算，不应消耗在等待元数据槽位期间。
 
+### 修改解析中的磁力任务
+
+当 `rpcExtensions` 包含 `taiji.setMagnetTrackers` 时，可调用
+`taiji.setMagnetTrackers(gid, attemptId, trackerRevision, urls)`。
+传入完整 GID、`getMagnetResolution` 中的尝试 ID、Tracker 版本及有序且不重复的 HTTP(S)/UDP 地址数组。
+该写入需要认证，会替换发现列表，空数组表示清空。无效、过期或已升级的请求会被拒绝。
+相同请求支持幂等重放。会话提交配置后返回 `OK`，实际响应状态通过 `getServers` 查看。
+磁力任务升级之前，发现列表会跨重启保留。生成种子时使用单独保留的原始 `tr`。
+
+创建任务时，`motrix-isolate-magnet-trackers=true` 禁止隐式合并会话的 Tracker。
+`motrix-discovery-trackers` 接收英文逗号分隔的完整替换列表。活动磁力任务也可通过
+仅含 bt-tracker 的 `changeOption` 替换列表，任务会继续运行。
+
+`getMagnetResolution` 增加可空的 `trackerRevision`、`noSources` 和 `discovery`。
+后者返回已握手的活跃连接数、DHT 返回的候选数、当次尝试中按最近结果统计的成功、空响应和失败地址数，
+最多统计 256 个地址。成功包含空响应。DHT 候选可能重复。快照不含地址或节点 IP。
+
 ## 网络上下文通知
 
 `taiji.notifyNetworkChange()` 不接收参数，返回 `"OK"`。这是仅在 taiji 原生

@@ -126,6 +126,37 @@ pub struct MediaLiveState {
     /// the honest rollup face for getGlobalStat aggregation).
     pub rate: u64,
     rate_base: Option<(Instant, u64)>,
+    /// The play-while-downloading registry of the task's current (or
+    /// last) run: the preview face's data source and the per-segment
+    /// liveness the status views overlay on the track table.
+    pub preview: Option<Arc<taiji_media::PreviewFeed>>,
+}
+
+impl MediaLiveState {
+    /// A track's segments on disk: the registry's live cursor when the
+    /// track's driver advances one, else the last progress note (the
+    /// notes fire at track boundaries only).
+    pub fn segments_done_of(&self, track: &MediaTrackLive) -> usize {
+        self.preview
+            .as_ref()
+            .and_then(|feed| feed.live_progress(&track.label))
+            .map_or(track.segments_done, |(done, _)| done)
+    }
+
+    /// Plaintext bytes on disk over the task's tracks (the track
+    /// table's note-time bytes with every live cursor's count in place
+    /// of its row).
+    pub fn bytes_on_disk(&self) -> u64 {
+        self.tracks
+            .iter()
+            .map(|track| {
+                self.preview
+                    .as_ref()
+                    .and_then(|feed| feed.live_progress(&track.label))
+                    .map_or(track.bytes, |(_, bytes)| bytes)
+            })
+            .sum()
+    }
 }
 
 /// Shared live handle (the actor's RunningTask face).
@@ -296,6 +327,78 @@ impl SynthesisGate {
 // run configuration
 // ---------------------------------------------------------------------------
 
+/// A media task's retry cadence when no retry key is given: five
+/// attempts 250 ms apart (the track fetch face's own default; the cap
+/// is the one the HTTP face shares). `--max-tries`/`--retry-wait`
+/// replace it.
+pub fn media_default_retry() -> taiji_http::retry::RetryPolicy {
+    taiji_http::retry::RetryPolicy {
+        max_tries: 5,
+        base_wait: Duration::from_millis(250),
+        max_wait: Duration::from_secs(30),
+    }
+}
+
+/// The header lines a media task sends with its request face: the
+/// face's own lines, minus manual `Cookie:` lines while the task has
+/// structured cookie pairs. The structured set is authoritative (the
+/// HTTP face's intake rule: a manual line and the jar's value would go
+/// out as two Cookie headers). The rule is held at the point of use, so
+/// a `setTaskCookies` that comes after the add counts too, and a
+/// cleared set hands the manual lines back.
+pub fn media_request_headers(
+    face: &MediaRequestOptions,
+    cookies: &[(String, String)],
+) -> Vec<(String, String)> {
+    if cookies.is_empty() {
+        return face.identity.headers.clone();
+    }
+    face.identity
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.trim().eq_ignore_ascii_case("cookie"))
+        .cloned()
+        .collect()
+}
+
+/// A media task's request face: what every fetch of the task rides —
+/// the manifest, each track's playlist, the init sections, the
+/// segments and the keys. The option face parses it from the addMedia
+/// request keys (through the HTTP task face's own drivers),
+/// changeOption edits it, and the direct-link conversion hands the
+/// same values to the HTTP task it builds. It lives in memory for the
+/// task's lifetime in the session and is never written to the store
+/// (the HTTP face's rule for identity items: headers, credentials and
+/// proxy stay out of it). No `Debug`: the face carries credentials.
+/// Cookies ride separately ([`MediaRunConfig::cookies`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct MediaRequestOptions {
+    /// Transport: timeouts, proxy, TLS trust and the session's egress
+    /// bind (the HTTP task runtime option face's client projection).
+    pub client: ClientConfig,
+    /// Identity beyond the cookies: `User-Agent`, `Referer`, custom
+    /// headers and the challenge credentials.
+    pub identity: taiji_segment::traits::RequestCtx,
+    /// The per-fetch failure budget of the track and key fetches
+    /// (`--max-tries`, `--retry-wait`).
+    pub retry: taiji_http::retry::RetryPolicy,
+}
+
+impl Default for MediaRequestOptions {
+    /// No request keys given: the default transport, no identity and
+    /// the media retry cadence.
+    fn default() -> Self {
+        Self {
+            client: ClientConfig {
+                retry: media_default_retry(),
+                ..ClientConfig::default()
+            },
+            identity: taiji_segment::traits::RequestCtx::default(),
+            retry: media_default_retry(),
+        }
+    }
+}
+
 /// Everything the pipeline needs (the actor's MediaJob and the CLI
 /// face assemble one of these).
 #[derive(Clone)]
@@ -357,6 +460,12 @@ pub struct MediaRunConfig {
     /// Structured cookie pass: name=value pairs applied to
     /// every fetch of this task (manifest/segments/keys).
     pub cookies: Vec<(String, String)>,
+    /// The task's request face: UA/Referer/custom headers/challenge
+    /// credentials, proxy, TLS trust, timeouts and the retry budget,
+    /// carried by every fetch of the task ([`MediaRequestOptions`]).
+    /// Boxed: the run configuration travels by value through the
+    /// activation path, and this face is the largest member of it.
+    pub request: Box<MediaRequestOptions>,
     /// `--media-allow-private-key-url` (the widened private-key scope).
     pub allow_private_key_url: bool,
     /// `--media-segment-concurrency`.
@@ -403,9 +512,23 @@ pub struct MediaRunConfig {
     /// zero behavior change). Runtime-injected like `persist`/`ffmpeg`
     /// (spawn_media_driver), never parsed from options.
     pub gate: Option<SynthesisGate>,
+    /// The play-while-downloading registry the driver runs publish to
+    /// and the session's preview and progress faces read. Owned by the
+    /// job: it survives pause/resume within a session, while a task
+    /// restored from its row starts without one and the driver's run
+    /// installs a fresh registry.
+    pub preview: Option<Arc<taiji_media::PreviewFeed>>,
 }
 
 impl MediaRunConfig {
+    /// Bind every fetch of the task to the session's egress interface
+    /// (`--interface`). Applied at every task-creation site like the HTTP
+    /// face's own stamp — the add path stamps inside its request parse,
+    /// the restore paths stamp here — and never persisted.
+    pub fn bind_egress(&mut self, interface: Option<std::net::IpAddr>) {
+        self.request.client.local_address = interface;
+    }
+
     /// The task's staging directory (the original layout).
     pub fn staging_gid_dir(&self) -> PathBuf {
         match &self.staging_dir {
@@ -443,6 +566,55 @@ impl StoreMediaLedger {
 
 fn ledger_err(e: taiji_store::error::StoreError) -> MediaError {
     MediaError::Staging(format!("ledger write failed: {e}"))
+}
+
+/// A task's whole track ledger, as the media crate's record types (the
+/// one store-row → record mapping; `MediaLedger::load_track` finds one
+/// track in it, the preview face reads it whole — the no-driver data
+/// source of a paused, failed or restarted task).
+pub async fn media_track_records(
+    handle: &taiji_store::persist::PersistHandle,
+    gid: &str,
+) -> Result<
+    Vec<(
+        taiji_media::trackdl::TrackRecord,
+        Vec<taiji_media::trackdl::SegmentRecord>,
+    )>,
+    MediaError,
+> {
+    let all = handle.load_media_tracks(gid).await.map_err(ledger_err)?;
+    Ok(all
+        .into_iter()
+        .map(|(t, segs)| {
+            let track = taiji_media::trackdl::TrackRecord {
+                track_idx: t.track_idx as usize,
+                kind: t.kind,
+                playlist_uri: t.playlist_uri,
+                local_name: t.local_name,
+                init_files: t
+                    .init_files_json
+                    .and_then(|j| serde_json::from_str(&j).ok())
+                    .unwrap_or_default(),
+                seg_bitmap: t.seg_bitmap.unwrap_or_default(),
+                seg_count: t.seg_count.unwrap_or(0) as usize,
+            };
+            let segments = segs
+                .into_iter()
+                .map(|s| taiji_media::trackdl::SegmentRecord {
+                    seg_idx: s.seg_idx as usize,
+                    media_sequence: s.media_sequence.unwrap_or(0) as u64,
+                    uri: s.uri,
+                    byte_range: s.byte_range,
+                    key_id: s.key_id,
+                    seg_len: s.seg_len as u64,
+                    duration_ms: s.duration_ms.unwrap_or(0) as u64,
+                    map: s.map_idx.map(|m| m as usize),
+                    validator_digest: s.validator_digest.unwrap_or_default(),
+                })
+                .collect();
+            (track, segments)
+        })
+        .collect())
 }
 
 impl MediaLedger for StoreMediaLedger {
@@ -571,44 +743,8 @@ impl MediaLedger for StoreMediaLedger {
         >,
     > {
         Box::pin(async move {
-            let all = self
-                .handle
-                .load_media_tracks(gid)
-                .await
-                .map_err(ledger_err)?;
-            let Some((t, segs)) = all
-                .into_iter()
-                .find(|(t, _)| t.track_idx as usize == track_idx)
-            else {
-                return Ok(None);
-            };
-            let track = taiji_media::trackdl::TrackRecord {
-                track_idx: t.track_idx as usize,
-                kind: t.kind,
-                playlist_uri: t.playlist_uri,
-                local_name: t.local_name,
-                init_files: t
-                    .init_files_json
-                    .and_then(|j| serde_json::from_str(&j).ok())
-                    .unwrap_or_default(),
-                seg_bitmap: t.seg_bitmap.unwrap_or_default(),
-                seg_count: t.seg_count.unwrap_or(0) as usize,
-            };
-            let segments = segs
-                .into_iter()
-                .map(|s| taiji_media::trackdl::SegmentRecord {
-                    seg_idx: s.seg_idx as usize,
-                    media_sequence: s.media_sequence.unwrap_or(0) as u64,
-                    uri: s.uri,
-                    byte_range: s.byte_range,
-                    key_id: s.key_id,
-                    seg_len: s.seg_len as u64,
-                    duration_ms: s.duration_ms.unwrap_or(0) as u64,
-                    map: s.map_idx.map(|m| m as usize),
-                    validator_digest: s.validator_digest.unwrap_or_default(),
-                })
-                .collect();
-            Ok(Some((track, segments)))
+            let all = media_track_records(&self.handle, gid).await?;
+            Ok(all.into_iter().find(|(t, _)| t.track_idx == track_idx))
         })
     }
 
@@ -701,6 +837,10 @@ pub fn media_config_json(cfg: &MediaRunConfig) -> String {
         },
         "out": cfg.out,
         "cookies": cfg.cookies.len(),
+        // The request face is deliberately absent: identity items
+        // (headers, credentials, proxy) stay out of the store, the HTTP
+        // face's rule. A task restored after a restart starts from the
+        // default face; changeOption re-arms it.
     }))
     .unwrap_or_default()
 }
@@ -806,6 +946,9 @@ pub(super) fn media_config_from_admission(
         // so a restart replays the persisted set instead of whatever
         // this row snapshot happened to freeze.
         cookies: Vec::new(),
+        // The request face rides the snapshot (a legacy row carries
+        // none and recovers as the default face).
+        request: Box::default(),
         allow_private_key_url: c
             .get("allow_private_key_url")
             .and_then(|v| v.as_bool())
@@ -842,6 +985,10 @@ pub(super) fn media_config_from_admission(
         // row fact — a rebuilt (restart) run passes None and re-gates at
         // the same boundary.
         gate: None,
+        // A fresh registry per restored job: the row carries no cursors
+        // (a paused task's preview is served from the ledger until its
+        // next run publishes).
+        preview: Some(Arc::new(taiji_media::PreviewFeed::default())),
     }
 }
 
@@ -1140,11 +1287,18 @@ pub async fn run_media_task(
 
     // Client + request context (the structured cookie pass rides the
     // transport face — manifest/segment/key fetches all carry it).
+    // Every fetch of the task rides the task's request face: the
+    // identity headers over the structured cookies, through the
+    // transport the request keys selected (proxy/timeouts/TLS trust).
     let ctx = RequestCtx {
+        user_agent: cfg.request.identity.user_agent.clone(),
+        referer: cfg.request.identity.referer.clone(),
+        headers: media_request_headers(&cfg.request, &cfg.cookies),
+        auth: cfg.request.identity.auth.clone(),
         cookies: cfg.cookies.clone(),
         ..RequestCtx::default()
     };
-    let client = match HttpClient::new(ClientConfig::default()) {
+    let client = match HttpClient::new(cfg.request.client.clone()) {
         Ok(c) => c,
         Err(e) => {
             return media_fail(
@@ -1611,7 +1765,17 @@ pub async fn run_media_task(
             subtitles: cfg.subtitles,
             segment_concurrency: cfg.segment_concurrency,
         },
-        fetch: Default::default(),
+        // The track fetcher reads its worker count and retry budget
+        // here (the track-set value above is the plan's record):
+        // `media-segment-concurrency` (the per-task value over the
+        // session global) and the request keys' retry budget (the
+        // media cadence when unset).
+        fetch: taiji_media::TrackFetchConfig {
+            concurrency: cfg.segment_concurrency,
+            max_tries: cfg.request.retry.max_tries,
+            retry_wait: cfg.request.retry.base_wait,
+            ..Default::default()
+        },
         // Selection routing: the DASH line takes `dash_selection`
         // when a genuine selector expression resolved (the policy
         // ladder stands down — one selection source); otherwise the
@@ -1637,6 +1801,16 @@ pub async fn run_media_task(
     };
     let mut dl = MediaDownload::new(&cfg.gid, client.clone(), ctx.clone(), dl_cfg);
     dl.resolver = cfg.resolver.clone();
+    // The preview registry: the job's own when it carries one, else a
+    // run-scoped one (the bare-run shape still gets live cursors).
+    let preview_feed = cfg
+        .preview
+        .clone()
+        .unwrap_or_else(|| Arc::new(taiji_media::PreviewFeed::default()));
+    dl.preview = Some(Arc::clone(&preview_feed));
+    if let Ok(mut st) = live.lock() {
+        st.preview = Some(preview_feed);
+    }
     let Some(handle) = cfg.persist.clone() else {
         return media_fail(
             &cfg,
@@ -2534,6 +2708,7 @@ async fn build_track_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use taiji_segment::traits::AuthScheme;
 
     /// SynthesisGate pair mechanics: the arrival notice fires
     /// once per call, a permit granted before the acquire resolves it
@@ -2779,6 +2954,7 @@ https://x.example/seg0.ts\n\
                         archive: true,
                         info_json: true,
                         cookies: Vec::new(),
+                        request: Box::default(),
                         allow_private_key_url: true,
                         segment_concurrency: 16,
                         staging_quota_gib: 9,
@@ -2793,6 +2969,7 @@ https://x.example/seg0.ts\n\
                         resolver: None,
                         recovered_tree: None,
                         gate: None,
+                        preview: None,
                     };
                     let back = media_config_from_row(&mk_row(&cfg));
                     assert_eq!(back.out, cfg.out, "out");
@@ -2824,9 +3001,154 @@ https://x.example/seg0.ts\n\
                     );
                     assert_eq!(back.muxer, cfg.muxer, "muxer");
                     assert_eq!(back.output_format, cfg.output_format, "output_format");
+                    // The request face is not a snapshot member (the
+                    // test below pins why); a default either way.
+                    assert!(
+                        *back.request == MediaRequestOptions::default(),
+                        "the store carries no request face"
+                    );
                 }
             }
         }
+    }
+
+    /// The request face never enters the config snapshot: a face with
+    /// credentials, a token header, a Referer and a proxy password
+    /// leaves none of them in the admission text (the HTTP face's rule
+    /// for identity items), the snapshot carries no `request` key at
+    /// all, a task recovered from it starts from the default face, and
+    /// the egress bind is stamped at recovery rather than read back.
+    #[test]
+    fn media_config_snapshot_carries_no_request_face() {
+        const SECRETS: [&str; 6] = [
+            "s3cret-passwd",
+            "t0ken-value",
+            "https://private.example/page",
+            "ua-private/1",
+            "proxy-pass",
+            "Cookie: sid=manual-session",
+        ];
+        let mut cfg = MediaRunConfig {
+            gid: "80000000000000b2".into(),
+            url: "https://x.test/m.m3u8".into(),
+            output_dir: PathBuf::from("/dl"),
+            out: None,
+            selector: None,
+            variant_policy: Default::default(),
+            audio_lang: None,
+            subtitles: SubtitleMode::Sidecar,
+            subtitle_lang: None,
+            template: None,
+            no_metadata: false,
+            archive: false,
+            info_json: false,
+            cookies: Vec::new(),
+            request: Box::new(MediaRequestOptions {
+                client: ClientConfig {
+                    read_timeout: Duration::from_secs(30),
+                    proxy: Some("http://proxy-user:proxy-pass@127.0.0.1:7890".into()),
+                    accept_invalid_certs: true,
+                    ..ClientConfig::default()
+                },
+                identity: RequestCtx {
+                    user_agent: Some("ua-private/1".into()),
+                    referer: Some("https://private.example/page".into()),
+                    headers: vec![
+                        ("X-Token".into(), "t0ken-value".into()),
+                        ("Cookie".into(), "sid=manual-session".into()),
+                    ],
+                    auth: Some(AuthScheme::Basic {
+                        user: "u".into(),
+                        passwd: "s3cret-passwd".into(),
+                    }),
+                    ..RequestCtx::default()
+                },
+                retry: taiji_http::retry::RetryPolicy {
+                    max_tries: 9,
+                    base_wait: Duration::from_secs(3),
+                    max_wait: Duration::from_secs(30),
+                },
+            }),
+            allow_private_key_url: false,
+            segment_concurrency: 8,
+            staging_quota_gib: 50,
+            staging_dir: None,
+            ffmpeg_path: FfmpegPathSpec::Auto,
+            muxer: MuxerSpec::Auto,
+            output_format: OutputFormat::Mp4,
+            restore: None,
+            probe_snapshot: None,
+            persist: None,
+            ffmpeg: None,
+            resolver: None,
+            recovered_tree: None,
+            gate: None,
+            preview: None,
+        };
+        cfg.request.client.retry = cfg.request.retry.clone();
+        let snapshot = media_config_json(&cfg);
+        for secret in SECRETS {
+            assert!(
+                !snapshot.contains(secret),
+                "{secret:?} must not be written to the store"
+            );
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&snapshot).unwrap_or_else(|e| panic!("{e}"));
+        assert!(parsed.get("request").is_none(), "no request object");
+
+        let mut back = media_config_from_admission(
+            &cfg.gid,
+            &cfg.url,
+            cfg.output_dir
+                .to_str()
+                .unwrap_or_else(|| panic!("utf-8 output dir")),
+            &snapshot,
+        );
+        assert!(
+            *back.request == MediaRequestOptions::default(),
+            "a recovered task starts from the default face"
+        );
+        // The egress bind is a restore-time stamp, not a snapshot fact.
+        back.bind_egress(Some(
+            "192.0.2.10"
+                .parse()
+                .unwrap_or_else(|_| panic!("literal address")),
+        ));
+        assert_eq!(
+            back.request.client.local_address,
+            Some(
+                "192.0.2.10"
+                    .parse()
+                    .unwrap_or_else(|_| panic!("literal address"))
+            )
+        );
+    }
+
+    /// The header rule at the point of use: manual `Cookie:` lines go
+    /// out while the task has no structured cookies and yield once it
+    /// has; every other header line stands either way.
+    #[test]
+    fn manual_cookie_lines_yield_to_structured_cookies_at_use() {
+        let face = MediaRequestOptions {
+            identity: RequestCtx {
+                headers: vec![
+                    ("X-Token".into(), "t0k".into()),
+                    ("cookie".into(), "a=1".into()),
+                    ("Cookie".into(), "b=2".into()),
+                ],
+                ..RequestCtx::default()
+            },
+            ..MediaRequestOptions::default()
+        };
+        let bare = media_request_headers(&face, &[]);
+        assert_eq!(bare.len(), 3, "no structured cookies: every line goes");
+        let with = media_request_headers(&face, &[("sid".into(), "structured".into())]);
+        assert_eq!(
+            with,
+            vec![("X-Token".to_string(), "t0k".to_string())],
+            "structured cookies are authoritative"
+        );
     }
 
     /// The failure-code table: known canonical codes pass through; a

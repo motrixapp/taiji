@@ -1531,7 +1531,10 @@ async fn probe_governance_and_antiforgery() {
 
     // (1) The happy path: token + TTL + tree.
     let (token, ttl, formats) = match session
-        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .call(SessionCommand::ProbeMedia {
+            url: url.clone(),
+            options: Default::default(),
+        })
         .await
     {
         Ok(CommandReply::MediaProbe {
@@ -1548,7 +1551,10 @@ async fn probe_governance_and_antiforgery() {
     // (2) Per-origin rate limit: an immediate second probe of the same
     // origin is throttled (the honest busy face).
     let second = session
-        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .call(SessionCommand::ProbeMedia {
+            url: url.clone(),
+            options: Default::default(),
+        })
         .await;
     assert!(second.is_err(), "same-origin back-to-back throttled");
 
@@ -1581,6 +1587,7 @@ async fn probe_governance_and_antiforgery() {
     let token2 = match session
         .call(SessionCommand::ProbeMedia {
             url: other_url.clone(),
+            options: Default::default(),
         })
         .await
     {
@@ -1606,7 +1613,10 @@ async fn probe_governance_and_antiforgery() {
     // (4) A valid token consumes cleanly (the direct add completes).
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let token3 = match session
-        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .call(SessionCommand::ProbeMedia {
+            url: url.clone(),
+            options: Default::default(),
+        })
         .await
     {
         Ok(CommandReply::MediaProbe { token, .. }) => token,
@@ -1667,6 +1677,7 @@ async fn probe_classification_faces() {
     let err = session
         .call(SessionCommand::ProbeMedia {
             url: format!("http://{addr}/page.html"),
+            options: Default::default(),
         })
         .await
         .err()
@@ -1678,7 +1689,10 @@ async fn probe_classification_faces() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let url = format!("http://{addr}/clip.mp4");
     let token = match session
-        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .call(SessionCommand::ProbeMedia {
+            url: url.clone(),
+            options: Default::default(),
+        })
         .await
     {
         Ok(CommandReply::MediaProbe { token, .. }) => token,
@@ -2051,7 +2065,10 @@ async fn probe_dash_arm_tree_and_judgment_codes() {
     let session = session_flagged(&dir, &dir, true).await;
     let url = format!("http://{addr}/media.mpd");
     let (token, ttl, formats) = match session
-        .call(SessionCommand::ProbeMedia { url: url.clone() })
+        .call(SessionCommand::ProbeMedia {
+            url: url.clone(),
+            options: Default::default(),
+        })
         .await
     {
         Ok(CommandReply::MediaProbe {
@@ -2159,6 +2176,7 @@ async fn probe_dash_arm_tree_and_judgment_codes() {
         let err = session
             .call(SessionCommand::ProbeMedia {
                 url: format!("http://{addr}{path}"),
+                options: Default::default(),
             })
             .await
             .err()
@@ -2212,6 +2230,7 @@ async fn probe_first_order_ssrf_and_forged_snapshot_chain() {
     let err = session
         .call(SessionCommand::ProbeMedia {
             url: format!("http://{addr}/probe.m3u8"),
+            options: Default::default(),
         })
         .await
         .err()
@@ -2232,6 +2251,7 @@ async fn probe_first_order_ssrf_and_forged_snapshot_chain() {
     match session2
         .call(SessionCommand::ProbeMedia {
             url: format!("http://{addr}/probe.m3u8"),
+            options: Default::default(),
         })
         .await
     {
@@ -2291,6 +2311,7 @@ async fn probe_first_order_ssrf_and_forged_snapshot_chain() {
     let forged_token = match session3
         .call(SessionCommand::ProbeMedia {
             url: forged_url.clone(),
+            options: Default::default(),
         })
         .await
     {

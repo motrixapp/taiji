@@ -77,6 +77,12 @@ pub struct TrackFetchConfig {
     /// waiting for the whole track to finish. `None` = no probe
     /// (pure library use; the pre-probe behavior).
     pub watermark: Option<WatermarkProbe>,
+    /// The track's delivered-prefix cursor (the play-while-downloading
+    /// preview face): the (b)-layer sink advances it at every
+    /// delivery, both layers seed it from the reconciled resume
+    /// prefix and the (a) layer finalizes it when its run completes.
+    /// `None` = no cursor (pure library use).
+    pub prefix: Option<Arc<crate::preview::SegmentPrefix>>,
 }
 
 /// The in-track watermark probe: consults the
@@ -138,6 +144,7 @@ impl Default for TrackFetchConfig {
             max_tries: 5,
             retry_wait: Duration::from_millis(250),
             watermark: None,
+            prefix: None,
         }
     }
 }
@@ -378,7 +385,9 @@ fn seg_index_of(playlist: &MediaPlaylist, seg: &MediaSegment) -> usize {
         .unwrap_or(0)
 }
 
-fn duration_ms(seg: &MediaSegment) -> u64 {
+/// EXTINF duration in milliseconds (the ledger and the preview's
+/// Σ-duration basis).
+pub(crate) fn duration_ms(seg: &MediaSegment) -> u64 {
     (seg.duration * 1000.0).round() as u64
 }
 
@@ -482,6 +491,10 @@ struct ArchiveSeqSink {
     /// segment-delivery boundary — the (b)-layer's segment
     /// checkpoint.
     watermark: Option<WatermarkProbe>,
+    /// The delivered-prefix cursor (seeded after the resume
+    /// reconciliation, advanced under the same state lock as the
+    /// ledger lengths).
+    prefix: Option<Arc<crate::preview::SegmentPrefix>>,
 }
 
 struct SeqState {
@@ -508,6 +521,7 @@ impl ArchiveSeqSink {
         initial_lens: Vec<u64>,
         crypto: Vec<SegCrypto>,
         watermark: Option<WatermarkProbe>,
+        prefix: Option<Arc<crate::preview::SegmentPrefix>>,
     ) -> Self {
         let delivered = archive.next_index() as usize;
         Self {
@@ -519,6 +533,7 @@ impl ArchiveSeqSink {
             }),
             crypto,
             watermark,
+            prefix,
         }
     }
 
@@ -578,6 +593,10 @@ impl SequenceSink for ArchiveSeqSink {
             }
             st.delivered = (index as usize) + 1;
             st.bytes += plain_len as u64;
+            // The preview cursor names exactly the bytes just appended.
+            if let Some(prefix) = &self.prefix {
+                prefix.advance(plain_len as u64);
+            }
             Ok(())
         })
     }
@@ -680,6 +699,12 @@ pub async fn download_unknown_length_track(
         }
     }
     let archive = TrackArchive::open(archive_path.to_path_buf(), archive_resume).await?;
+    // The preview cursor names the reconciled prefix only: the
+    // archive was just truncated to it and the init sections are on
+    // disk, so every segment the cursor lists is playable from here on.
+    if let Some(prefix) = &cfg.prefix {
+        prefix.seed(segments.iter().take(resume_prefix).map(|s| s.seg_len));
+    }
     let seg_count = playlist.segments.len();
     // Seed the sink's length bookkeeping with the ledger-adopted
     // lengths (the resumed prefix's persisted values; zero for the
@@ -689,6 +714,7 @@ pub async fn download_unknown_length_track(
         segments.iter().map(|s| s.seg_len).collect(),
         crypto.segments.clone(),
         cfg.watermark.clone(),
+        cfg.prefix.clone(),
     ));
 
     // Per-index transport: whole-resource → body transport;
@@ -1035,6 +1061,10 @@ pub async fn download_known_length_track(
                 archive_len = existing_len,
                 "completed (a)-track resume short circuit (zero refetch)"
             );
+            // The whole archive is contiguous plaintext here.
+            if let Some(prefix) = &cfg.prefix {
+                prefix.finish(segments.iter().map(|s| s.seg_len).collect());
+            }
             return Ok(TrackRunResult {
                 archive_len: existing_len,
                 segments,
@@ -1360,6 +1390,15 @@ pub async fn download_known_length_track(
     // Recorded in the base-consumption note
     // (docs/design/media-base-consumption.md).
     let done_count = if error.is_none() { seg_count } else { 0 };
+    // The positional layer has no ordered prefix while it runs; a
+    // completed run is the first moment the whole archive is
+    // contiguous plaintext, so the preview cursor is finalized here
+    // and stays empty on the failure path.
+    if error.is_none()
+        && let Some(prefix) = &cfg.prefix
+    {
+        prefix.finish(segments.iter().map(|s| s.seg_len).collect());
+    }
     Ok(TrackRunResult {
         archive_len,
         segments,

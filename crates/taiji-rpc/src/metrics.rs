@@ -2835,11 +2835,12 @@ mod tests {
             "taiji_rpc_requests_total{method=\"taiji.addUriWithCookies\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.setTaskCookies\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.createTorrent\"} 0",
-            // Media line (the four media codes plus the archive clear —
+            // Media line (the media codes plus the archive clear —
             // the table order follows the registration face).
             "taiji_rpc_requests_total{method=\"taiji.addMedia\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.probeMedia\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.getMediaFormats\"} 0",
+            "taiji_rpc_requests_total{method=\"taiji.getMediaPreview\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.stopRecording\"} 0",
             "taiji_rpc_requests_total{method=\"taiji.clearMediaArchive\"} 0",
             "taiji_rpc_requests_total{method=\"unknown\"} 0",

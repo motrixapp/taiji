@@ -507,11 +507,21 @@ pub enum SessionCommand {
     /// the per-origin rate limit.
     ProbeMedia {
         url: String,
+        /// The request keys (the addMedia request face: headers,
+        /// proxy, trust, timeouts) — the probe's fetch presents the
+        /// identity the task will present.
+        options: BTreeMap<String, String>,
     },
     /// taiji.getMediaFormats: the task's resolved format tree (the
     /// media_format row = the probe snapshot's durable counterpart;
     /// live snapshots win while resolving).
     GetMediaFormats {
+        gid: String,
+    },
+    /// taiji.getMediaPreview (read-only): materialize the
+    /// play-while-downloading snapshot playlist of a media task and
+    /// answer its path, or the reason there is nothing to play yet.
+    GetMediaPreview {
         gid: String,
     },
     /// taiji.stopRecording (registration + dispatch; the LIVE
@@ -649,12 +659,65 @@ pub enum CommandReply {
     /// The taiji.getMediaFormats reply: the task's resolved format
     /// tree (Box to bound the variant size).
     MediaFormats(Box<taiji_media::FormatTree>),
+    /// The taiji.getMediaPreview reply (Box to bound the variant
+    /// size).
+    MediaPreview(Box<MediaPreviewReply>),
     /// The taiji.clearMediaArchive reply: the removed row count (the
     /// taiji.* extension's self-describing dict face renders
     /// `{"removed": N}`).
     ArchiveCleared {
         removed: u64,
     },
+}
+
+/// The taiji.getMediaPreview reply: the task's play-while-downloading
+/// state. `finished` names the product instead of a playlist (the
+/// staging tree is gone once the task is done); `output_path` rides
+/// along in that case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPreviewReply {
+    /// `ready` | `pending` | `unsupported` | `finished`.
+    pub status: &'static str,
+    /// Why the status is not `ready` (`None` when it is).
+    pub reason: Option<String>,
+    /// Absolute path of the entry playlist (`ready` only).
+    pub playlist: Option<String>,
+    /// Every HLS track of the task is complete: the playlist is the
+    /// whole presentation.
+    pub complete: bool,
+    /// Playback time the playlist covers (ms).
+    pub duration_ms: u64,
+    /// Playback time of the whole presentation (ms).
+    pub total_duration_ms: u64,
+    /// The finished product's absolute path (`finished` only).
+    pub output_path: Option<String>,
+    /// Per-track rollup (HLS tracks).
+    pub tracks: Vec<MediaPreviewTrack>,
+}
+
+/// One track's rollup in a [`MediaPreviewReply`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPreviewTrack {
+    pub label: String,
+    /// video|audio|subtitle.
+    pub kind: &'static str,
+    /// Segments the written playlist lists (0 = left out).
+    pub segments_listed: usize,
+    /// Segments on disk.
+    pub segments_delivered: usize,
+    pub segments_total: usize,
+    pub bytes: u64,
+}
+
+impl MediaPreviewReply {
+    /// The `ready` status word.
+    pub const READY: &'static str = "ready";
+    /// The `pending` status word.
+    pub const PENDING: &'static str = "pending";
+    /// The `unsupported` status word.
+    pub const UNSUPPORTED: &'static str = "unsupported";
+    /// The `finished` status word.
+    pub const FINISHED: &'static str = "finished";
 }
 
 /// Session-level errors. The mapping between numeric error codes and
@@ -816,6 +879,7 @@ mod tests {
         ("taiji.addMedia", false),
         ("taiji.probeMedia", false),
         ("taiji.getMediaFormats", true),
+        ("taiji.getMediaPreview", true),
         ("taiji.stopRecording", false),
         // The archive-clear extension to the same frozen list: the
         // archive clear is a destructive face —

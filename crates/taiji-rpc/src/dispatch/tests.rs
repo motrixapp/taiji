@@ -392,15 +392,17 @@ const PROMISED_TAIJI_EXTENSION_METHODS: &[&str] = &[
     // "No such method").
     "taiji.addUriWithCookies",
     "taiji.setTaskCookies",
-    // Media line (the media add/probe/formats/stop line plus the
-    // archive-clear face):
+    // Media line (the media add/probe/formats/preview/stop line plus
+    // the archive-clear face):
     // the read_only adjudication lives in the core registry's frozen
     // anchor (addMedia/probeMedia/stopRecording/clearMediaArchive
     // write faces, probe = the probe action face, clear = the
-    // destructive archive face; getMediaFormats the read-only query).
+    // destructive archive face; getMediaFormats and getMediaPreview
+    // the read-only queries).
     "taiji.addMedia",
     "taiji.probeMedia",
     "taiji.getMediaFormats",
+    "taiji.getMediaPreview",
     "taiji.stopRecording",
     "taiji.clearMediaArchive",
 ];
@@ -4905,6 +4907,96 @@ async fn media_methods_write_gate_adjudication() {
     );
 }
 
+/// taiji.getMediaPreview: a read face through the write gate (a
+/// gid-shaped miss reaches the session face, not the gate and not
+/// "No such method"), a typed parameter decode, and the reply dict's
+/// shape (the camelCase taiji.* extension face; the null slots are
+/// present, never omitted).
+#[tokio::test]
+async fn media_preview_gate_decode_and_reply_shape() {
+    use taiji_core::session::{CommandReply, MediaPreviewReply, MediaPreviewTrack};
+    let open = state(None);
+    let resp = call(
+        &open,
+        "taiji.getMediaPreview",
+        vec![json!("8000000000000000")],
+    )
+    .await;
+    assert_eq!(resp.code, 1, "an unknown gid is the session's own error");
+    assert_ne!(
+        resp.payload["message"],
+        json!("unauthenticated write requires --rpc-secret"),
+        "getMediaPreview is a read-only face of the family"
+    );
+    assert_ne!(
+        resp.payload["message"],
+        json!("No such method: taiji.getMediaPreview"),
+        "the method is registered and dispatched"
+    );
+    // A non-string gid is the decode layer's own type error.
+    let resp = call(&open, "taiji.getMediaPreview", vec![json!(42)]).await;
+    assert_eq!(resp.code, 1, "a non-string gid is a type error");
+
+    let ready = CommandReply::MediaPreview(Box::new(MediaPreviewReply {
+        status: MediaPreviewReply::READY,
+        reason: None,
+        playlist: Some("/tmp/x/.taiji-b/8000000000000001/preview-12.m3u8".into()),
+        complete: false,
+        duration_ms: 6000,
+        total_duration_ms: 16000,
+        output_path: None,
+        tracks: vec![MediaPreviewTrack {
+            label: "v".into(),
+            kind: "video",
+            segments_listed: 3,
+            segments_delivered: 3,
+            segments_total: 8,
+            bytes: 4096,
+        }],
+    }));
+    let value = super::view::encode_reply(ready)
+        .map_err(|_| "a MediaPreview reply always renders")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        value,
+        json!({
+            "status": "ready",
+            "reason": null,
+            "playlist": "/tmp/x/.taiji-b/8000000000000001/preview-12.m3u8",
+            "complete": false,
+            "durationMs": 6000,
+            "totalDurationMs": 16000,
+            "outputPath": null,
+            "tracks": [{
+                "label": "v",
+                "kind": "video",
+                "segmentsListed": 3,
+                "segmentsDelivered": 3,
+                "segmentsTotal": 8,
+                "bytes": 4096,
+            }],
+        })
+    );
+    // A finished task names its product and carries no tracks.
+    let finished = CommandReply::MediaPreview(Box::new(MediaPreviewReply {
+        status: MediaPreviewReply::FINISHED,
+        reason: None,
+        playlist: None,
+        complete: true,
+        duration_ms: 0,
+        total_duration_ms: 0,
+        output_path: Some("/tmp/x/movie.mp4".into()),
+        tracks: Vec::new(),
+    }));
+    let value = super::view::encode_reply(finished)
+        .map_err(|_| "a MediaPreview reply always renders")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(value["status"], json!("finished"));
+    assert_eq!(value["outputPath"], json!("/tmp/x/movie.mp4"));
+    assert_eq!(value["playlist"], Value::Null);
+    assert_eq!(value["tracks"], json!([]));
+}
+
 /// The clearMediaArchive decode + the reply shape: a
 /// parameterless Control face — extra params ride the aria2 lax rule,
 /// and the reply renders the extension dict `{"removed": N}` (with a
@@ -4933,7 +5025,9 @@ async fn clear_media_archive_decode_shape() {
 
 /// Parameter decode: addMedia takes (url, options?, position?);
 /// an empty URL is the aria2 empty-set shape; the options dict
-/// rides verbatim (validation is the actor's face).
+/// rides verbatim (validation is the actor's face). probeMedia takes
+/// (url, options?) with the same options shape, its key set being the
+/// request keys but the retry pair.
 #[tokio::test]
 async fn add_media_decode_shapes() {
     let st = state(Some("s3cret"));
@@ -4965,6 +5059,41 @@ async fn add_media_decode_shapes() {
     assert_eq!(resp.code, 1, "a non-string URL is a type error");
     let resp = call_auth(&st, "taiji.probeMedia", vec![json!("")]).await;
     assert_eq!(resp.payload["message"], json!("URL is not provided."));
+    // probeMedia's options ride to the actor's request-key parse: a
+    // value-domain violation answers with the key named (the actor's
+    // face, before any probe slot is spent); a non-object options
+    // value is the decode layer's type error.
+    let resp = call_auth(
+        &st,
+        "taiji.probeMedia",
+        vec![json!("https://x.test/m.m3u8"), json!({ "timeout": "0" })],
+    )
+    .await;
+    assert_eq!(resp.code, 1);
+    let message = resp.payload["message"].as_str().unwrap_or_default();
+    assert!(message.contains("--timeout"), "{message}");
+    // The probe's one fetch is a single attempt: a retry key is not
+    // one of its keys (the same face, before any probe slot is spent).
+    let resp = call_auth(
+        &st,
+        "taiji.probeMedia",
+        vec![json!("https://x.test/m.m3u8"), json!({ "max-tries": "3" })],
+    )
+    .await;
+    assert_eq!(resp.code, 1);
+    let message = resp.payload["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("unknown media option \"max-tries\"")
+            && message.contains("single attempt"),
+        "{message}"
+    );
+    let resp = call_auth(
+        &st,
+        "taiji.probeMedia",
+        vec![json!("https://x.test/m.m3u8"), json!(7)],
+    )
+    .await;
+    assert_eq!(resp.code, 1, "a non-object options value is a type error");
 }
 
 /// listNotifications did not grow (the phaseChanged bypass

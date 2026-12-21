@@ -37,10 +37,13 @@ use crate::keys::{
 };
 use crate::m3u8::{self, Playlist, VariantPolicy, parse_manifest, select_variant};
 use crate::phase::MediaPhase;
+use crate::preview::{
+    FeedTrack, FeedTrackRun, FeedTrackState, PreviewFeed, PreviewVariant, SegmentPrefix,
+};
 use crate::ssrf::{HostVerdictCache, SsrfPolicy, SsrfResolver, check_uri, default_resolver};
 use crate::staging::{
     StagingQuota, archive_name, create_staging_dir, ensure_same_volume, guess_archive_ext,
-    source_manifest_path, staging_gid_dir, staging_usage_bytes,
+    source_manifest_path, staging_gid_dir, staging_usage_bytes, track_playlist_path,
 };
 use crate::trackdl::{
     MediaLedger, MediaTaskRecord, TrackFetchConfig, TrackLayer, TrackRecord, TrackRunResult,
@@ -205,6 +208,12 @@ pub struct MediaDownload {
     /// leak regression observes the sampler's JoinHandle termination
     /// through it — `None` in production).
     pub watchdog_observer: Option<WatchdogObserver>,
+    /// The play-while-downloading registry (the session's injection
+    /// face): every run publishes its track plan here and each started
+    /// track's delivered-prefix cursor, so the session's preview and
+    /// progress faces read the download without touching the driver.
+    /// `None` = no observer (pure library use).
+    pub preview: Option<Arc<PreviewFeed>>,
 }
 
 /// Receives the spawned watchdog sampler's JoinHandle at spawn time
@@ -267,6 +276,7 @@ impl MediaDownload {
             pinned: std::sync::Mutex::new(None),
             resolver: None,
             watchdog_observer: None,
+            preview: None,
         }
     }
 
@@ -353,6 +363,9 @@ impl MediaDownload {
         } else {
             None
         };
+        // The master-playlist row the preview's master playlist reads
+        // its variant attributes from (an HLS master entry only).
+        let mut preview_variant: Option<PreviewVariant> = None;
         let (mut tracks, mut sources, norm_digest, kind) = match (&dash, &playlist) {
             (Some(mpd), _) => {
                 let plan = match &self.cfg.dash_selection {
@@ -394,7 +407,7 @@ impl MediaDownload {
             }
             (None, Some(playlist)) => match playlist {
                 Playlist::Master(master) => {
-                    let planned = match &self.cfg.chosen {
+                    let (planned, primary_uri) = match &self.cfg.chosen {
                         Some(chosen) => {
                             // The selector's resolved choice: the
                             // named variant + the explicitly attached side
@@ -437,13 +450,21 @@ impl MediaDownload {
                                 });
                                 idx += 1;
                             }
-                            planned
+                            (planned, chosen.variant_uri.clone())
                         }
                         None => {
                             let variant = select_variant(master, &self.cfg.variant_policy)?;
-                            plan_track_set(master, &variant.uri, &self.cfg.track_set)
+                            (
+                                plan_track_set(master, &variant.uri, &self.cfg.track_set),
+                                variant.uri.clone(),
+                            )
                         }
                     };
+                    preview_variant = master
+                        .variants
+                        .iter()
+                        .find(|v| v.uri == primary_uri)
+                        .map(preview_variant_of);
                     (
                         planned.clone(),
                         (0..planned.len()).map(|_| TrackSource::Hls).collect(),
@@ -495,6 +516,20 @@ impl MediaDownload {
             sources = keep.into_iter().map(|(_, s)| s).collect();
         }
 
+        // Audio renditions run first (a stable partition; every other
+        // track keeps its plan order). An audio rendition is a small
+        // fraction of the presentation, and once it is whole on disk a
+        // preview of the variant track carries sound from its first
+        // segment instead of playing silent until the variant ends.
+        let (audio, rest): (Vec<_>, Vec<_>) = tracks
+            .iter()
+            .cloned()
+            .zip(sources)
+            .partition(|(t, _)| t.kind == crate::trackset::TrackKind::Audio);
+        let ordered: Vec<(PlannedTrack, TrackSource<'_>)> = audio.into_iter().chain(rest).collect();
+        tracks = ordered.iter().map(|(t, _)| t.clone()).collect();
+        sources = ordered.into_iter().map(|(_, s)| s).collect();
+
         // 2. Staging admission: same-volume + 0700 create-new +
         // quota. The raw manifest is archived right away.
         let (staging_root, gid_dir) = match &self.cfg.staging_dir {
@@ -514,6 +549,29 @@ impl MediaDownload {
         // the row's kind spelling.
         let source_ext = if kind == "dash" { "mpd" } else { "m3u8" };
         crate::staging::write_file(&source_manifest_path(&gid_dir, source_ext), &manifest_bytes)?;
+
+        // The preview registry learns the whole plan up front (the
+        // primary track's existence is what tells a not-yet-started
+        // variant from an audio-only task), before any track runs, and
+        // the plan is persisted beside the archives for the session's
+        // no-driver preview face.
+        if let Some(feed) = &self.preview {
+            feed.reset(
+                preview_variant,
+                tracks
+                    .iter()
+                    .zip(&sources)
+                    .map(|(t, source)| FeedTrack {
+                        label: t.label.clone(),
+                        kind: t.kind,
+                        language: t.language.clone(),
+                        hls: matches!(source, TrackSource::Hls),
+                        state: FeedTrackState::Planned,
+                    })
+                    .collect(),
+            );
+            feed.write_plan_file(&gid_dir)?;
+        }
 
         // 3. Parent row (FK anchor for track/segment rows).
         let config_json = serde_json::to_string(&serde_json::json!({
@@ -727,14 +785,18 @@ impl MediaDownload {
     }
 
     /// One track: prepare its playlist (the HLS line fetches +
-    /// parses the playlist URI; the DASH line expands the
-    /// representation — [`crate::mpd`], fetching only a deferred
+    /// parses the playlist URI and archives it; the DASH line expands
+    /// the representation — [`crate::mpd`], fetching only a deferred
     /// sidx indexRange), walk the SSRF line over its segment/init
     /// URLs, pre-expand its keys (HLS: task cache + DB rows + fetch,
     /// then persist + id load-back; DASH: plaintext plan — DRM is
     /// refused at parse), build the crypto plan, resume from the
     /// ledger, drive the (a)/(b) layer with decrypt-as-consume.
     /// Returns the run result + archive file name.
+    ///
+    /// The preview registry is updated here, before any segment
+    /// traffic: the archived playlist is the preview's render input
+    /// and the track's cursor is the bytes-on-disk face.
     #[allow(clippy::too_many_arguments)]
     async fn run_track(
         &self,
@@ -749,9 +811,9 @@ impl MediaDownload {
         host_cache: &mut HostVerdictCache,
         track_cfg: &TrackFetchConfig,
     ) -> Result<(TrackRunResult, String), MediaError> {
-        let (media, track_base, crypto) = match source {
+        let (media, track_base, crypto, playlist_body) = match source {
             TrackSource::Hls => {
-                let (m, c, t) = self
+                let (m, c, t, body) = self
                     .prepare_hls_track(
                         planned,
                         base_url,
@@ -762,7 +824,7 @@ impl MediaDownload {
                         host_cache,
                     )
                     .await?;
-                (m, c, t)
+                (m, c, t, Some(body))
             }
             TrackSource::Dash {
                 mpd,
@@ -775,9 +837,43 @@ impl MediaDownload {
                 // 0.3 DASH keys = none: ContentProtection was refused at
                 // parse; the crypto plan is plaintext by construction.
                 let crypto = TrackCrypto::plain(m.segments.len(), m.init_sections.len());
-                (m, t, crypto)
+                (m, t, crypto, None)
             }
         };
+        let archive_file = archive_name(&planned.label, guess_archive_ext(&media));
+        let init_files: Vec<String> = media
+            .init_sections
+            .iter()
+            .map(|init| init.filename(&planned.label))
+            .collect();
+        let prefix = Arc::new(SegmentPrefix::new(
+            media.segments.len(),
+            playlist_body.is_some(),
+        ));
+        if let Some(body) = &playlist_body {
+            crate::staging::write_file(&track_playlist_path(gid_dir, &planned.label), body)?;
+        }
+        if let Some(feed) = &self.preview
+            && !feed.start(
+                &planned.label,
+                FeedTrackRun {
+                    archive: archive_file.clone(),
+                    init_files,
+                    prefix: Arc::clone(&prefix),
+                },
+            )
+        {
+            tracing::warn!(
+                target: "taiji::media::mediadl",
+                track = %planned.label,
+                "preview registry has no planned entry for the track"
+            );
+        }
+        if let Some(feed) = &self.preview {
+            feed.write_plan_file(gid_dir)?;
+        }
+        let mut track_cfg = track_cfg.clone();
+        track_cfg.prefix = Some(prefix);
         self.drive_track(
             planned,
             &media,
@@ -786,15 +882,17 @@ impl MediaDownload {
             ssrf_policy,
             resolver,
             host_cache,
-            track_cfg,
+            &track_cfg,
             ledger,
             gid_dir,
+            &archive_file,
         )
         .await
     }
 
     /// The HLS preparation half: playlist fetch (+ the
-    /// SSRF check before the GET) + parse + key pre-expand.
+    /// SSRF check before the GET) + parse + key pre-expand. The raw
+    /// playlist body rides back out for the preview's archive copy.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_hls_track(
         &self,
@@ -810,6 +908,7 @@ impl MediaDownload {
             crate::m3u8::MediaPlaylist,
             taiji_http::reqwest::Url,
             TrackCrypto,
+            Vec<u8>,
         ),
         MediaError,
     > {
@@ -863,7 +962,7 @@ impl MediaDownload {
         let rows = ledger.load_media_keys(&self.gid).await?;
         key_table.adopt_ids(&rows);
         let crypto = build_track_crypto(&media, &resolved, key_table)?;
-        Ok((media, track_base, crypto))
+        Ok((media, track_base, crypto, bytes))
     }
 
     /// The DASH preparation half: expand the planned
@@ -924,7 +1023,9 @@ impl MediaDownload {
     /// judgment of record for DASH too), the resume face and both
     /// layer drivers. `track_base` resolves relative URIs; a DASH
     /// synthetic playlist carries absolute URIs, so the base is the
-    /// manifest URL and the join is the identity.
+    /// manifest URL and the join is the identity. `archive_file` is
+    /// the archive's staging name (resolved by the caller from the
+    /// same name faces, so the preview registry and the run agree).
     #[expect(
         clippy::too_many_arguments,
         reason = "the track-driver face carries the whole per-track surface explicitly (base precedent: launch_worker)"
@@ -941,6 +1042,7 @@ impl MediaDownload {
         track_cfg: &TrackFetchConfig,
         ledger: &dyn MediaLedger,
         gid_dir: &std::path::Path,
+        archive_file: &str,
     ) -> Result<(TrackRunResult, String), MediaError> {
         let resolved = |uri: &str| resolve_uri(track_base, uri).unwrap_or_else(|_| uri.to_string());
 
@@ -955,9 +1057,7 @@ impl MediaDownload {
             check_uri(&resolved(&init.uri), ssrf_policy, resolver, host_cache).await?;
         }
 
-        let ext = guess_archive_ext(media);
-        let archive_file = archive_name(&planned.label, ext);
-        let archive_path = gid_dir.join(&archive_file);
+        let archive_path = gid_dir.join(archive_file);
 
         // Resume face: ledger rows back into a TrackRunResult.
         let resume = match ledger.load_track(&self.gid, planned.track_idx).await? {
@@ -1008,7 +1108,16 @@ impl MediaDownload {
                 .await?
             }
         };
-        Ok((run, archive_file))
+        Ok((run, archive_file.to_string()))
+    }
+}
+
+/// The preview's variant facts off the master-playlist row.
+fn preview_variant_of(variant: &crate::m3u8::model::Variant) -> PreviewVariant {
+    PreviewVariant {
+        bandwidth: Some(variant.bandwidth),
+        resolution: variant.resolution,
+        codecs: variant.codecs.clone(),
     }
 }
 

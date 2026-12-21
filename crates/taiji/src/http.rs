@@ -1149,7 +1149,7 @@ impl HttpArgs {
     /// the dedicated slot registered first yields "dedicated > all > no
     /// proxy". The `--no-proxy` bypass = the caller drops this resolution
     /// result (a payload with zero proxy keys).
-    fn resolved_proxies(&self) -> Result<ProxySlots, String> {
+    pub(crate) fn resolved_proxies(&self) -> Result<ProxySlots, String> {
         let given = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
         // A single all-slot source (the batch-C rule unchanged).
         if given(&self.all_proxy) && given(&self.http_proxy) {
@@ -1315,14 +1315,15 @@ fn is_ftp_uri(uri: &str) -> bool {
 }
 
 /// The proxy-slot resolution product (the addUri payload projection;
-/// `None` = the key absent).
-struct ProxySlots {
+/// `None` = the key absent). Shared with the `media download` face,
+/// which relays the same two slots into the addMedia options.
+pub(crate) struct ProxySlots {
     /// The all slot (the `--all-proxy` union `--http-proxy` mapping;
     /// http+https targets).
-    all_proxy: Option<String>,
+    pub(crate) all_proxy: Option<String>,
     /// The https dedicated slot (`--https-proxy`; effective order =
     /// dedicated slot > all slot).
-    https_proxy: Option<String>,
+    pub(crate) https_proxy: Option<String>,
 }
 
 /// Proxy-URL credential folding (the userinfo single-carrier form —

@@ -109,15 +109,15 @@ fn method_surface_is_frozen() {
         // (the taiji.* namespace; the createTorrent write face —
         // mechanical completion follows the same note).
         "taiji.createTorrent",
-        // (the taiji.* namespace; the media line's four methods:
-        // addMedia/probeMedia write faces (probe =
-        // the action face), getMediaFormats the read-only query,
-        // stopRecording the registration+dispatch face whose LIVE
-        // execution lands in 0.4 — mechanical completion follows the
-        // same note rule).
+        // (the taiji.* namespace; the media line: addMedia/probeMedia
+        // write faces (probe = the action face), getMediaFormats and
+        // getMediaPreview the read-only queries, stopRecording the
+        // registration+dispatch face whose LIVE execution lands in
+        // 0.4 — mechanical completion follows the same note rule).
         "taiji.addMedia",
         "taiji.probeMedia",
         "taiji.getMediaFormats",
+        "taiji.getMediaPreview",
         "taiji.stopRecording",
         // (the taiji.* namespace; the media line's fifth face —
         // the destructive archive clear, read_only=false —

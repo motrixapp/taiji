@@ -82,6 +82,7 @@ pub mod mpd;
 pub mod options;
 pub mod phase;
 pub mod precheck;
+pub mod preview;
 pub mod probe;
 pub mod process;
 pub mod progress;
@@ -145,6 +146,11 @@ pub use precheck::{
     DiskVerdict, FallbackNeed, PRECHECK_MARGIN_BYTES, StartVerdict, disk_precheck, peak_need,
     sidecar_start_precheck, volume_free_bytes,
 };
+pub use preview::{
+    FeedTrack, FeedTrackRun, FeedTrackState, PlanFile, PlanFileTrack, PlanTrack, PrefixSnapshot,
+    PreviewFeed, PreviewMaterial, PreviewPlan, PreviewStatus, PreviewTrackInfo, PreviewVariant,
+    SegmentPrefix, materialize_preview, plan_from_ledger,
+};
 pub use probe::{DURATION_TOLERANCE, ExpectedMeta, ExpectedTrack, ProbeReport, probe_product};
 pub use process::{
     DEFAULT_STALL_TIMEOUT, FFMPEG_LIMITS, FFPROBE_LIMITS, MAX_ALLOC_BYTES, MediaBin, MediaChild,
@@ -162,7 +168,7 @@ pub use ssrf::{
 pub use staging::{
     STAGING_DIR_NAME, WATERMARK_INTERVAL, archive_name, create_staging_dir, ensure_same_volume,
     gc_orphan_gids, reconcile_boundary, remove_staging, same_volume, staging_gid_dir,
-    staging_permissions_ok, staging_usage_bytes,
+    staging_permissions_ok, staging_usage_bytes, track_playlist_path,
 };
 pub use synth::{
     Channel, MuxerPreference, NativeSupport, OutputFormat, Phase, SynthesisConfig, SynthesisReport,

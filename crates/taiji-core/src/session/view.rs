@@ -503,8 +503,10 @@ pub struct MediaTrackView {
     pub kind: String,
     /// Track liveness ([`MediaTrackState`]).
     pub state: MediaTrackState,
-    /// Segments done of total (`done/total` accounting basis: the
-    /// persisted bitmap prefix).
+    /// Segments done of total. While a track's ordered-append driver
+    /// runs, its live cursor moves the count per segment; a track that
+    /// writes positionally (or has not started in this run) shows its
+    /// last track-boundary note's count.
     pub segments_done: usize,
     pub segments_total: usize,
 }

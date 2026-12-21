@@ -3138,6 +3138,9 @@ pub(super) mod http_task;
 mod lifecycle;
 mod magnet;
 mod media_admission;
+/// `taiji.getMediaPreview`: the play-while-downloading face over the
+/// media task's registry / ledger / staging tree.
+mod media_preview;
 /// The media task family's actor glue: the Job payload, the
 /// addMedia option-parse face, and the driver spawn; the pipeline is
 /// `crate::session::media`.

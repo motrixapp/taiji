@@ -3883,7 +3883,14 @@ impl SessionActor {
         } else {
             cookies_from_specs(&mj.cookie_specs)
         };
-        let opts = http_task::HttpTaskOpts::default().with_session_interface(self.global.interface);
+        // The converted task keeps the media task's request face (headers,
+        // proxy, trust, timeouts, retry budget) and its egress bind. The
+        // structured cookies it inherits stay authoritative: a manual
+        // `Cookie:` line yields to them here as on the media run.
+        let mut opts = http_task::HttpTaskOpts::from(&*mj.cfg.request);
+        opts.headers =
+            crate::session::media::media_request_headers(&mj.cfg.request, &mj.cfg.cookies);
+        let opts = opts.with_session_interface(self.global.interface);
         let row =
             http_task::fresh_http_row(gid, url.clone(), &dir, out.clone(), &opts, self.row_seq());
         let (row, cookies) = if let Some(writer) = &self.persist {
@@ -4046,6 +4053,7 @@ impl SessionActor {
         let mut cfg = crate::session::media::media_config_from_row(&row);
         cfg.gid = gid.to_string();
         cfg.persist = self.persist.clone();
+        cfg.bind_egress(self.global.interface);
         self.jobs.insert(
             gid,
             Job::Media(Box::new(media_task::MediaJob {
@@ -4148,6 +4156,7 @@ impl SessionActor {
             let mut cfg = crate::session::media::media_config_from_row(&row);
             cfg.gid = gid.to_string();
             cfg.persist = self.persist.clone();
+            cfg.bind_egress(self.global.interface);
             self.jobs.insert(
                 gid,
                 Job::Media(Box::new(media_task::MediaJob {

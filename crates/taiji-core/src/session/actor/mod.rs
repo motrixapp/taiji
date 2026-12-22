@@ -1721,7 +1721,16 @@ fn validate_checksum_value(v: &str) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Live receipt for the last forceRecheck. Never reconstructed from a
+/// previous session's resume bitmap or estimated download counters.
+struct RecheckReceipt {
+    status: &'static str,
+    verified: usize,
+    total: usize,
+}
+
 struct TorrentJob {
+    last_recheck: Option<RecheckReceipt>,
     /// Written pieces handed over by a reopened seed in a session without
     /// SQLite. The destination guards against a subsequent dir-only change.
     reopened_progress: Option<(PathBuf, crate::engine::PresetProgress)>,
@@ -3122,6 +3131,7 @@ use views::{group_tiers, random_session_id};
 mod tests;
 
 mod admission_order;
+mod bind_storage;
 mod commands;
 mod config_commit;
 mod discovery;

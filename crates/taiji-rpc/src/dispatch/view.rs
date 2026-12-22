@@ -101,9 +101,9 @@ pub(crate) fn encode_reply(reply: CommandReply) -> Result<Value, CommandReply> {
         } => Ok(
             json!({ "data": crate::base64::encode(&data), "awaitingSelection": awaiting_selection, "manifest": super::manifest::encode(*manifest) }),
         ),
-        CommandReply::TorrentResult { gid, status, error_message } => Ok(status.map_or(
+        CommandReply::TorrentResult { gid, info_hash, status, error_message } => Ok(status.map_or(
             serde_json::Value::Null, |status| json!({ "gid": gid.to_string(),
-                "status": crate::aria2::status::status_word(status), "errorMessage": error_message })
+                "infoHash": info_hash, "status": crate::aria2::status::status_word(status), "errorMessage": error_message })
         )),
         CommandReply::HttpOutput(output) => {
             let state = crate::aria2::status::http_output_phase_word(output.phase);
@@ -212,7 +212,7 @@ pub(crate) fn encode_reply(reply: CommandReply) -> Result<Value, CommandReply> {
         // getDiskTier: `{"tier": name}` object form (same shape as
         // getSchedulerPolicy; the tier value space = DiskTier::NAMES,
         // same source as the config_json `disk_tier` value).
-        CommandReply::DiskTier { tier } => Ok(json!({ "tier": tier.name() })),
+        CommandReply::DiskTier { tier, automatic } => Ok(json!({ "tier": tier.name(), "automatic": automatic })),
         // getCapabilities: schema_version=1 structured capability
         // discovery (taiji.* extension surface, camelCase keys; the
         // payload is generated declaratively by the core policy/feature
@@ -337,6 +337,30 @@ fn torrent_percent_encode(bytes: &[u8]) -> String {
 /// — this layer no longer outputs it.
 pub(crate) fn native_status_entry_json(v: &TorrentStatusView) -> Value {
     let mut value = status_entry_json(v);
+    if v.status == taiji_core::session::StatusKind::Error
+        && let Some(failure) = &v.error_engine
+    {
+        value["errorKind"] = json!(failure.code);
+    }
+    if let Some(scheduling) = v.scheduling {
+        use taiji_core::session::TaskPool;
+        let pool = match scheduling.pool {
+            TaskPool::Download => "download",
+            TaskPool::Check => "check",
+            TaskPool::Seed => "seed",
+            TaskPool::Synthesis => "synthesis",
+        };
+        let mut state = json!({
+            "pool": pool,
+            "waiting": scheduling.waiting,
+            "paused": scheduling.paused,
+        });
+        if let (Some(checked), Some(total)) = (scheduling.checked_pieces, scheduling.total_pieces) {
+            state["checkedPieces"] = json!(checked);
+            state["totalPieces"] = json!(total);
+        }
+        value["scheduling"] = state;
+    }
     if let Some(bt) = &v.bittorrent {
         let identity = bt
             .v1_info_hash
@@ -369,7 +393,8 @@ pub(crate) fn status_entry_json(v: &TorrentStatusView) -> Value {
         // etc.); without a structured code the core merged surface holds
         // (0/31/1). The mapping's single source is
         // [`crate::aria2::error::http_numeric_code`].
-        let numeric = match &v.error_engine {
+        // The compatibility face has always flattened media failures to 1.
+        let numeric = match v.error_engine.as_ref().filter(|_| v.media.is_none()) {
             Some(f) => {
                 let kind = engine_kind(f.kind);
                 let n = crate::aria2::error::http_numeric_code(&f.code, kind);
@@ -724,38 +749,7 @@ pub(crate) fn num_clamp(num: i64) -> u32 {
     u32::try_from(num).unwrap_or(u32::MAX)
 }
 
-/// Pagination interval (direct translation of aria2 getPaginationRange,
-/// RpcMethodImpl.h): num<=0 -> empty; negative offset counts from the
-/// tail (tempoffset = offset + size; offset then moves back num-1,
-/// clamped to 0 with num shrunk); a positive offset past the end ->
-/// empty. Returns the half-open interval (start, end).
-/// Security fix: all arithmetic is saturating — offset/num are remote
-/// i64 inputs; `offset + num` used to wrap negative at num=i64::MAX,
-/// panicking on the `views[start..0]` slice (release wrap / debug
-/// overflow panic — a remote DoS).
-pub(crate) fn pagination_range(offset: i64, num: i64, size: i64) -> Option<(usize, usize)> {
-    if num <= 0 {
-        return None;
-    }
-    let mut offset = offset;
-    let mut num = num;
-    let size = size.max(0);
-    if offset < 0 {
-        let tempoffset = offset.saturating_add(size);
-        if tempoffset < 0 {
-            return None;
-        }
-        offset = tempoffset.saturating_sub(num - 1);
-        if offset < 0 {
-            offset = 0;
-            num = tempoffset.saturating_add(1);
-        }
-    } else if size <= offset {
-        return None;
-    }
-    let last = offset.saturating_add(num).min(size);
-    Some((offset.max(0) as usize, last.max(0) as usize))
-}
+pub(crate) use taiji_core::session::pagination_range;
 
 /// tell* list rendering: slice for pagination + reverse for negative
 /// offset (direct translation of AbstractPaginationRpcMethod::process's

@@ -219,11 +219,10 @@ struct QueryParams {
     /// The keys filter (GidKeys/KeysOnly/PagedKeys shapes; empty = all fields).
     keys: Vec<String>,
     /// The pagination offset (raw i64; negative = counting from the
-    /// tail, reversed at rendering).
+    /// tail, reversed by the actor).
     offset: i64,
     /// The pagination num (raw i64; command construction clamps to the
-    /// u32 payload via `num_clamp`, rendering uses the raw value — both
-    /// accounting points of the original branch, kept verbatim).
+    /// u32 payload via `num_clamp` before the actor builds views).
     num: i64,
 }
 
@@ -397,8 +396,8 @@ pub(crate) const QUERY_METHODS: &[QueryEntry] = &[
         render: |reply, p| match reply {
             CommandReply::StatusList(views) => Ok(super::view::render_status_list_for(
                 views,
-                Some(p.offset),
-                Some(p.num),
+                None,
+                None,
                 &p.keys,
                 p.native_identity,
             )),
@@ -417,8 +416,8 @@ pub(crate) const QUERY_METHODS: &[QueryEntry] = &[
         render: |reply, p| match reply {
             CommandReply::StatusList(views) => Ok(super::view::render_status_list_for(
                 views,
-                Some(p.offset),
-                Some(p.num),
+                None,
+                None,
                 &p.keys,
                 p.native_identity,
             )),
@@ -835,6 +834,28 @@ pub(crate) async fn execute_session_method(
                 // progress-preserving).
                 let gid = gid_param(&params, 0)?;
                 if method == "taiji.moveStorage" {
+                    // The disjoint object shape fails closed with older
+                    // engines, which only accept a directory string.
+                    if let Some(Value::Object(binding)) = params.get(1) {
+                        let (Some(source), Some(target), Some(multi_file), Some(preflight)) = (
+                            binding.get("source").and_then(Value::as_str),
+                            binding.get("target").and_then(Value::as_str),
+                            binding.get("multiFile").and_then(Value::as_bool),
+                            binding.get("preflight").and_then(Value::as_bool),
+                        ) else {
+                            return Err(param_error(1, true));
+                        };
+                        if binding.len() != 4 || params.len() != 2 {
+                            return Err(param_error(1, true));
+                        }
+                        return Ok(SessionCommand::BindStorage {
+                            gid,
+                            source: source.to_owned(),
+                            target: target.to_owned(),
+                            multi_file,
+                            preflight,
+                        });
+                    }
                     let Some(Value::String(dir)) = params.get(1) else {
                         return Err(param_error(1, true));
                     };
@@ -1040,7 +1061,7 @@ pub(crate) async fn execute_session_method(
             "taiji.getDiskTier" | "taiji.setDiskTier" => {
                 // The disk-tier pair (the taiji.* namespace camelCase).
                 // Shapes: get(gid); set(gid, tier) — tier = a tier-name
-                // string ("throughput"|"ssd-protect"|"hdd-sequential",
+                // string ("auto" clears the override; otherwise use
                 // the DiskTier::NAMES value domain; case-insensitive like
                 // the core parser). Unknown names fail explicitly (no
                 // silent fallback to the default tier); prealloc affects
@@ -1055,11 +1076,13 @@ pub(crate) async fn execute_session_method(
                     Some(Value::String(s)) => s.clone(),
                     Some(_) => return Err(param_error(1, false)),
                 };
-                let tier = name
-                    .parse::<taiji_core::engine::DiskTier>()
-                    .map_err(|_| {
+                let tier = if name.trim().eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(name.parse::<taiji_core::engine::DiskTier>().map_err(|_| {
                         RpcError::unknown_disk_tier(&name, taiji_core::engine::DiskTier::NAMES)
-                    })?;
+                    })?)
+                };
                 Ok(SessionCommand::SetDiskTier { gid, tier })
             }
             "taiji.addMedia" => {

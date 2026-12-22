@@ -22,6 +22,25 @@ pub(crate) const MAX_RESULT_FILES: usize = 256;
 impl SessionActor {
     // ---- query-face view assembly ----
 
+    pub(super) fn scheduled_view(
+        &self,
+        mut view: TorrentStatusView,
+        location: Location,
+    ) -> TorrentStatusView {
+        view.scheduling = self.queue.scheduling(view.gid, location);
+        if let Some(state) = &mut view.scheduling
+            && state.pool == crate::session::TaskPool::Check
+            && !state.waiting
+            && view.num_pieces > 0
+            && let Some(progress) = self.checking_progress.get(&view.gid)
+        {
+            let checked = progress.load(std::sync::atomic::Ordering::Relaxed);
+            state.checked_pieces = Some(checked.min(view.num_pieces));
+            state.total_pieces = Some(view.num_pieces);
+        }
+        view
+    }
+
     /// Base view for the waiting/metadata stages (no live readings;
     /// full fields once metadata is available).
     pub(super) fn base_status_view(&self, gid: Gid, status: StatusKind) -> TorrentStatusView {

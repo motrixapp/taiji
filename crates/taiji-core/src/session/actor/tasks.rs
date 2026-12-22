@@ -1356,6 +1356,9 @@ impl SessionActor {
         // single mapping source).
         let engine_code = match &outcome {
             TaskOutcome::Http(end) => end.error_engine.clone(),
+            TaskOutcome::Media(crate::session::media::MediaEnd::Failed { code, .. }) => {
+                Some(super::super::EngineFailure::bare(code.as_str()))
+            }
             _ => None,
         };
         // The magnet in-place upgrade event carries the upgrade product —
@@ -1892,6 +1895,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                last_recheck: None,
                 reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::new(meta),
@@ -2002,6 +2006,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                last_recheck: None,
                 reopened_progress: None,
                 selection_info: cfg.selection_pending.then(|| Arc::clone(&meta)),
                 metainfo: Arc::clone(&meta),
@@ -2230,6 +2235,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                last_recheck: None,
                 reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::clone(&meta),
@@ -3028,6 +3034,7 @@ impl SessionActor {
         self.jobs.insert(
             gid,
             Job::Torrent(Box::new(TorrentJob {
+                last_recheck: None,
                 reopened_progress: None,
                 selection_info: None,
                 metainfo: Arc::clone(&meta),
@@ -3109,8 +3116,19 @@ impl SessionActor {
         // (the measured bitmap at RecheckDone re-routes; the mark would
         // only mislead the waiting face in between).
         self.seed_parked.remove(&gid);
-        self.persist_transition(gid, TaskPhase::Checking).await;
+        // A crash during a user-paused verification must not authorize
+        // downloads or seeding at the next bootstrap.
+        self.persist_transition(
+            gid,
+            if paused {
+                TaskPhase::Paused
+            } else {
+                TaskPhase::Checking
+            },
+        )
+        .await;
         if let Some(Job::Torrent(job)) = self.jobs.get_mut(&gid) {
+            job.last_recheck = None;
             job.reopened_progress = None;
         }
         self.queue.insert_check_pending(gid, paused);
@@ -3256,6 +3274,15 @@ impl SessionActor {
             Ok(o) => super::super::recheck::recheck_outcome_complete(&tj.metainfo.meta, o),
             Err(_) => false,
         };
+        let mut receipt = RecheckReceipt {
+            status: "failed",
+            verified: 0,
+            total: 0,
+        };
+        if let Ok(o) = &outcome {
+            receipt.verified = o.verified;
+            receipt.total = o.total;
+        }
         // Progress row write-back (count history preserved, only the
         // bitfield/piece_length overwritten — same as the bootstrap recovery
         // path's write-back; no
@@ -3289,6 +3316,13 @@ impl SessionActor {
             if let Some(mut progress) = progress {
                 match outcome {
                     Ok(mut o) => {
+                        receipt.status = if !o.suspended_files.is_empty() {
+                            "unverified"
+                        } else if measured_complete {
+                            "complete"
+                        } else {
+                            "incomplete"
+                        };
                         super::super::recheck::preserve_suspended_v2_bits(
                             &mut o.v2_file_bits,
                             progress.v2_file_bits.as_deref(),
@@ -3314,10 +3348,14 @@ impl SessionActor {
                     }
                 }
                 if let Err(e) = persist.upsert_torrent_progress(progress).await {
+                    receipt.status = "failed";
                     warn!(target: "taiji::core::session", gid = %gid_hex, %e,
                         "recheck progress row write failed");
                 }
             }
+        }
+        if let Some(Job::Torrent(job)) = self.jobs.get_mut(&gid) {
+            job.last_recheck = Some(receipt);
         }
         // Measured-bitmap routing (the two-branch table in this
         // function's doc). Row-state advance rides each arm: the seed
@@ -3442,6 +3480,21 @@ impl SessionActor {
                     .reserved_entry(gid)
                     .map(|e| e.paused)
                     .unwrap_or(false);
+                // Only an explicit check of a previously paused, fully
+                // selected task may pass its own startup hold. The pause
+                // intent persists through the check; no writer is resumed.
+                if self.awaiting_torrent_selection(gid)
+                    || self
+                        .queue
+                        .startup_held
+                        .get(&gid)
+                        .is_some_and(|resume| *resume || !paused)
+                {
+                    return Err(SessionError::failed(
+                        "forceRecheck: startup authorization pending",
+                    ));
+                }
+                self.queue.startup_held.remove(&gid);
                 self.queue.remove_reserved(gid);
                 // War 2: park into check_pending (the spawn is
                 // budget-gated — park_check's trailing pump promotes

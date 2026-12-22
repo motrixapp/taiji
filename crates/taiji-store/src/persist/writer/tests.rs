@@ -1203,6 +1203,14 @@ async fn download_result_insert_purge_remove_load() {
         PersistOutcome::Written
     );
     // Read-back: terminal rows hit; active rows unreadable (None).
+    let outcome = ok(handle.load_torrent_outcome(done_gid).await, "v2 result");
+    assert_eq!(outcome.and_then(|o| o.info_hash), Some("ab".repeat(32)));
+    let mut hybrid = torrent_row(done_gid, "error", 9);
+    hybrid.kind = "hybrid".into();
+    hybrid.v1_infohash = Some(vec![0xcd; 20]);
+    ok(handle.insert_download_result(hybrid).await, "hybrid result");
+    let outcome = ok(handle.load_torrent_outcome(done_gid).await, "hybrid result");
+    assert_eq!(outcome.and_then(|o| o.info_hash), Some("cd".repeat(20)));
     let loaded = ok(handle.load_download_result(done_gid).await, "load result");
     assert_eq!(loaded.map(|r| r.state), Some("error".into()));
     assert!(ok(handle.load_download_result(live_gid).await, "load live").is_none());

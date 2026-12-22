@@ -36,18 +36,24 @@ impl SessionActor {
             .load_torrent_outcome(&gid.to_string())
             .await
             .map_err(|e| super::SessionError::failed(e.to_string()))?;
-        let (status, error_message) = match outcome {
-            Some((TaskPhase::Done, message)) => (Some(StatusKind::Complete), message),
-            Some((TaskPhase::Error, message)) => (Some(StatusKind::Error), message),
-            Some((phase, _)) => {
-                return Err(super::SessionError::failed(format!(
-                    "unexpected terminal phase {phase:?}"
-                )));
+        let (status, error_message, info_hash) = match outcome {
+            Some(result) => {
+                let status = match result.phase {
+                    TaskPhase::Done => StatusKind::Complete,
+                    TaskPhase::Error => StatusKind::Error,
+                    phase => {
+                        return Err(super::SessionError::failed(format!(
+                            "unexpected terminal phase {phase:?}"
+                        )));
+                    }
+                };
+                (Some(status), result.error_message, result.info_hash)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         Ok(super::CommandReply::TorrentResult {
             gid,
+            info_hash,
             status,
             error_message,
         })

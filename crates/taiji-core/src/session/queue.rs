@@ -28,6 +28,7 @@ use crate::gid::Gid;
 
 use super::command::OffsetMode;
 use super::view::{DownloadResultEntry, StatusKind};
+use super::{TaskPool, TaskScheduling};
 
 /// Waiting-queue length cap: aria2 has no such cap; this guards against
 /// an RPC queue flood (entries themselves are lightweight — the cap
@@ -126,6 +127,7 @@ struct SynthesisPark {
 /// these 1:1 onto base views; the four-pool observation face).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WaitingMember {
+    pub location: Location,
     pub gid: Gid,
     pub status: StatusKind,
 }
@@ -759,6 +761,11 @@ impl QueueMan {
         for e in &self.reserved {
             out.push(WaitingMember {
                 gid: e.gid,
+                location: if e.paused {
+                    Location::ReservedPaused
+                } else {
+                    Location::Reserved
+                },
                 status: if e.paused {
                     StatusKind::Paused
                 } else {
@@ -769,22 +776,53 @@ impl QueueMan {
         for e in &self.check_pending {
             out.push(WaitingMember {
                 gid: e.gid,
+                location: if e.paused {
+                    Location::CheckingPaused
+                } else {
+                    Location::Checking
+                },
                 status: StatusKind::Checking,
             });
         }
         for gid in &self.seed_wait {
             out.push(WaitingMember {
                 gid: *gid,
+                location: Location::SeedWaiting,
                 status: StatusKind::Seeding,
             });
         }
         for p in &self.proc_wait {
             out.push(WaitingMember {
                 gid: p.gid,
+                location: Location::SynthesisWaiting,
                 status: StatusKind::Waiting,
             });
         }
         out
+    }
+
+    /// List callers already have the location. Avoid searching every
+    /// FIFO again per row, especially for large batches of waiting jobs.
+    pub(crate) fn scheduling(&self, gid: Gid, location: Location) -> Option<TaskScheduling> {
+        use Location::*;
+        let (pool, waiting, paused) = match location {
+            Active => (TaskPool::Download, false, false),
+            Reserved | ReservedPaused => (TaskPool::Download, true, location == ReservedPaused),
+            Checking | CheckingPaused => match self.checking.get(&gid) {
+                Some(paused) => (TaskPool::Check, false, *paused),
+                None => (TaskPool::Check, true, location == CheckingPaused),
+            },
+            Seeding => (TaskPool::Seed, false, false),
+            SeedWaiting => (TaskPool::Seed, true, false),
+            Synthesizing => (TaskPool::Synthesis, false, false),
+            SynthesisWaiting => (TaskPool::Synthesis, true, false),
+            Result => return None,
+        };
+        Some(TaskScheduling::new(
+            pool,
+            waiting,
+            paused || self.startup_held.contains_key(&gid),
+        ))
     }
 
     pub(crate) fn waiting_len(&self) -> usize {
@@ -2608,6 +2646,31 @@ mod tests {
             ],
             "segment-order/state matrix drift (final order = reserved ++ check_pending ++ seed_wait ++ proc_wait)"
         );
+
+        for member in q.waiting_snapshot() {
+            let state = q
+                .scheduling(member.gid, member.location)
+                .unwrap_or_else(|| panic!("waiting state"));
+            assert_eq!(Some(member.location), q.find(member.gid));
+            assert!(state.waiting);
+            assert_eq!(state.paused, matches!(member.gid.as_u64(), 2 | 12));
+            assert_eq!(
+                state.pool,
+                match member.gid.as_u64() {
+                    1..=3 => TaskPool::Download,
+                    11 | 12 => TaskPool::Check,
+                    21 | 22 => TaskPool::Seed,
+                    _ => TaskPool::Synthesis,
+                }
+            );
+        }
+        q.insert_checking(g(99), true);
+        assert_eq!(
+            q.scheduling(g(99), Location::Checking),
+            Some(TaskScheduling::new(TaskPool::Check, false, true))
+        );
+        assert!(q.scheduling(g(99), Location::Result).is_none());
+        q.remove_checking(g(99));
 
         // Segment-internal FIFO: appends land at each segment's own
         // tail (no interleaving across segments).

@@ -2181,7 +2181,15 @@ fn main() {
     // the tracing subscriber initializes inside `run`, after the runtime
     // exists — the effective value is observable from the process's
     // thread-stack mappings (/proc/<pid>/maps anon sizes).
-    let stack_kb = taiji_io::knobs::thread_stack_kb();
+    // Unoptimized futures keep large temporaries in their poll frames.
+    // HTTP and media startup can exceed 1 MiB on macOS arm64 in debug builds.
+    // Use Tokio's usual worker stack there. Keep the release footprint and
+    // any explicit stack setting intact.
+    let stack_kb = if cfg!(debug_assertions) && std::env::var_os("BH_THREAD_STACK_KB").is_none() {
+        2048
+    } else {
+        taiji_io::knobs::thread_stack_kb()
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .thread_stack_size(stack_kb * 1024)

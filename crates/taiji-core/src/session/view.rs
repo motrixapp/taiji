@@ -323,7 +323,7 @@ pub enum EngineFailureKind {
 }
 
 /// Engine-side structured failure (a canonical `taiji.*` code + a
-/// subdivision dimension). Carried by HTTP error terminal states;
+/// subdivision dimension). Carried by HTTP and media terminal failures;
 /// None = no structured code (merged into the numeric face in core).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineFailure {
@@ -545,6 +545,8 @@ pub struct GlobalStatView {
 /// DownloadResult table entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentStatusView {
+    /// Runtime membership. Absent on terminal results.
+    pub scheduling: Option<super::TaskScheduling>,
     pub gid: Gid,
     pub status: StatusKind,
     /// Known total (metainfo total length; 0 during the magnet/url
@@ -634,6 +636,7 @@ impl TorrentStatusView {
     /// length fields + zero values elsewhere).
     pub fn minimal(gid: Gid, status: StatusKind, total: u64, completed: u64) -> TorrentStatusView {
         TorrentStatusView {
+            scheduling: None,
             gid,
             status,
             total_length: total,

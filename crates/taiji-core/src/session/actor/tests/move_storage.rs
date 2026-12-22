@@ -905,3 +905,83 @@ async fn save_retries_an_uncommitted_dormant_http_move() {
     drop(writer);
     ok(join.await, "writer stop");
 }
+
+#[tokio::test]
+async fn move_storage_host_binding_is_idempotent_and_recheck_returns_measured_proof() {
+    let dir_a = temp_dir("host-storage-a");
+    let dir_b = temp_dir("host-storage-b");
+    let db = tmp_db("host-storage");
+    let data = vec![7u8; 128 * 1024];
+    let bytes = build_v2_torrent(&data, &dead_tracker());
+    let (persist, writer) = ok(TestPersistWriter::spawn(db.clone()).await, "spawn writer");
+    let (handle, join) = SessionActor::spawn_with_persist(SessionOptions::default(), Some(persist));
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddTorrent {
+                torrent: bytes,
+                options: BTreeMap::from([
+                    ("pause".to_string(), "true".to_string()),
+                    ("dir".to_string(), dir_a.display().to_string()),
+                    (
+                        "motrix-output-paths".to_string(),
+                        r#"{"0":"old.bin"}"#.to_string(),
+                    ),
+                ]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let source = dir_a.join("old.bin");
+    let target = dir_b.join("final.bin");
+    ok(std::fs::write(&source, &data), "payload");
+    let bind = |preflight| SessionCommand::BindStorage {
+        gid: gid.to_string(),
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        multi_file: false,
+        preflight,
+    };
+    ok(call(&handle, bind(true)).await, "preflight");
+    assert!(call(&handle, bind(false)).await.is_err(), "missing target");
+    assert!(source.is_file());
+    ok(std::fs::rename(&source, &target), "host publication");
+    for _ in 0..2 {
+        ok(call(&handle, bind(false)).await, "bind and replay");
+        let cfg = PersistedTaskConfig::from_json(&read_config_json(&db, &gid));
+        assert_eq!(cfg.dir, dir_b.display().to_string());
+        assert_eq!(cfg.file_renames.get(&0), Some(&PathBuf::from("final.bin")));
+    }
+    for expected in ["complete", "incomplete"] {
+        if expected == "incomplete" {
+            ok(std::fs::write(&target, vec![8u8; data.len()]), "corrupt");
+        }
+        ok(
+            call(
+                &handle,
+                SessionCommand::ForceRecheck {
+                    gid: gid.to_string(),
+                },
+            )
+            .await,
+            "check",
+        );
+        wait_until(|| async {
+            let reply = call(
+                &handle,
+                SessionCommand::GetOption {
+                    gid: gid.to_string(),
+                },
+            )
+            .await;
+            matches!(reply, Ok(CommandReply::Options(options)) if
+                options.get("recheck-status").is_some_and(|s| s == expected))
+        })
+        .await;
+        assert_eq!(read_row_state(&db, &gid.to_string()), "paused");
+    }
+    handle.shutdown().await;
+    ok(writer.await, "writer join");
+    ok(join.await, "actor join");
+}

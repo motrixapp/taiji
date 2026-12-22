@@ -857,22 +857,26 @@ impl SessionActor {
                 // entry).
                 let mut views = Vec::new();
                 for gid in self.queue.active_gids() {
-                    views.push(self.live_status_view(gid).await);
+                    let view = self.live_status_view(gid).await;
+                    views.push(self.scheduled_view(view, Location::Active));
                 }
                 for gid in self.queue.checking_gids() {
-                    views.push(self.checking_status_view(gid));
+                    let view = self.checking_status_view(gid);
+                    views.push(self.scheduled_view(view, Location::Checking));
                 }
                 for gid in self.queue.seeding_gids() {
-                    views.push(self.seeding_live_view(gid).await);
+                    let view = self.seeding_live_view(gid).await;
+                    views.push(self.scheduled_view(view, Location::Seeding));
                 }
                 for gid in self.queue.processing_gids() {
-                    views.push(self.live_status_view(gid).await);
+                    let view = self.live_status_view(gid).await;
+                    views.push(self.scheduled_view(view, Location::Synthesizing));
                 }
                 let _ = reply.send(Ok(CommandReply::StatusList(views)));
             }
             C::TellWaiting {
-                offset: _,
-                num: _,
+                offset,
+                num,
                 keys: _,
             } => {
                 // The unified waiting projection (the
@@ -886,27 +890,31 @@ impl SessionActor {
                 // gid exactly once — no parked task goes invisible (the
                 // no-invisible-task discipline, now the finalized face; pinned by
                 // the coverage tests).
-                let views = self
-                    .queue
-                    .waiting_snapshot()
-                    .into_iter()
-                    .map(|m| self.base_status_view(m.gid, m.status))
-                    .collect::<Vec<_>>();
+                let members = self.queue.waiting_snapshot();
+                let views = crate::session::scheduling::page(
+                    members.iter(),
+                    members.len(),
+                    offset,
+                    num,
+                    |m| self.scheduled_view(self.base_status_view(m.gid, m.status), m.location),
+                );
                 let _ = reply.send(Ok(CommandReply::StatusList(views)));
             }
             C::TellStopped {
-                offset: _,
-                num: _,
+                offset,
+                num,
                 keys: _,
             } => {
                 // Table order = completion order (DownloadResult append
                 // order; same shape as RequestGroupMan
                 // getDownloadResults).
-                let views = self
-                    .queue
-                    .results()
-                    .map(|r| self.result_status_view(r))
-                    .collect();
+                let views = crate::session::scheduling::page(
+                    self.queue.results(),
+                    self.queue.results().count(),
+                    offset,
+                    num,
+                    |r| self.result_status_view(r),
+                );
                 let _ = reply.send(Ok(CommandReply::StatusList(views)));
             }
             C::SaveSession => {
@@ -919,6 +927,18 @@ impl SessionActor {
             C::SystemListMethods => not_yet(reply, "system.listMethods"),
             C::SystemMulticall => not_yet(reply, "system.multicall"),
             C::SystemListNotifications => not_yet(reply, "system.listNotifications"),
+            C::BindStorage {
+                gid,
+                source,
+                target,
+                multi_file,
+                preflight,
+            } => {
+                let r = self
+                    .bind_storage(gid, source, target, multi_file, preflight)
+                    .await;
+                let _ = reply.send(r);
+            }
             C::MoveStorage { gid, dir } => {
                 // Storage migration: async acceptance — the
                 // journal + quiesce initiation land before the reply,
@@ -1819,30 +1839,28 @@ impl SessionActor {
     /// visible); the core layer always answers a known name.
     pub(super) fn get_disk_tier(&self, raw_gid: &str) -> Result<CommandReply, SessionError> {
         let gid = self.resolve_gid(raw_gid)?;
-        let tier = match self.jobs.get(&gid) {
-            Some(Job::Torrent(tj)) => {
-                taiji_store::disk_policy::DiskPolicy::resolve(tj.disk_tier.as_deref()).tier
-            }
-            _ => taiji_store::disk_policy::DiskTier::Throughput,
+        let configured = match self.jobs.get(&gid) {
+            Some(Job::Torrent(tj)) => tj.disk_tier.as_deref(),
+            _ => None,
         };
-        Ok(CommandReply::DiskTier { tier })
+        Ok(CommandReply::DiskTier {
+            tier: taiji_store::disk_policy::DiskPolicy::resolve(configured).tier,
+            automatic: configured.is_none(),
+        })
     }
 
     /// taiji.setDiskTier: per-torrent disk tier switch, torrent tasks
     /// only (metadata tasks are refused as in setSchedulerPolicy; only
-    /// the post-upgrade torrent face is editable). Order: live
-    /// `EngineCommand::SetDiskPolicy` on the running engine (IoGate
-    /// quota / flush cadence / write-merge window shift immediately;
-    /// waits for the engine command receipt) -> job mirror update ->
-    /// config_json rewrite (restored across restarts via
-    /// `DiskPolicy::resolve` in the activation chain). **prealloc/falloc
+    /// the post-upgrade torrent face is editable). Persist before applying
+    /// live changes and commit the mirror on success. Clearing an override
+    /// resolves the default through the same path as startup. **prealloc/falloc
     /// applies to new allocations only** (existing files were allocated
     /// when the pipeline was built; a running task never
     /// re-allocates).
     pub(super) async fn set_disk_tier(
         &mut self,
         raw_gid: String,
-        tier: taiji_store::disk_policy::DiskTier,
+        tier: Option<taiji_store::disk_policy::DiskTier>,
     ) -> Result<CommandReply, SessionError> {
         let gid = self.resolve_gid(&raw_gid)?;
         if !matches!(self.jobs.get(&gid), Some(Job::Torrent(_))) {
@@ -1850,14 +1868,14 @@ impl SessionActor {
                 "taiji.setDiskTier: requires a torrent task (GID#{gid})"
             )));
         }
-        let tier_name = tier.name().to_string();
+        let tier_name = tier.map(|t| t.name().to_string());
         let mut cand_cfg = self.job_config(&gid);
-        cand_cfg.disk_tier = Some(tier_name.clone());
+        cand_cfg.disk_tier = tier_name.clone();
         let prev_row = self.rows.get(&gid.to_string()).cloned();
         let committed_row = self
             .persist_torrent_candidate(gid, &cand_cfg, None, None)
             .await?;
-        let policy = tier.policy();
+        let policy = taiji_store::disk_policy::DiskPolicy::resolve(tier_name.as_deref());
         self.finish_live_torrent_commit(
             "taiji.setDiskTier",
             gid,
@@ -1866,12 +1884,12 @@ impl SessionActor {
             |engine| async move { engine.set_disk_policy(policy).await },
             |actor| {
                 if let Some(Job::Torrent(tj)) = actor.jobs.get_mut(&gid) {
-                    tj.disk_tier = Some(tier_name);
+                    tj.disk_tier = tier_name;
                 }
             },
         )
         .await?;
-        info!(target: "taiji::core::session", gid = %gid, tier = tier.name(),
+        info!(target: "taiji::core::session", gid = %gid, tier = tier.map_or("auto", |t| t.name()),
             "disk tier updated (live io-gate/flush/merge for running engine, \
              prealloc applies to new allocations only)");
         Ok(CommandReply::Accepted)
@@ -1916,11 +1934,15 @@ impl SessionActor {
                 "GID#{gid} terminal result is awaiting storage"
             )));
         }
-        let view = match self.queue.find(gid) {
-            Some(Location::Active) => self.live_status_view(gid).await,
+        let location = self
+            .queue
+            .find(gid)
+            .ok_or_else(|| SessionError::failed(format!("No such download for GID#{gid}")))?;
+        let view = match location {
+            Location::Active => self.live_status_view(gid).await,
             // In-recheck: active-semantics projection + check progress
             // (checked pieces x piece_length, clamped to total).
-            Some(Location::Checking | Location::CheckingPaused) => self.checking_status_view(gid),
+            Location::Checking | Location::CheckingPaused => self.checking_status_view(gid),
             // Seeding residence: the engine is live — the live view
             // face with the 'seeding' status (the projection
             // finalization: residence and seed_wait share
@@ -1928,28 +1950,28 @@ impl SessionActor {
             // of projecting residents as 'active' is closed).
             // The tellActive seeding segment shares this exact face
             // ([`Self::seeding_live_view`]).
-            Some(Location::Seeding) => self.seeding_live_view(gid).await,
+            Location::Seeding => self.seeding_live_view(gid).await,
             // Parked in the seed FIFO: the base view with the
             // 'seeding' extended status.
-            Some(Location::SeedWaiting) => self.base_status_view(gid, StatusKind::Seeding),
+            Location::SeedWaiting => self.base_status_view(gid, StatusKind::Seeding),
             // Synthesis pool: the driver is live —
             // the same live view as Active (the media sub-dictionary
             // carries the Processing/Verifying phases; the status
             // stays 'active', the numActive *meter* is
             // download-slots-only).
-            Some(Location::Synthesizing) => self.live_status_view(gid).await,
+            Location::Synthesizing => self.live_status_view(gid).await,
             // Parked at the synthesis gate: the base view with the
             // 'waiting' status — the existing value, zero extension
             // (the gate hang is an in-task phase, §4.3/§5).
-            Some(Location::SynthesisWaiting) => self.base_status_view(gid, StatusKind::Waiting),
-            Some(Location::Reserved | Location::ReservedPaused) => {
+            Location::SynthesisWaiting => self.base_status_view(gid, StatusKind::Waiting),
+            Location::Reserved | Location::ReservedPaused => {
                 let status = match self.queue.reserved_entry(gid) {
                     Some(e) if e.paused => StatusKind::Paused,
                     _ => StatusKind::Waiting,
                 };
                 self.base_status_view(gid, status)
             }
-            Some(Location::Result) => {
+            Location::Result => {
                 let entry = self
                     .queue
                     .results()
@@ -1958,12 +1980,8 @@ impl SessionActor {
                     .unwrap_or_else(|| self.build_result_entry(gid, StatusKind::Error, 0, 0, None));
                 self.result_status_view(&entry)
             }
-            None => {
-                return Err(SessionError::failed(format!(
-                    "No such download for GID#{gid}"
-                )));
-            }
         };
+        let view = self.scheduled_view(view, location);
         Ok(CommandReply::TorrentStatus(Box::new(view)))
     }
 
@@ -3221,7 +3239,7 @@ impl SessionActor {
             }
         }
         let gid = self.resolve_gid(raw_gid)?;
-        let echo = match self.queue.find(gid) {
+        let mut echo = match self.queue.find(gid) {
             Some(Location::Active) => {
                 let mut echo = task_option_echo(self.jobs.get(&gid));
                 if let Some(l) = self.running.get(&gid).and_then(|t| t.limiter.clone()) {
@@ -3304,6 +3322,18 @@ impl SessionActor {
                 )));
             }
         };
+        if let Some(Job::Torrent(job)) = self.jobs.get(&gid) {
+            if matches!(
+                self.queue.find(gid),
+                Some(Location::Checking | Location::CheckingPaused)
+            ) {
+                echo.insert("recheck-status".into(), "in_progress".into());
+            } else if let Some(receipt) = &job.last_recheck {
+                echo.insert("recheck-status".into(), receipt.status.into());
+                echo.insert("recheck-verified".into(), receipt.verified.to_string());
+                echo.insert("recheck-total".into(), receipt.total.to_string());
+            }
+        }
         Ok(CommandReply::Options(echo))
     }
 

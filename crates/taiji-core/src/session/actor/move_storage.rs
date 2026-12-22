@@ -119,6 +119,16 @@ impl SessionActor {
         // no journal and no moving entry exist.
         let payload = match self.jobs.get(&gid) {
             Some(Job::Torrent(tj)) => {
+                // Flattened host output roots are not a single basename.
+                // Never pick the first mapped file as an entire torrent.
+                if !self.job_config(&gid).output_paths.is_empty()
+                    && (tj.metainfo.meta.files.len() != 1
+                        || tj.metainfo.meta.files[0].path.components().count() != 1)
+                {
+                    return Err(SessionError::failed(
+                        "mapped torrent requires host storage binding",
+                    ));
+                }
                 if to_dir == tj.dir {
                     return Err(same_dir_error(gid));
                 }

@@ -1005,14 +1005,14 @@ async fn config_mutation_commands_reject_atomically_on_persist_failure() {
             &handle,
             SessionCommand::SetDiskTier {
                 gid: g.clone(),
-                tier: taiji_store::disk_policy::DiskTier::SsdProtect,
+                tier: Some(taiji_store::disk_policy::DiskTier::SsdProtect),
             },
         )
         .await,
         Err(SessionError::Failed { .. })
     ));
     match call(&handle, SessionCommand::GetDiskTier { gid: g.clone() }).await {
-        Ok(CommandReply::DiskTier { tier }) => {
+        Ok(CommandReply::DiskTier { tier, .. }) => {
             assert_eq!(
                 tier,
                 taiji_store::disk_policy::DiskTier::Throughput,
@@ -1121,7 +1121,7 @@ async fn config_mutation_commands_reject_atomically_on_persist_failure() {
             &handle,
             SessionCommand::SetDiskTier {
                 gid: g.clone(),
-                tier: taiji_store::disk_policy::DiskTier::SsdProtect,
+                tier: Some(taiji_store::disk_policy::DiskTier::SsdProtect),
             },
         )
         .await,
@@ -1179,7 +1179,8 @@ async fn config_mutation_commands_reject_atomically_on_persist_failure() {
     );
     assert_eq!(restored_files[0].uris.len(), 1, "重启后 webseed 应保留");
     match call(&handle2, SessionCommand::GetDiskTier { gid: g.clone() }).await {
-        Ok(CommandReply::DiskTier { tier }) => {
+        Ok(CommandReply::DiskTier { tier, automatic }) => {
+            assert!(!automatic);
             assert_eq!(tier, taiji_store::disk_policy::DiskTier::SsdProtect);
         }
         other => panic!("期望 SsdProtect，实际: {other:?}"),

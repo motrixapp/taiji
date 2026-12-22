@@ -202,6 +202,7 @@ impl SessionActor {
                     self.jobs.insert(
                         gid,
                         Job::Torrent(Box::new(TorrentJob {
+                            last_recheck: None,
                             reopened_progress: None,
                             selection_info: None,
                             metainfo: Arc::clone(&meta),

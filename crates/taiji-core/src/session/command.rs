@@ -389,6 +389,15 @@ pub enum SessionCommand {
         gid: String,
         dir: String,
     },
+    /// Atomically bind an already moved, host-mapped torrent. Preflight
+    /// validates the same paths without modifying the row.
+    BindStorage {
+        gid: String,
+        source: String,
+        target: String,
+        multi_file: bool,
+        preflight: bool,
+    },
     RenameFile {
         gid: String,
         old_path: String,
@@ -482,7 +491,8 @@ pub enum SessionCommand {
     /// no reallocation).
     SetDiskTier {
         gid: String,
-        tier: crate::engine::DiskTier,
+        /// None removes the override and follows the engine default.
+        tier: Option<crate::engine::DiskTier>,
     },
     /// taiji.getCapabilities: parameterless structured capability
     /// discovery (the query face). The payload is generated
@@ -588,6 +598,7 @@ pub enum CommandReply {
     MagnetResolution(crate::magnet::ResolutionSnapshot),
     TorrentResult {
         gid: Gid,
+        info_hash: Option<String>,
         status: Option<super::view::StatusKind>,
         error_message: Option<String>,
     },
@@ -644,11 +655,10 @@ pub enum CommandReply {
     SchedulerPolicy {
         policy: crate::engine::SchedulerPolicy,
     },
-    /// The taiji.getDiskTier reply: the task's current disk tier (a
-    /// mirror read-back; default = throughput — core carries no
-    /// Option empty state, the RPC shape always has a name).
+    /// The effective tier and whether it follows the engine default.
     DiskTier {
         tier: crate::engine::DiskTier,
+        automatic: bool,
     },
     /// The taiji.getCapabilities reply: the engine capability view
     /// (the declarative single truth source; the RPC layer maps to

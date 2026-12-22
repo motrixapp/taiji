@@ -3314,6 +3314,7 @@ async fn taiji_disk_tier_get_set_e2e() {
     let get = call_auth(&st, "taiji.getDiskTier", vec![json!(&gid)]).await;
     assert_eq!(get.code, 0, "{}", get.payload["message"]);
     assert_eq!(get.payload["tier"], "throughput");
+    assert_eq!(get.payload["automatic"], true);
 
     // set: all three tiers accepted and echoed (case-insensitive input;
     // the echo is always the canonical name).
@@ -3327,7 +3328,15 @@ async fn taiji_disk_tier_get_set_e2e() {
         assert_eq!(set.payload, "OK");
         let get = call_auth(&st, "taiji.getDiskTier", vec![json!(&gid)]).await;
         assert_eq!(get.payload["tier"], canonical, "{set_name} echoed");
+        assert_eq!(get.payload["automatic"], false);
     }
+    let reset = call_auth(&st, "taiji.setDiskTier", vec![json!(&gid), json!("auto")]).await;
+    assert_eq!(reset.payload, "OK");
+    let restored = call_auth(&st, "taiji.getDiskTier", vec![json!(&gid)]).await;
+    assert_eq!(
+        restored.payload,
+        json!({"tier": "throughput", "automatic": true})
+    );
 
     // Unknown name = explicit Err (no silent fallback; read-back unchanged).
     let bad = call_auth(&st, "taiji.setDiskTier", vec![json!(&gid), json!("turbo")]).await;
@@ -4369,6 +4378,7 @@ fn http_subdict_renders_promised_fields() {
 
     use crate::dispatch::view::status_entry_json;
     let view = TorrentStatusView {
+        scheduling: None,
         num_files_full: None,
         gid: GidAlias::from_u64(0x8000_0000_0000_1234),
         status: StatusKind::Complete,
@@ -5143,6 +5153,7 @@ fn media_subdict_renders_promised_fields() {
     let base_view = || {
         use taiji_core::session::StatusKind;
         TorrentStatusView {
+            scheduling: None,
             num_files_full: None,
             gid: GidAlias::from_u64(0x8000_0000_0000_4321),
             status: StatusKind::Active,
@@ -5344,4 +5355,56 @@ async fn magnet_tracker_compare_and_swap_is_ordered_and_guarded() {
     let snapshot = call_auth(&st, "taiji.getMagnetResolution", vec![json!(gid)]).await;
     assert_eq!(snapshot.payload["trackerRevision"], 2);
     assert_eq!(snapshot.payload["attemptId"], attempt);
+}
+
+#[test]
+fn scheduling_is_native_only_and_key_filterable() {
+    use taiji_core::session::{StatusKind, TaskPool, TaskScheduling};
+    let gid = taiji_core::gid::Gid::from_u64(0x8000_0000_0000_ab12);
+    let mut view = TorrentStatusView::minimal(gid, StatusKind::Active, 2048, 1024);
+    view.scheduling = Some(TaskScheduling {
+        pool: TaskPool::Check,
+        waiting: false,
+        paused: true,
+        checked_pieces: Some(1),
+        total_pieces: Some(2),
+    });
+    assert!(
+        super::view::status_entry_json(&view)
+            .get("scheduling")
+            .is_none()
+    );
+    assert_eq!(
+        super::view::render_status_list_for(vec![view], None, None, &["scheduling".into()], true),
+        json!([{"scheduling": {"pool": "check", "waiting": false, "paused": true,
+            "checkedPieces": 1, "totalPieces": 2}}])
+    );
+}
+
+#[test]
+fn native_failure_kind_survives_key_filtering_without_exposing_the_message() {
+    use taiji_core::session::{EngineFailure, StatusKind};
+    let gid = taiji_core::gid::Gid::from_u64(0x8000_0000_0000_ab13);
+    let mut view = TorrentStatusView::minimal(gid, StatusKind::Error, 2048, 1024);
+    view.error_engine = Some(EngineFailure::bare("taiji.http.mirror_mismatch"));
+    view.error_message = Some("opaque failure context".into());
+    let compat = super::view::status_entry_json(&view);
+    assert!(compat.get("errorKind").is_none());
+    assert_eq!(compat["errorCode"], "1");
+    assert_eq!(
+        super::view::render_status_list_for(
+            vec![view.clone()],
+            None,
+            None,
+            &["errorKind".into()],
+            true
+        ),
+        json!([{"errorKind": "taiji.http.mirror_mismatch"}])
+    );
+    view.status = StatusKind::Removed;
+    assert!(
+        super::view::native_status_entry_json(&view)
+            .get("errorKind")
+            .is_none()
+    );
 }

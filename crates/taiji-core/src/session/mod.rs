@@ -82,6 +82,8 @@ mod options;
 pub mod persist;
 pub mod preview_options;
 mod queue;
+mod scheduling;
+pub use scheduling::{TaskPool, TaskScheduling, pagination_range};
 /// Startup recheck (re-entering the checking state, SPEC §10/§5.4) —
 /// consumed by bootstrap. The standalone CLI `--check-integrity` reuses
 /// the same entry via the targeted export below (an on-disk rescan ->

@@ -324,6 +324,7 @@ fn bt_result_is_queryable_after_daemon_restart_until_removed() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(receipt["gid"], gid);
+    assert_eq!(receipt["infoHash"], "1".repeat(40));
     drop(first);
     let (_second, port) = recovery_daemon(dir.path(), true);
     assert_eq!(query(port)["result"], receipt);

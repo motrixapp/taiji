@@ -452,15 +452,24 @@ pub(super) fn load_download_result(
 pub(super) fn load_torrent_outcome(
     conn: &Connection,
     gid: &str,
-) -> Result<Option<(TaskPhase, Option<String>)>, StoreError> {
-    read_terminal(conn, gid, "state,error_msg", |r| {
-        Ok((r.get::<_, String>(0)?, r.get(1)?))
-    })?
-    .map(|(state, message)| {
-        Ok((
-            super::validate_task_state(&state, TaskFamily::Torrent, "torrent")?,
-            message,
-        ))
+) -> Result<Option<super::TorrentOutcome>, StoreError> {
+    // Keep this in the same SELECT as the status. A second lookup could
+    // observe another task after the old result has been removed.
+    read_terminal(
+        conn,
+        gid,
+        "state, error_msg,
+         CASE WHEN length(v1_infohash) = 20 THEN lower(hex(v1_infohash))
+              WHEN v1_infohash IS NULL AND length(v2_infohash) = 32 THEN lower(hex(v2_infohash))
+         END",
+        |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+    )?
+    .map(|(state, error_message, info_hash)| {
+        Ok(super::TorrentOutcome {
+            phase: super::validate_task_state(&state, TaskFamily::Torrent, "torrent")?,
+            error_message,
+            info_hash,
+        })
     })
     .transpose()
 }

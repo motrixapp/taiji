@@ -58,7 +58,14 @@ pub use runner::PersistWriter;
 // write/read faces consume; see the task_phase module doc for the
 // landing rationale.
 pub use task_phase::{TaskFamily, TaskPhase, TaskPhaseError};
-pub type TorrentOutcome = (TaskPhase, Option<String>);
+/// The compact result lookup never reads the metadata blob or the file table.
+#[derive(Debug)]
+pub struct TorrentOutcome {
+    pub phase: TaskPhase,
+    pub error_message: Option<String>,
+    /// Full v1 identity for v1/hybrid, full v2 identity for v2-only.
+    pub info_hash: Option<String>,
+}
 // The unified task_cookie faces: the sweep report
 // types ride the public face (the bootstrap alert/log consumers).
 pub use write_cookie::{TaskCookieSweepEntry, TaskCookieSweepReport};

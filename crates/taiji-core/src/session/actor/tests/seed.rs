@@ -1273,6 +1273,69 @@ async fn global_stat_caliber_mixed_load_seed_park_and_coverage() {
         other => panic!("a non-waiting member must be rejected, got {other:?}"),
     }
 
+    // A paused seed moves into reserved at the front. Resuming under
+    // a full seed budget returns it to seed_wait without consuming a
+    // download slot. Single and list queries must agree throughout.
+    use crate::session::{TaskPool, TaskScheduling};
+    let gid = parked[0];
+    for (command, expected_status, pool, paused) in [
+        (
+            SessionCommand::Pause {
+                gid: gid.to_string(),
+            },
+            StatusKind::Paused,
+            TaskPool::Download,
+            true,
+        ),
+        (
+            SessionCommand::Unpause {
+                gid: gid.to_string(),
+            },
+            StatusKind::Seeding,
+            TaskPool::Seed,
+            false,
+        ),
+    ] {
+        assert!(
+            matches!(call(&handle, command).await, Ok(CommandReply::Gid(reply)) if reply == gid)
+        );
+        let expected = Some(TaskScheduling::new(pool, true, paused));
+        let waiting = waiting_views(&handle).await;
+        let entry = waiting
+            .iter()
+            .find(|v| v.gid == gid)
+            .unwrap_or_else(|| panic!("missing parked task"));
+        assert_eq!(entry.status, expected_status);
+        assert_eq!(entry.scheduling, expected);
+        let status = call(
+            &handle,
+            SessionCommand::TellStatus {
+                gid: gid.to_string(),
+                keys: vec![],
+            },
+        )
+        .await;
+        assert!(
+            matches!(status, Ok(CommandReply::TorrentStatus(v)) if v.status == expected_status && v.scheduling == expected)
+        );
+        assert_eq!(num_active(&handle).await, 2);
+    }
+    assert_eq!(
+        pos_of(
+            &call(
+                &handle,
+                SessionCommand::ChangePosition {
+                    gid: gid.to_string(),
+                    pos: 0,
+                    how: OffsetMode::Set,
+                }
+            )
+            .await
+        ),
+        0
+    );
+    assert_eq!(waiting_views(&handle).await[0].gid, gid);
+
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
 }

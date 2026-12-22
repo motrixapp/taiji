@@ -32,7 +32,7 @@ aria2 面 —— 专供外部 aria2 前端直接替换使用与差分交叉验�
 | `taiji.addTorrent` | 添加 .torrent（base64）。外部完整 payload（目录中文件与种子逐文件长度吻合）= 添加时安排一次初始全量校验（`status=active`,`completedLength` 投影校验进度）；校验完成后按实测位图转入做种（`seed_after_complete` 语义）；payload 部分缺失则照常从零下载 |
 | `taiji.remove` / `forceRemove` | 移除任务 |
 | `taiji.pause` / `unpause` / `pauseAll` / `unpauseAll` / `forcePause` / `forcePauseAll` | 暂停或恢复下载、校验、做种和合成池中的相应任务。批量暂停遇到写入失败会继续处理其余任务，并返回首个错误。批量恢复后，尚待确认文件选择的任务仍保持暂停。 |
-| `taiji.forceRecheck` | 安排一次盘上复检（**taiji 能力扩展 —— 上游 aria2/fork 的注册面没有此方法**；双命名：规范 `taiji.forceRecheck` + 兼容 `aria2.forceRecheck`，同名同义接受）。仅限 torrent 任务：活动 = 优雅停机 → 全量校验 → 重新入队激活；等待/暂停 = 出队校验后队头重新入队。校验期间 `status` 保持 `active` 且 `completedLength` 投影已校验字节数（与 aria2 校验期 TellStatus 语义交叉验证）；完成后按实测位图恢复（损坏 piece 清零重下；完整 payload 转做种）。返回 gid；重复校验 / 非 torrent / 已完结任务 = 显式错误 |
+| `taiji.forceRecheck` | 安排一次盘上复检（**taiji 能力扩展 —— 上游 aria2/fork 的注册面没有此方法**；双命名：规范 `taiji.forceRecheck` + 兼容 `aria2.forceRecheck`，同名同义接受）。仅限 torrent 任务：活动 = 优雅停机 → 全量校验 → 重新入队激活；等待/暂停 = 出队校验后队头重新入队。校验期间 `status` 保持 `active` 且 `completedLength` 投影已校验字节数（与 aria2 校验期 TellStatus 语义交叉验证）；完成后按实测位图恢复（损坏 piece 清零重下；完整 payload 转做种）。返回 gid；重复校验 / 非 torrent / 已完结任务 = 显式错误。暂停任务在校验后和重启时仍保持暂停。返回 GID 代表受理。轮询 `getOption(gid)` 的 `recheck-status` 字段，`in_progress` 表示排队或校验中，`complete` 和 `incomplete` 表示已落库的位图结果，`unverified` 表示缺失校验证明，`failed` 表示校验或存储异常。结果还包含十进制字符串 `recheck-verified` 和 `recheck-total`，仅在本次会话内保留至下次校验。 |
 | `taiji.tellStatus` | 任务状态（含 v2 合成位图与 `http` 子字典） |
 | `taiji.getUris` / `getFiles` / `getPeers` / `getServers` | 任务详情 |
 | `taiji.tellActive` / `tellWaiting` / `tellStopped` | 任务列表（分页/keys） |
@@ -48,6 +48,15 @@ aria2 面 —— 专供外部 aria2 前端直接替换使用与差分交叉验�
 
 ## HTTP/FTP 多源下载面
 
+- 原生 `tellStatus`、`tellStopped` 对有结构化错误的 HTTP、FTP 和媒体任务返回
+  `errorKind`（例如 `taiji.http.mirror_mismatch`）。该字段可单独请求，无需解析
+  `errorMessage`。缺少该字段时仍可使用数字 `errorCode`。aria2 兼容接口保持原样。
+- **调度信息** — 原生 `tellStatus`、`tellActive` 和 `tellWaiting` 对非终态任务
+  返回 `scheduling`。`pool` 取值为 `download`、`check`、`seed` 或 `synthesis`。
+  `waiting` 表示正在该池中排队，`paused` 表示用户要求暂停或启动时暂挂。
+  下载暂停时校验仍可继续。可选数字字段 `checkedPieces` / `totalPieces`
+  表示扫描进度，包含校验失败的分片。队列位置仅在所属池内有效。总活跃数为
+  `numActive`、`numChecking`、`numSeeding`、`numSynthesizing` 之和。
 - **多 URI 数组**：`taiji.addUri` 的 URI 参数是数组；多项 = 同一文件的
   镜像（aria2 语义）：全部 http（s）/ftp（s） 项加入任务的源集做多源下载
   （逐源探测与合并；长度不匹配发 `taiji.http.mirror_mismatch`，给定
@@ -236,7 +245,7 @@ tellStatus 轮询语义），会话数据库与任务行和 RPC 面完全同构 
 
 | 方法 | 应答与行为 |
 |---|---|
-| `taiji.getTorrentResult(gid)` | 按完整 GID 查询已提交的 BT 终态，重启后也可读取。返回 `{gid, status, errorMessage}`，状态值为 `complete` 或 `error`。尚无已提交结果时返回 `null`。删除或清理结果后记录失效。需要启用会话存储。 |
+| `taiji.getTorrentResult(gid)` | 按完整 GID 查询已提交的 BT 终态，重启后也可读取。返回 `{gid, infoHash, status, errorMessage}`，状态值为 `complete` 或 `error`。v1 和混合种子使用完整的 v1 哈希，纯 v2 使用完整的 v2 哈希，均为小写十六进制。身份不可用时 `infoHash` 为 `null`。宿主应同时核对 GID 和哈希后再确认终态。尚无已提交结果时返回 `null`。删除或清理结果后记录失效。需要启用会话存储。 |
 | `taiji.listStartupTasks(afterGid?)` | 返回 `{sessionId, holdEnabled, tasks: [{gid, resume}], nextAfter}`。每页最多 256 项，按 GID 升序排列。将返回的游标传给下一页，直到收到 null。 恢复不完整时，列出、放行和丢弃启动任务均返回 RPC 错误。健康任务仍可查询。修复报告的存储问题并重启后，再进行宿主对账。 |
 | `taiji.releaseStartupTasks(sessionId, gids)` | 先校验整批最多 1,000 个完整 GID，再放行可运行的任务。暂停和等待文件选择的任务继续挂起。成功及重复放行均返回 `"OK"`。 |
 | `taiji.discardStartupTask(sessionId, gid)` | 移除仍在启动清单中的任务及其持久化输入。任务已移除或已放行时返回 `"OK"`。 |
@@ -249,13 +258,13 @@ tellStatus 轮询语义），会话数据库与任务行和 RPC 面完全同构 
 |---|---|
 | `taiji.createTorrent` | 制作种子（files/outputDir/pieceLength/format/private/announce） |
 | `taiji.addTracker` / `taiji.removeTracker` | BT 任务 tracker 动态编辑（见下一节） |
-| `taiji.moveStorage` | 存储迁移：`moveStorage(gid, dir)` 将任务的盘上载荷迁往 `dir`（同卷原子 rename；跨卷临时名拷贝+fsync+unlink）。任务族：torrent 载荷（多文件 name 子树/单文件）、HTTP `.part`、magnet 与 .torrent URL 任务（纯换 dir）；媒体任务保留 not_supported 能力面。受理态：waiting/paused（立即迁移）、active（借 changeOption 重启路径自动停熄，迁后原队首重激活）、seeding（seed 停熄，提交后重回做种）；checking/合成/结果态拒绝。异步受理：迁移日志（config_json，与行 upsert 同事务、严格先于盘上动作）落库且停熄启动即回 `"OK"`；完成态经 `tellStatus` 的 `dir` 观测。崩溃安全：载荷源在提交前永不销毁——任意时点被 kill 均在下次启动幂等重做（日志收口）；运行期失败的迁移保留日志（重启重试），任务在原目录继续。空/空白 `dir` = `Illegal argument.`；目标嵌套于当前目录、移动中重复调用均拒绝 |
+| `taiji.moveStorage` | 存储迁移：`moveStorage(gid, dir)` 将任务的盘上载荷迁往 `dir`（同卷原子 rename；跨卷临时名拷贝+fsync+unlink）。任务族：torrent 载荷（多文件 name 子树/单文件）、HTTP `.part`、magnet 与 .torrent URL 任务（纯换 dir）；媒体任务保留 not_supported 能力面。受理态：waiting/paused（立即迁移）、active（借 changeOption 重启路径自动停熄，迁后原队首重激活）、seeding（seed 停熄，提交后重回做种）；checking/合成/结果态拒绝。异步受理：迁移日志（config_json，与行 upsert 同事务、严格先于盘上动作）落库且停熄启动即回 `"OK"`；完成态经 `tellStatus` 的 `dir` 观测。崩溃安全：载荷源在提交前永不销毁——任意时点被 kill 均在下次启动幂等重做（日志收口）；运行期失败的迁移保留日志（重启重试），任务在原目录继续。空/空白 `dir` = `Illegal argument.`；目标嵌套于当前目录、移动中重复调用均拒绝。对于使用宿主输出映射的暂停种子，`moveStorage(gid, {source, target, multiFile, preflight})` 接受载荷根绝对路径，不修改磁盘文件。`preflight: true` 检查当前映射，宿主完成文件事务后以 `preflight: false` 绑定目标。多文件保留相对路径，单文件可更改文件名。同一目标可幂等重试。成功回执表示持久化和内存映射均已更新。 |
 | `taiji.renameFile` | 文件重命名：`renameFile(gid, oldPath, newPath)` 重命名 torrent 任务的单个文件（叶子名或载荷根内跨子目录的相对路径；亦接受 `getFiles` 回传的 `dir` 拼接绝对路径面）。libtorrent `rename_file` 语义在本引擎执行模型上的落地：保 identity（原始 metadata BLOB 与两个 infohash 永不移动——仅运行时 wire 视图与盘上路径改变）、保进度（无重校验、piece 位图无损）。受理态：waiting/paused（先落日志再做受防护的盘上 rename）、active（借 changeOption 重启路径停熄，rename 后原队首重激活）、seeding（seed 停熄，提交后重回做种）；checking/合成/结果态拒绝，pad 文件、路径逃逸（`..`/目录外绝对路径）、占用/交叠目标、已存在目标文件同样拒绝。异步受理：rename 日志（config_json `rename_pending`，与行 upsert 同事务、严格先于盘上动作）落库即回 `"OK"`；完成态经 `getFiles`/`tellStatus` `files[].path` 观测。崩溃安全：盘上 rename 幂等（`from` 缺、`to` 在 = 已落定）——任意时点被 kill 均在下次启动重做（日志收口），持久 `file_renames` 映射重放到重建的 metainfo；运行期失败保留日志，任务在原路径继续。根目录改名不在范围（wire 视图不呈现多文件根） |
 | `taiji.banAddr` / `unbanAddr` / `listBans` | peer 封禁面 |
 | `taiji.setSchedulerPolicy` / `getSchedulerPolicy` | 调度策略 |
 | `taiji.setStreamingPlayhead` | 流式 piece 选择播放头 |
 | `taiji.setFilePriority` | 多级文件优先级的部分更新：`setFilePriority(gid, pairs)` —— pairs = `[{index, priority}]`（index 为 1 起的客户端文件序；priority ∈ -1..=7:-1 跳过 / 0 普通 / 1..7 高）；未列出的文件不动。仅限 torrent 任务；活动任务引擎内即时生效，等待/暂停任务激活时接收；-1 ⇔ 移出选择集 / 0..7 ⇔ 加入（与 `select-file` 单一选择面互恰）；持久化于 config_json（跨重启保留）。回显 = `tellStatus`/`getFiles` files[] 的 `priority` 键。写面（`--rpc-secret` 未设时被写门拒绝）。aria2 无此方法（对齐 libtorrent `file_priority` 能力的自有扩展） |
-| `taiji.setDiskTier` / `getDiskTier` | 磁盘分配层级 |
+| `taiji.setDiskTier` / `getDiskTier` | 设置任务的磁盘策略。传入 `auto` 清除覆盖，查询返回当前生效的 `tier` 和是否自动的 `automatic` 标记。分配方式仅对新文件生效。 |
 | `taiji.getCapabilities` | 能力发现（扩展方法/事件清单） |
 | `taiji.addUriWithCookies` | 携结构化 Cookie 添加下载（uris, cookies[], options?）：cookies 逐项 `{name, value, domain, path?, hostOnly?, secure?, httpOnly?, expiresAt?}`（fork parseRpcCookies 逐字校验 —— ≤300 条 / 未知字段拒绝 / 过期时间 = 非负 Unix 毫秒）；全部 URI 必须是 http（s）；Cookie 进入任务 CookieStore（与 `--load-cookies` 同存储面），手工 `Cookie:` header 被剥离（结构化 Cookie 权威）；不接受 `.torrent` URL（元数据面无 Cookie 消费点）。早期立场翻转后接受；Motrix 基线 |
 | `taiji.setTaskCookies` | 运行时覆写等待/暂停 HTTP 任务的 Cookie jar（gid, cookies[]）：整集替换 + 行持久化（跨重启保留）；活动/非 HTTP 任务 = `Task cookies can only be set on waiting or paused cookie tasks.`。早期立场翻转后接受；Motrix 基线 |

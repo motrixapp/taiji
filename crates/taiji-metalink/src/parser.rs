@@ -621,6 +621,11 @@ fn file_child(
         }
         b"url" => {
             let location = take_attr(e, "location", ns, depth)?;
+            // `type` kept verbatim (the Metalink v3 resource-type
+            // spelling; RFC 5854 has no url@type but documents in the
+            // wild carry it — the task layer adjudicates the
+            // bittorrent face, see the model doc).
+            let url_type = take_attr(e, "type", ns, depth)?;
             let priority = match priority_attr(e, WarningKind::BadUrlPriority, ns, depth)? {
                 Ok(p) => p,
                 Err(kind) => {
@@ -637,6 +642,7 @@ fn file_child(
                         uri: String::new(),
                         location,
                         priority,
+                        url_type,
                     },
                 },
                 text: String::new(),
@@ -1334,6 +1340,28 @@ mod tests {
             }
             other => panic!("wrong error: {other}"),
         }
+    }
+
+    /// `url@type` is kept verbatim in the model (the Metalink v3
+    /// resource-type spelling; absent = None). The task layer
+    /// adjudicates the bittorrent face — the parse face only delivers
+    /// the attribute (`MetalinkParserController.cc`
+    /// `setTypeOfResource` is the reference's mapping anchor).
+    #[test]
+    fn url_type_attribute_is_kept() {
+        let doc = ok(
+            r#"<metalink xmlns="urn:ietf:params:xml:ns:metalink"><file name="a.iso">
+              <url priority="1" type="bittorrent">https://t.test/a.iso.torrent</url>
+              <url priority="2" type="http">http://m.test/a.iso</url>
+              <url priority="3">ftp://f.test/a.iso</url>
+            </file></metalink>"#
+                .as_bytes(),
+        );
+        let urls = &doc.files[0].urls;
+        assert_eq!(urls.len(), 3);
+        assert_eq!(urls[0].url_type.as_deref(), Some("bittorrent"));
+        assert_eq!(urls[1].url_type.as_deref(), Some("http"));
+        assert_eq!(urls[2].url_type, None, "missing type = None");
     }
 
     #[test]

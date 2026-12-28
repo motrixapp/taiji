@@ -185,6 +185,13 @@ pub struct Url {
     pub location: Option<String>,
     /// `priority` (1..=999999; default = [`DEFAULT_PRIORITY`]).
     pub priority: u32,
+    /// `type` attribute text (kept verbatim, not validated; absent =
+    /// None). The reference maps it to a resource type
+    /// (`MetalinkParserController.cc` `setTypeOfResource`); the task
+    /// layer consults it to keep a `type="bittorrent"` reference (the
+    /// Metalink v3 spelling of a torrent mirror) out of the HTTP mirror
+    /// set.
+    pub url_type: Option<String>,
 }
 
 /// A `<metaurl>` metadata mirror entry (structurally aria2

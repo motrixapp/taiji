@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use axum::Router;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 
@@ -132,4 +132,56 @@ async fn a_user_agent_header_line_alone_is_kept() {
         .filter_map(|v| v.to_str().ok())
         .collect::<Vec<_>>();
     assert_eq!(ua_values, vec!["header-ua/2"]);
+}
+
+/// Two `User-Agent` lines among the custom headers with the option
+/// unset still carry exactly one value: the FIRST case-insensitive
+/// line wins, later duplicates are dropped (the stacked values made
+/// strict HTTP/2 servers reject the request — the same defect the
+/// option case fixes, reachable through a different input).
+#[tokio::test]
+async fn duplicate_user_agent_lines_keep_the_first() {
+    let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/f.bin",
+        get(move |headers: HeaderMap| async move {
+            sink.lock().unwrap_or_else(|p| p.into_inner()).push(headers);
+            (
+                StatusCode::PARTIAL_CONTENT,
+                [(
+                    axum::http::header::CONTENT_RANGE,
+                    axum::http::HeaderValue::from_static("bytes 0-9/100"),
+                )],
+                vec![b'x'; 10],
+            )
+                .into_response()
+        }),
+    );
+    let addr = spawn(app).await;
+
+    let client = HttpClient::new(ClientConfig::default()).unwrap_or_else(|e| panic!("client: {e}"));
+    let ctx = RequestCtx {
+        headers: vec![
+            ("User-Agent".to_string(), "first-ua/1".to_string()),
+            ("user-agent".to_string(), "second-ua/2".to_string()),
+        ],
+        ..RequestCtx::default()
+    };
+    client
+        .get_range(&format!("http://{addr}/f.bin"), &ctx, 0, 9)
+        .await
+        .unwrap_or_else(|e| panic!("get_range: {e}"));
+
+    let heads = captured.lock().unwrap_or_else(|p| p.into_inner());
+    let ua_values = heads[0]
+        .get_all(axum::http::header::USER_AGENT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ua_values,
+        vec!["first-ua/1"],
+        "the first case-insensitive line wins, later duplicates are dropped"
+    );
 }

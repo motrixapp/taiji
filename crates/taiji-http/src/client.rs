@@ -1265,23 +1265,27 @@ impl HttpClient {
         if let Some(ua) = &ctx.user_agent {
             rb = apply_header(rb, "user-agent", ua);
         }
+        // Exactly one User-Agent per request (reqwest appends same-name
+        // headers — stacked User-Agent values make strict HTTP/2 servers
+        // reject the request; upstream aria2 #2272). Precedence: the
+        // dedicated `user-agent` option wins over any header line; among
+        // header lines the FIRST case-insensitive one wins and later
+        // duplicates are dropped (logged, never silently).
+        let mut ua_line_seen = false;
         for (name, value) in &ctx.headers {
             if !keep_credentials && is_credential_header(name) {
                 continue;
             }
-            // Exactly one User-Agent per request (reqwest appends
-            // same-name headers — a `User-Agent` line among the custom
-            // headers stacked over the dedicated option's value makes
-            // strict HTTP/2 servers reject the request; upstream aria2
-            // #2272): the dedicated `user-agent` option wins, the
-            // header line is dropped (logged, never silently). Without
-            // the option the header line is the UA fact and travels.
-            if ctx.user_agent.is_some() && name.eq_ignore_ascii_case("user-agent") {
-                tracing::debug!(
-                    target: "taiji::http::client",
-                    "dropping the User-Agent header line: the user-agent option wins"
-                );
-                continue;
+            if name.eq_ignore_ascii_case("user-agent") {
+                if ctx.user_agent.is_some() || ua_line_seen {
+                    tracing::debug!(
+                        target: "taiji::http::client",
+                        option = ctx.user_agent.is_some(),
+                        "dropping a duplicate User-Agent header line: one User-Agent per request (the dedicated option or the first line wins)"
+                    );
+                    continue;
+                }
+                ua_line_seen = true;
             }
             rb = apply_header(rb, name, value);
         }

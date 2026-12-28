@@ -2150,9 +2150,14 @@ async fn drive_attempt(
     let mut rounds = 0u32;
     // Bounded re-probe rounds while every source is throttled (the
     // task-level half of the probe face's throttle ladder — the probe
-    // itself already retried within `--max-tries`); past the bound the
-    // sources drop and the merge failure fails the task.
-    let throttle_rounds_bound = run.opts.retry.max_tries.max(1);
+    // itself already retried within its capped budget): the rounds take
+    // the same hard clamp as the probe ladder (a smaller bound — the
+    // two levels share the knob, and an uncapped product would let an
+    // always-throttling origin multiply the attempts). Past the bound
+    // the sources drop and the merge failure fails the task.
+    const TASK_PROBE_THROTTLE_MAX_ROUNDS: u32 = 4;
+    let throttle_rounds_bound = taiji_http::probe::probe_throttle_round_cap(&run.opts.retry)
+        .clamp(1, TASK_PROBE_THROTTLE_MAX_ROUNDS);
     let mut throttle_rounds: u32 = 0;
     let plan = loop {
         for &i in &to_probe {

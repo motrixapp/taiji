@@ -375,7 +375,7 @@ pub async fn probe_uri(
                 // dropped — a CDN that throttles the first request of
                 // a batch must not fail every task of the batch on the
                 // spot (upstream aria2 #2295/#1421).
-                Some(backoff) if throttle_rounds + 1 < policy.max_tries.max(1) => {
+                Some(backoff) if throttle_rounds + 1 < probe_throttle_round_cap(&policy) => {
                     throttle_rounds += 1;
                     tracing::debug!(
                         target: "taiji::http::probe",
@@ -455,7 +455,7 @@ pub async fn probe_uri_waiting(
                 // The same bounded throttle ladder; the wait goes
                 // through the task's wait (an early network change
                 // wakes it).
-                Some(backoff) if throttle_rounds + 1 < policy.max_tries.max(1) => {
+                Some(backoff) if throttle_rounds + 1 < probe_throttle_round_cap(&policy) => {
                     throttle_rounds += 1;
                     tracing::debug!(
                         target: "taiji::http::probe",
@@ -538,6 +538,23 @@ pub fn probe_throttle_backoff(e: &HttpError, policy: &RetryPolicy) -> Option<std
 /// the `base_wait` floor; attempt count/cap unchanged — an explicit
 /// `--retry-wait` > 50ms keeps its value.
 const PROBE_RETRY_BACKOFF_FLOOR_MS: u64 = 50;
+
+/// The probe throttle ladder's hard round cap. The ladder is bounded by
+/// `--max-tries`, and `--max-tries=0` means unlimited (`u32::MAX`) — an
+/// origin answering `429`/`503` with a clamped `Retry-After` would park
+/// the probe forever, so the ladder clamps to this many attempts
+/// regardless of the budget (`min(max_tries, PROBE_THROTTLE_MAX_
+/// ROUNDS)`; see [`probe_throttle_round_cap`]).
+const PROBE_THROTTLE_MAX_ROUNDS: u32 = 8;
+
+/// The effective throttle-ladder attempt cap for `policy`:
+/// `min(max_tries, [`PROBE_THROTTLE_MAX_ROUNDS`])`, at least 1 (a
+/// one-attempt budget runs no throttle retries). `--max-tries=0`
+/// (`u32::MAX`) therefore caps at the hard bound, and the worst-case
+/// request count against a throttling origin stays linear in it.
+pub fn probe_throttle_round_cap(policy: &RetryPolicy) -> u32 {
+    policy.max_tries.clamp(1, PROBE_THROTTLE_MAX_ROUNDS)
+}
 
 /// The classification table (all rows).
 ///
@@ -971,6 +988,34 @@ fn redact_str(uri: &str) -> impl std::fmt::Display + '_ {
 
 #[cfg(test)]
 mod tests {
+    /// The throttle-ladder cap table: a normal budget passes through
+    /// (3 → 3, 5 → 5), `--max-tries=0` (`u32::MAX`) clamps at the hard
+    /// bound, and a one-attempt budget never runs the ladder.
+    #[test]
+    fn probe_throttle_round_cap_table() {
+        let cap_of = |max_tries| {
+            probe_throttle_round_cap(&RetryPolicy {
+                max_tries,
+                ..Default::default()
+            })
+        };
+        assert_eq!(cap_of(1), 1);
+        assert_eq!(cap_of(3), 3);
+        assert_eq!(cap_of(5), 5);
+        assert_eq!(cap_of(7), 7, "up to the hard bound the budget decides");
+        assert_eq!(cap_of(8), 8);
+        assert_eq!(
+            cap_of(9),
+            PROBE_THROTTLE_MAX_ROUNDS,
+            "beyond the hard bound the cap decides"
+        );
+        assert_eq!(
+            cap_of(u32::MAX),
+            PROBE_THROTTLE_MAX_ROUNDS,
+            "--max-tries=0 (unlimited) parks at the hard bound, never forever"
+        );
+    }
+
     use super::*;
     use crate::grid;
 

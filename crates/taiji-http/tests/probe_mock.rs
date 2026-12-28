@@ -883,3 +883,48 @@ async fn an_auth_answer_never_triggers_the_fallback() {
         "an auth answer never triggers the no-range fallback"
     );
 }
+
+/// `--max-tries=0` (unlimited → `u32::MAX`) does not uncap the ladder:
+/// against an origin that answers `429` + `Retry-After: 0` every time,
+/// the ladder parks at the hard bound (8 attempts) and surfaces the
+/// throttle answer (the pre-cap face retried until a timeout cut it).
+#[tokio::test]
+async fn probe_throttle_ladder_is_hard_capped_for_unlimited_max_tries() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/f.bin",
+        get(move || async move {
+            counter.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "0")],
+                "throttled",
+            )
+                .into_response()
+        }),
+    );
+    let addr = spawn(app).await;
+    let cfg = ClientConfig {
+        retry: taiji_http::retry::RetryPolicy {
+            max_tries: u32::MAX,
+            ..taiji_http::retry::RetryPolicy::default()
+        },
+        ..ClientConfig::default()
+    };
+    let cl = HttpClient::new(cfg).unwrap_or_else(|e| panic!("client: {e}"));
+    let res = probe_uri(&cl, &format!("http://{addr}/f.bin"), &RequestCtx::default()).await;
+    assert_eq!(
+        res,
+        Err(HttpError::RetryAfter {
+            status: 429,
+            after_secs: 0
+        }),
+        "the hard-capped ladder surfaces the throttle answer"
+    );
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        8,
+        "unlimited --max-tries parks at the hard bound (8 attempts)"
+    );
+}

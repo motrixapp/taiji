@@ -1328,7 +1328,11 @@ The classes that mean the request got no answer — the connection was
 not established, was refused, was reset or cut, timed out, or the
 name would not resolve for the moment — are carried typed as
 `HttpError::Unreachable` (`crate::network`, the worker's failure arm
-below); same code. `Other` is not counted.
+below); same code. A pooled connection the peer closed before it was
+handed to the request belongs to them too: hyper reports it as
+`connection was not ready` with no io error on the chain, which is how
+a connect-phase reset often arrives on Linux, and the text is what
+classifies it. `Other` is not counted.
 
 ### CA certificates
 

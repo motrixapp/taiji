@@ -620,6 +620,7 @@ fn test_config(
             // phase from starting; mechanism tests live in the
             // magnet::spawn_phase_dht cases).
             dht_bootstrap_budget: Duration::from_millis(300),
+            crypto: taiji_bt::mse::CryptoPolicy::optional(),
         },
         dht: dht.map(|handle| taiji_core::magnet::DhtLease {
             extra_handles: Vec::new(),

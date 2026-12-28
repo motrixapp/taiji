@@ -24,6 +24,10 @@ impl SessionActor {
             dht_entry_points: Vec::new(),
             dht_entry_point_override: self.global.dht_entry_point.clone(),
             dht_entry_point_v6_override: self.global.dht_entry_point6.clone(),
+            crypto: taiji_bt::mse::CryptoPolicy {
+                require_crypto: self.global.bt_require_crypto,
+                min_level: self.global.bt_min_crypto_level,
+            },
         };
         self.magnet_services.request_preparation(config);
     }

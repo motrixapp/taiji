@@ -497,6 +497,7 @@ fn magnet_config(
             discovery_round: Duration::from_millis(400),
             metadata_deadline: Some(Duration::from_secs(25)),
             dht_bootstrap_budget: Duration::from_millis(300),
+            crypto: taiji_bt::mse::CryptoPolicy::optional(),
         },
         dht: None,
         dht_entry_points: vec![],

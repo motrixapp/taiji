@@ -13,6 +13,10 @@ type DhtCarrier = (mpsc::Receiver<InboundPacket>, UdpDemuxHandle);
 struct Subscriber {
     faces: Vec<MetaFace>,
     peer_id: [u8; 20],
+    /// The task's peer-crypto policy; the shared listener sniffs with
+    /// require off and enforces the matched face's policy after the
+    /// infohash reveal (network::accept_one).
+    crypto: taiji_bt::mse::CryptoPolicy,
     peers: mpsc::Sender<network::Incoming>,
     dht: mpsc::Sender<DhtEvent>,
     dht_enabled: bool,
@@ -46,7 +50,7 @@ fn update_candidates(subscribers: &HashMap<u64, Subscriber>, candidates: &networ
         .flat_map(|s| {
             s.faces
                 .iter()
-                .map(|face| (face.info_hash, face.reserved, s.peer_id))
+                .map(|face| (face.info_hash, face.reserved, s.peer_id, s.crypto))
         })
         .collect();
 }
@@ -177,6 +181,7 @@ impl MagnetServices {
                 Subscriber {
                     faces: faces.to_vec(),
                     peer_id: cfg.peer_id,
+                    crypto: cfg.phase.crypto,
                     peers,
                     dht,
                     dht_enabled: cfg.dht_enabled,
@@ -294,9 +299,15 @@ impl MagnetServices {
             .filter(|nat| !nat.is_host_managed())
             .map(|nat| self.binding.observe(nat))
             .unwrap_or_else(|| self.binding.engine());
-        let mut network =
-            network::Network::bind(cfg.listen_port, cfg.peer_id, Vec::new(), Some(nat), &root)
-                .await?;
+        let mut network = network::Network::bind(
+            cfg.listen_port,
+            cfg.peer_id,
+            Vec::new(),
+            Some(nat),
+            &root,
+            cfg.crypto,
+        )
+        .await?;
         let mut incoming = std::mem::replace(&mut network.incoming, mpsc::channel(1).1);
         let subscribers: Subscribers = Arc::new(Mutex::new(HashMap::new()));
         let retired: Retired = Arc::new(Mutex::new(HashSet::new()));

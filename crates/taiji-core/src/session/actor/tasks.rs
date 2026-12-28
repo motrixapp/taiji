@@ -741,6 +741,14 @@ impl SessionActor {
                             // the 30/s token bucket still controls connection rate.
                             self.global.bt_max_peers.min(128)
                         },
+                        // The same global crypto source as the upgraded
+                        // engine (build_engine_config injects at the same
+                        // point): the metadata phase dials and accepts per
+                        // --bt-require-crypto / --bt-min-crypto-level.
+                        crypto: taiji_bt::mse::CryptoPolicy {
+                            require_crypto: self.global.bt_require_crypto,
+                            min_level: self.global.bt_min_crypto_level,
+                        },
                         ..crate::magnet::MetadataPhaseConfig::default()
                     },
                     seed: mj.seed.clone(),

@@ -417,6 +417,30 @@ mod tests {
         assert_eq!(iso.as_deref(), Some("title\u{2014}x.txt"));
     }
 
+    /// C1 (U+0080-U+009F) quoted bytes, the per-face aria2 comparison:
+    /// under the UTF-8 face the parse keeps the name verbatim — aria2's
+    /// UTF-8 DFA accepts U+0080-U+009F and neither `detectDirTraversal`
+    /// (0x00-0x1f / 0x7f only) nor the separator check sees them, so
+    /// aria2 keeps the name too; the delta lives downstream (taiji's
+    /// channel maps C1 to `_`, pinned end-to-end in taiji-core's
+    /// header-naming pipeline test). Under the default ISO face the
+    /// bytes read per-byte latin-1 — aria2's `isIso8859p1` parse gate
+    /// (0x20-0x7e / >= 0xa0) rejects 0x80-0x9f outright there and falls
+    /// back to the URL name, the tolerance face registered in the
+    /// ledger's cd-naming-sanitize-not-reject row.
+    #[test]
+    fn c1_quoted_bytes_parse_per_face() {
+        let raw = b"attachment; filename=\"caf\xC2\x80.bin\"";
+        assert_eq!(
+            parse_filename(raw, FilenameCharset::Utf8).as_deref(),
+            Some("caf\u{80}.bin")
+        );
+        assert_eq!(
+            parse_filename(raw, FilenameCharset::Iso8859_1).as_deref(),
+            Some("caf\u{c2}\u{80}.bin")
+        );
+    }
+
     #[test]
     fn ext_value_wins_over_plain_filename() {
         // RFC 6266 §4.3: both present → filename* wins (order-free).

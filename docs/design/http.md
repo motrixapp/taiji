@@ -1562,26 +1562,34 @@ first-writer-wins within a rank, so two workers hitting different fatal
 faces on different sources inside one tick cannot race the consumption
 order; shadowed/superseded signals are logged, never silently dropped:
 
-- `Fatal::Protocol` (rank 2; `(HttpError, String)`) — deterministic
-  protocol contradictions: `RangeIgnored` (download-time 200 after
-  the probe confirmed range support = capability drift) and `BadRange`
-  (a 206 whose content-range echo start is mismatched, missing or
-  pathological; the client layer's `validate_range_echo` converges all
-  exits to BadRange). Both are code-8-family contradictions (the
-  isRangeSatisfied failure family): retrying only collects the same
-  response again, so the failure is terminal and never burns the
-  failure cap or backoff. End-point dimension deviation is excluded:
-  a start-matching long deviation is tolerated by the read loop
-  (over-send books success, under-send retries as partial progress),
-  keeping the fatal face narrowed to the start dimension. Multi-source
-  per-source isolation would need coordinator message extensions;
-  explicit failure is the fail-closed direction.
+- `Fatal::Protocol` (rank 2; `(HttpError, String)`) — terminal task
+  failure. The code-8 family (`RangeIgnored`: a download-time 200
+  after the probe confirmed range support; `BadRange`: a 206 whose
+  content-range echo start is mismatched, missing or pathological, all
+  exits of the client layer's `validate_range_echo`) is **not**
+  task-fatal on the first occurrence: both are source-level failures —
+  the extent is abandoned and re-leased, the answer books a protocol
+  failure in the source ledger, and the extent retries on a fresh
+  connection or another source under the existing failure budget (a
+  load balancer with one misbehaving edge no longer kills a
+  multi-mirror download; upstream aria2 #1344/#1954, PR#2222). The
+  first contradiction is recorded on the task (`WorkerOpts::
+  contradiction`); when the budget or the source set is later
+  exhausted, the driver's all-sources-removed close-outs — and the
+  single-source `--max-tries` arm, which still writes this slot — name
+  it with the canonical code and declared message instead of a bare
+  `no_source`. End-point dimension deviation is excluded: a
+  start-matching long deviation is tolerated by the read loop
+  (over-send books success, under-send retries as partial progress).
+  Any other error reaches this slot only through the single-source
+  exhaustion wording.
 - `Fatal::Restart` (rank 1): `PreconditionFailed` (412, If-Match
   rejected). 412 is a self-healing deterministic fact — the driver
   clears the bitmap and re-downloads from zero after a re-probe;
   unlike `Fatal::Protocol` it is not terminal.
 - `Fatal::NoSource` (rank 0): acquire returned NoSource with pool
-  slack — all sources removed; task-level failure.
+  slack — all sources removed; task-level failure (a recorded code-8
+  contradiction names the cause instead of `taiji.http.no_source`).
 
 ### Stolen extents and the heartbeat ring
 

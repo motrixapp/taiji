@@ -62,11 +62,31 @@ where
 /// separate candidates), then answer with our 68-byte handshake keyed to
 /// the matched candidate's (info_hash, reserved). Returns the matched
 /// candidate index and the peer's handshake; no match means the wrong
-/// swarm — close without answering (BEP3).
+/// swarm — close without answering (BEP3). All candidates share one own
+/// peer id; use [`handshake_accept_any_per_peer`] when each face keeps
+/// its own.
 pub async fn handshake_accept_any<S>(
-    mut stream: S,
+    stream: S,
     my_peer_id: &[u8; 20],
     candidates: &[([u8; 20], crate::peer_wire::Reserved)],
+    timeout: Duration,
+) -> Result<(S, usize, crate::peer_wire::Handshake), crate::peer_wire::PeerWireError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let candidates: Vec<_> = candidates
+        .iter()
+        .map(|(ih, reserved)| (*ih, *reserved, *my_peer_id))
+        .collect();
+    handshake_accept_any_per_peer(stream, &candidates, timeout).await
+}
+
+/// [`handshake_accept_any`] with a per-candidate own peer id: each face
+/// answers with the peer id of the candidate its info_hash matched (the
+/// metadata phase keeps one own id per magnet face on a shared listener).
+pub async fn handshake_accept_any_per_peer<S>(
+    mut stream: S,
+    candidates: &[([u8; 20], crate::peer_wire::Reserved, [u8; 20])],
     timeout: Duration,
 ) -> Result<(S, usize, crate::peer_wire::Handshake), crate::peer_wire::PeerWireError>
 where
@@ -83,15 +103,15 @@ where
     let theirs = Handshake::decode(&buf)?;
     let matched = candidates
         .iter()
-        .position(|(ih, _)| *ih == theirs.info_hash)
+        .position(|(ih, _, _)| *ih == theirs.info_hash)
         .ok_or(PeerWireError::InvalidHandshake(
             "info_hash mismatch (wrong swarm)".into(),
         ))?;
-    let (my_info_hash, reserved) = candidates[matched];
+    let (my_info_hash, reserved, own_peer_id) = candidates[matched];
     let mine = Handshake {
         reserved,
         info_hash: my_info_hash,
-        peer_id: *my_peer_id,
+        peer_id: own_peer_id,
     };
     let encoded = mine.encode();
     tokio::time::timeout(timeout, stream.write_all(&encoded))

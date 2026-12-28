@@ -2129,6 +2129,12 @@ async fn drive_attempt(
     let mut to_probe: Vec<usize> = (0..run.uris.len()).collect();
     let mut first_round = true;
     let mut rounds = 0u32;
+    // Bounded re-probe rounds while every source is throttled (the
+    // task-level half of the probe face's throttle ladder — the probe
+    // itself already retried within `--max-tries`); past the bound the
+    // sources drop and the merge failure fails the task.
+    let throttle_rounds_bound = run.opts.retry.max_tries.max(1);
+    let mut throttle_rounds: u32 = 0;
     let plan = loop {
         for &i in &to_probe {
             let uri = &run.uris[i];
@@ -2154,6 +2160,15 @@ async fn drive_attempt(
                 Err(e) if net.is_loss(e) => {
                     debug!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
                         uri = %redact_uri(uri), "probe got no answer");
+                }
+                Err(e)
+                    if taiji_http::probe::probe_throttle_backoff(e, &run.opts.retry).is_some() =>
+                {
+                    // A throttling answer keeps the source for a
+                    // re-probe (the merge arm below waits the clamped
+                    // Retry-After); it is not dropped on the spot.
+                    debug!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
+                        uri = %redact_uri(uri), "probe throttled");
                 }
                 Err(e) => {
                     warn!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
@@ -2217,6 +2232,49 @@ async fn drive_attempt(
                     .collect();
                 first_round = false;
                 if net.wait(backoff, Some(&run.token)).await.is_none() {
+                    return cancelled_row(run, &mirror, &pause).await;
+                }
+            }
+            // Nothing usable and every failure is a throttling answer or
+            // network silence: wait the clamped Retry-After and ask
+            // again, instead of failing the task on the first throttled
+            // response (upstream aria2 #2295/#1421). Bounded rounds;
+            // past the bound the sources drop into the fail face below.
+            Err(_)
+                if throttle_rounds < throttle_rounds_bound
+                    && probed.iter().all(|p| match p.outcome.as_ref() {
+                        Err(err) => {
+                            net.is_loss(err)
+                                || taiji_http::probe::probe_throttle_backoff(err, &run.opts.retry)
+                                    .is_some()
+                        }
+                        Ok(_) => false,
+                    }) =>
+            {
+                throttle_rounds += 1;
+                // The longest wait the throttled sources asked for
+                // (clamped); silence rides along.
+                let wait = probed
+                    .iter()
+                    .filter_map(|p| p.outcome.as_ref().err())
+                    .filter_map(|err| {
+                        taiji_http::probe::probe_throttle_backoff(err, &run.opts.retry)
+                    })
+                    .max()
+                    .unwrap_or_else(|| NetworkWait::backoff_for(1));
+                info!(target: "taiji::core::http", gid = %gid_hex,
+                    wait_ms = wait.as_millis() as u64,
+                    "every source throttled; waiting out the service window");
+                for &i in &to_probe {
+                    live.set_source_state(i, super::super::HttpSourceState::Waiting);
+                }
+                to_probe = to_probe
+                    .iter()
+                    .copied()
+                    .filter(|&i| probed[i].outcome.as_ref().is_err())
+                    .collect();
+                first_round = false;
+                if net.wait(wait, Some(&run.token)).await.is_none() {
                     return cancelled_row(run, &mirror, &pause).await;
                 }
             }

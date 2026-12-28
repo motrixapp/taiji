@@ -65,6 +65,7 @@ use reqwest::{StatusCode, Url};
 use crate::client::{Followed, HttpClient};
 use crate::error::HttpError;
 use crate::grid;
+use crate::retry::RetryPolicy;
 use crate::traits::{PlanSource, RequestCtx, ResumeValidator, TransportKind};
 
 /// Range shape of the probe request (single GET + `bytes=0-0`).
@@ -348,24 +349,48 @@ pub async fn probe_uri(
     policy.base_wait = policy.base_wait.max(std::time::Duration::from_millis(
         PROBE_RETRY_BACKOFF_FLOOR_MS,
     ));
-    let followed = crate::retry::retry_with(
-        &policy,
-        || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
-        crate::retry::transport_retryable,
-    )
-    .await?;
-    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
-    // the source (`HttpClient::status_error`).
-    if let Some(e) = client.proxy_gateway_error(
-        followed.final_url.as_str(),
-        followed.response.status().as_u16(),
-    ) {
-        return Err(e);
+    let mut throttle_rounds: u32 = 0;
+    loop {
+        let followed = crate::retry::retry_with(
+            &policy,
+            || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
+            crate::retry::transport_retryable,
+        )
+        .await?;
+        // Through a proxy, a 502 or 504 is the proxy's own failure to
+        // reach the source (`HttpClient::status_error`).
+        if let Some(e) = client.proxy_gateway_error(
+            followed.final_url.as_str(),
+            followed.response.status().as_u16(),
+        ) {
+            return Err(e);
+        }
+        // Read the response headers and close the stream: classify
+        // takes only the headers, the Response drops with it, the body
+        // is never read.
+        match classify(followed) {
+            Err(e) => match probe_throttle_backoff(&e, &policy) {
+                // A throttling answer is retried with its backoff
+                // (bounded by `--max-tries`) before the source is
+                // dropped — a CDN that throttles the first request of
+                // a batch must not fail every task of the batch on the
+                // spot (upstream aria2 #2295/#1421).
+                Some(backoff) if throttle_rounds + 1 < policy.max_tries.max(1) => {
+                    throttle_rounds += 1;
+                    tracing::debug!(
+                        target: "taiji::http::probe",
+                        uri = %redact_str(uri),
+                        round = throttle_rounds,
+                        wait_ms = backoff.as_millis() as u64,
+                        "probe throttled; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                _ => return Err(e),
+            },
+            ok => return ok,
+        }
     }
-    // Read the response headers and close the stream: classify takes
-    // only the headers, the Response drops with it, the body is never
-    // read.
-    classify(followed)
 }
 
 /// [`probe_uri`] for a task that waits out an outage
@@ -383,22 +408,66 @@ pub async fn probe_uri_waiting(
     policy.base_wait = policy.base_wait.max(std::time::Duration::from_millis(
         PROBE_RETRY_BACKOFF_FLOOR_MS,
     ));
-    let followed = crate::retry::retry_with_wait(
-        taiji_io::metrics::registry_default().http(),
-        &policy,
-        wait,
-        || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
-    )
-    .await?;
-    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
-    // the source: no answer, for the caller to wait out like any other.
-    if let Some(e) = client.proxy_gateway_error(
-        followed.final_url.as_str(),
-        followed.response.status().as_u16(),
-    ) {
-        return Err(e);
+    let mut throttle_rounds: u32 = 0;
+    loop {
+        let followed = crate::retry::retry_with_wait(
+            taiji_io::metrics::registry_default().http(),
+            &policy,
+            wait,
+            || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
+        )
+        .await?;
+        // Through a proxy, a 502 or 504 is the proxy's own failure to
+        // reach the source: no answer, for the caller to wait out like
+        // any other.
+        if let Some(e) = client.proxy_gateway_error(
+            followed.final_url.as_str(),
+            followed.response.status().as_u16(),
+        ) {
+            return Err(e);
+        }
+        match classify(followed) {
+            Err(e) => match probe_throttle_backoff(&e, &policy) {
+                // The same bounded throttle ladder; the wait goes
+                // through the task's wait (an early network change
+                // wakes it).
+                Some(backoff) if throttle_rounds + 1 < policy.max_tries.max(1) => {
+                    throttle_rounds += 1;
+                    tracing::debug!(
+                        target: "taiji::http::probe",
+                        uri = %redact_str(uri),
+                        round = throttle_rounds,
+                        wait_ms = backoff.as_millis() as u64,
+                        "probe throttled; retrying"
+                    );
+                    wait.wait(backoff, None).await;
+                }
+                _ => return Err(e),
+            },
+            ok => return ok,
+        }
     }
-    classify(followed)
+}
+
+/// The probe face's throttle verdict and its backoff: `429`/`503`
+/// carrying a parseable `Retry-After` wait the clamped server value
+/// (the range transport's classification, probe face — the canonical
+/// code stays in the `taiji.http.unexpected_response` family); a bare
+/// `408`/`429`/`5xx` answers wait the probe's own backoff floor. Any
+/// other error is no throttle answer (`None`) — `4xx` outside the
+/// throttle family keeps its deterministic first-occurrence drop.
+pub fn probe_throttle_backoff(e: &HttpError, policy: &RetryPolicy) -> Option<std::time::Duration> {
+    match e {
+        HttpError::RetryAfter { after_secs, .. } => {
+            Some(crate::retry::clamp_retry_after(*after_secs, policy))
+        }
+        HttpError::UnexpectedResponse { status } if matches!(*status, 408 | 429 | 500..=599) => {
+            Some(std::time::Duration::from_millis(
+                PROBE_RETRY_BACKOFF_FLOOR_MS,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Probe transient-failure backoff floor (milliseconds). Only raises
@@ -548,6 +617,28 @@ pub fn classify(followed: Followed) -> Result<ProbeVerdict, HttpError> {
             }
         }
         _ => {
+            // Throttling / transient unavailability (the range
+            // transport's classification, probe face): 429/503 carrying
+            // a parseable `Retry-After` → the wait rides the error
+            // ([`HttpError::RetryAfter`], the same
+            // `taiji.http.unexpected_response` code family) and the
+            // probe consumer retries with the clamped wait
+            // ([`probe_throttle_backoff`]) instead of dropping the
+            // source on the first throttling answer. A bare 429/503
+            // stays out-of-table; the retry ladder's backoff covers it.
+            if matches!(status.as_u16(), 429 | 503)
+                && let Some(after_secs) = headers
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| crate::retry::parse_retry_after(v, std::time::SystemTime::now()))
+            {
+                let e = HttpError::RetryAfter {
+                    status: status.as_u16(),
+                    after_secs,
+                };
+                crate::error::note_http_error(&e);
+                return Err(e);
+            }
             let e = HttpError::UnexpectedResponse {
                 status: status.as_u16(),
             };

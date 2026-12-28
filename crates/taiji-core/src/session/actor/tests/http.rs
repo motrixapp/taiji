@@ -1560,8 +1560,10 @@ async fn http_always_range_ignored_single_source_fails_after_budget() {
 /// answered by a small script: a queue of (status, retry_after) pairs
 /// consumed in order, then a final `200` + full body + connection
 /// close. Every request head's arrival is timestamped.
-/// The data-GET script carrier: a FIFO of (status, Retry-After) steps.
-type DegradedScript = Arc<std::sync::Mutex<Vec<(u16, Option<String>)>>>;
+/// A FIFO of (status, Retry-After) answer steps (the data-GET script of
+/// the degraded-path origin and the probe script of the probe-script
+/// origin).
+type StatusScript = Arc<std::sync::Mutex<Vec<(u16, Option<String>)>>>;
 
 struct DegradedOrigin {
     addr: std::net::SocketAddr,
@@ -1585,7 +1587,7 @@ impl DegradedOrigin {
     }
 }
 
-async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: DegradedScript) -> DegradedOrigin {
+async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> DegradedOrigin {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1667,7 +1669,7 @@ async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: DegradedScript) -> De
     DegradedOrigin { addr, requests }
 }
 
-fn degraded_script(steps: Vec<(u16, Option<&str>)>) -> DegradedScript {
+fn degraded_script(steps: Vec<(u16, Option<&str>)>) -> StatusScript {
     Arc::new(std::sync::Mutex::new(
         steps
             .into_iter()
@@ -10205,6 +10207,261 @@ async fn http_c1_byte_under_utf8_face_sanitizes_to_underscore() {
         path,
         dir.join("caf_.bin"),
         "the C1 codepoint is sanitized to `_` under the utf-8 face"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Probe-script origin: probe requests (`bytes=0-0`) consume a FIFO of
+/// raw status answers (each optionally carrying `Retry-After`); past
+/// the script's end the probe gets a correct segmentable 206 and data
+/// requests get correct 206 slices. Probe and data requests are both
+/// counted.
+struct ProbeScriptOrigin {
+    addr: std::net::SocketAddr,
+    probe_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl ProbeScriptOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn probe_count(&self) -> usize {
+        self.probe_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_probe_script_origin(
+    body: Arc<Vec<u8>>,
+    probes: Vec<(u16, Option<&str>)>,
+) -> ProbeScriptOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let probe_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probes: StatusScript = Arc::new(std::sync::Mutex::new(
+        probes
+            .into_iter()
+            .map(|(s, ra)| (s, ra.map(str::to_string)))
+            .collect(),
+    ));
+    let probe_requests_t = Arc::clone(&probe_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, probe_requests, probes) = (
+                Arc::clone(&body),
+                Arc::clone(&probe_requests_t),
+                Arc::clone(&probes),
+            );
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    let Some((s, e)) = range else { return };
+                    if s == 0 && e == 0 {
+                        probe_requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        // Probe: consume the script (FIFO); past its end,
+                        // a correct segmentable 206.
+                        let step = {
+                            let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str(
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                            None => {
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\n\
+                                     Content-Range: bytes 0-0/{total}\r\n\
+                                     Accept-Ranges: bytes\r\nContent-Length: 1\r\n\r\n"
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body[..1]).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                    // Data plane: a correct 206 slice.
+                    let end = (e as usize).min(total as usize - 1);
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {s}-{end}/{total}\r\n\
+                         Accept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                        end as u64 - s + 1
+                    );
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body[s as usize..=end]).await.ok();
+                }
+            });
+        }
+    });
+    ProbeScriptOrigin {
+        addr,
+        probe_requests,
+    }
+}
+
+/// A probe answered `429` (with `Retry-After: 1`) once and correctly
+/// afterwards does not drop the source: the task completes (upstream
+/// aria2 #2295/#1421 — a CDN that throttles the first request of a
+/// batch must not fail every task of the batch on the spot). On the
+/// first-occurrence drop the task would end in `no_source`.
+#[tokio::test]
+async fn http_probe_429_once_then_good_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-429");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin =
+        spawn_probe_script_origin(Arc::new(body.clone()), vec![(429, Some("1"))]).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(
+        origin.probe_count(),
+        2,
+        "one 429 probe, one good probe"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A probe answered `404` still drops the source on the first response
+/// (deterministic 4xx outside the throttle family — unchanged): the
+/// single-source task fails with `no_source` after exactly one probe.
+#[tokio::test]
+async fn http_probe_404_drops_source_immediately() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-404");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_probe_script_origin(Arc::new(body.clone()), vec![(404, None)]).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("no_source"),
+        "a 404 probe drops the source and the task fails with no_source: {msg:?}"
+    );
+    assert_eq!(
+        origin.probe_count(),
+        1,
+        "a 404 probe is not retried (the drop is immediate)"
     );
 
     handle.shutdown().await;

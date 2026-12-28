@@ -41,6 +41,7 @@ gate; the fuzz gate runs on the nightly cluster, zero crash tolerance).
 | `bmff` | the ISO-BMFF read surface; later rounds added the multi-track entry points (`parse_init_tracks`, `fold_track_for`, `select_init_track`) | ✅ |
 | `template` | output-template expansion + forced sanitization (the untrusted-remote-string line; injection-vector seed corpus; surfaced and fixed the padded `.`/`..` degenerate-name passthrough) | ✅ |
 | `selector` | the three-layer selector expression parse + resolution invariants (expression-matrix seed corpus) | ✅ |
+| `content_disposition` | the Content-Disposition `filename`/`filename*` byte parser (totality + valid-Unicode invariants; path-bearing seed corpus) | ✅ |
 
 Evaluated and skipped: GID string parsing (no standalone pure-function face —
 bound to the actor's resolve_gid; hex validation is covered by fixed-width

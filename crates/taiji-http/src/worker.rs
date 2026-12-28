@@ -222,7 +222,23 @@ pub struct WorkerOpts {
     pub limiter: Option<HttpLimiter>,
     /// Per-task recycling pool of coalescing write buffers shared across workers.
     pub write_buf_pool: Arc<WriteBufPool>,
+    /// The first download-phase protocol contradiction (the code-8
+    /// family: [`HttpError::RangeIgnored`] / [`HttpError::BadRange`])
+    /// seen by any worker, as `(error, diagnostic message)`. These are
+    /// source-level failures now — the extent is abandoned and retried
+    /// under the failure budget — so the record never ends the task; it
+    /// only names the cause when the task dies with every source gone
+    /// (the driver's all-sources-removed close-outs report it instead of
+    /// `taiji.http.no_source`). First writer wins (one diagnosis is
+    /// enough; the terminal face stays deterministic).
+    pub contradiction: Arc<StdMutex<Option<ProtocolContradiction>>>,
 }
+
+/// A recorded download-phase protocol contradiction ([`WorkerOpts::
+/// contradiction`]): the raw [`HttpError`] plus the task-level
+/// diagnostic message (the terminal face of the historical
+/// fatal-on-first slot, preserved verbatim).
+pub type ProtocolContradiction = (HttpError, String);
 
 impl Default for WorkerOpts {
     fn default() -> Self {
@@ -234,6 +250,7 @@ impl Default for WorkerOpts {
             write_coalesce: true,
             limiter: None,
             write_buf_pool: Arc::new(WriteBufPool::default()),
+            contradiction: Arc::new(StdMutex::new(None)),
         }
     }
 }
@@ -246,6 +263,53 @@ impl WorkerOpts {
             _ => self.http_auth.clone(),
         }
     }
+
+    /// Takes the recorded protocol contradiction, if any (the driver's
+    /// close-out face; consuming keeps the terminal verdict single-shot).
+    pub fn take_contradiction(&self) -> Option<ProtocolContradiction> {
+        crate::lock(&self.contradiction).take()
+    }
+}
+
+/// The task-level diagnostic message of a download-phase protocol
+/// contradiction (the code-8 family; `uri` = the source entry URI for
+/// the diagnostics). `None` = not a contradiction.
+fn contradiction_message(e: &HttpError, uri: &str) -> Option<String> {
+    match e {
+        HttpError::RangeIgnored => Some(format!(
+            "taiji.http.range_ignored: probe confirmed range support for {uri}, but \
+             download-time range request returned 200 OK (expected partial)"
+        )),
+        HttpError::BadRange => Some(format!(
+            "taiji.http.bad_range: download-time 206 content-range echo does not match \
+             the requested range for {uri} (deterministic protocol contradiction)"
+        )),
+        _ => None,
+    }
+}
+
+/// Records a download-phase protocol contradiction against the task
+/// (first writer wins) and logs it once. The failure itself stays
+/// source-level: the extent is abandoned and retried under the failure
+/// budget — the record only names the cause if the task later dies with
+/// every source gone.
+fn record_contradiction(
+    slot: &Arc<StdMutex<Option<ProtocolContradiction>>>,
+    e: &HttpError,
+    uri: &str,
+    gid: &str,
+) {
+    let Some(message) = contradiction_message(e, uri) else {
+        return;
+    };
+    let mut guard = crate::lock(slot);
+    if guard.is_some() {
+        return;
+    }
+    warn!(target: "taiji::http::worker", gid = %gid, code = e.code(),
+        "download-phase protocol contradiction booked against the source; \
+         extent requeued under the failure budget");
+    *guard = Some((e.clone(), message));
 }
 
 /// Per-worker transport dispatch (frozen by merged-table
@@ -326,24 +390,21 @@ impl SegmentSink for SourceTaggedSink {
 /// exactly, so every single-signal scenario keeps its outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fatal {
-    /// Deterministic protocol contradiction (terminal task failure):
-    /// `RangeIgnored` (download-time 200 after the probe confirmed
-    /// range support = capability drift) and `BadRange` (download-time
-    /// 206 echo with a mismatched/missing/pathological start,
-    /// [`HttpError::BadRange`] — same family as range_ignored) carry
-    /// the raw [`HttpError`] plus the diagnostic message (the
-    /// structured failure mapping is finalized host-side). End-point
-    /// deviation does not enter this variant: start-matching long
-    /// deviations are tolerated by the read loop (over-send books
-    /// success, under-send retries as partial progress), so the fatal
-    /// face stays narrowed to the start dimension. NOT the 412
-    /// content-restart face (412 is content drift, self-healing after
-    /// a re-probe; an echo mismatch / capability drift is a protocol
-    /// contradiction, not a content change — terminal failure).
-    /// Multi-source note: per-source isolation (deterministic removal
-    /// and takeover by the remaining sources) would need coordinator
-    /// message extensions; explicit failure is the fail-closed
-    /// direction (no silence, no hang).
+    /// Deterministic protocol contradiction or budget exhaustion
+    /// (terminal task failure). The code-8 family (`RangeIgnored` /
+    /// `BadRange`) reaches this slot only through **budget
+    /// exhaustion** — the single-source `--max-tries` arm whose last
+    /// error was the contradiction (its declared terminal message
+    /// rides along; multi-source tasks fall to the ledger and the
+    /// driver's all-sources-removed close-out reads the
+    /// [`WorkerOpts::contradiction`] record instead). Other errors
+    /// carry the exhaustion wording. End-point deviation does not
+    /// enter this variant: start-matching long deviations are
+    /// tolerated by the read loop (over-send books success, under-send
+    /// retries as partial progress). NOT the 412 content-restart face
+    /// (412 is content drift, self-healing after a re-probe; an echo
+    /// mismatch / capability drift is a protocol contradiction, not a
+    /// content change).
     Protocol(HttpError, String),
     /// Content change (self-healing): [`HttpError::PreconditionFailed`]
     /// — the If-Match precondition was rejected (412). The task driver
@@ -586,6 +647,9 @@ pub fn launch_worker(
     let write_coalesce = opts.write_coalesce;
     let limiter = opts.limiter.clone();
     let write_buf_pool = Arc::clone(&opts.write_buf_pool);
+    // Code-8 contradiction record (first writer wins; the driver's
+    // all-sources-removed close-out reads it).
+    let contradiction = Arc::clone(&opts.contradiction);
     let single_source = sources.len() == 1;
     set.spawn(async move {
         let source_idx = src_idx as u32;
@@ -953,64 +1017,34 @@ pub fn launch_worker(
                         }
                     }
                     Some(Err(e)) => {
-                        // Fatal slot for deterministic protocol
-                        // contradictions — download-time 200 after the
-                        // probe confirmed range support (capability
-                        // drift, RangeIgnored) and a 206 echo
-                        // contradicting the request (validate_range_echo
-                        // -> BadRange) are the same family (code 8:
-                        // bad_range/range_ignored, the isRangeSatisfied
-                        // failure family). Fatal once, terminal: no
-                        // abandon (the extent stays for task-failure
-                        // teardown), no failure-cap/backoff burn
-                        // (retrying is meaningless — the server behavior
-                        // contradicts the request/probe conclusion; a
-                        // retry only collects the same response again).
-                        // NOT the 412 content-restart channel (412 is
-                        // content drift, self-healing after a re-probe;
-                        // an echo mismatch / capability drift is a
-                        // protocol contradiction, not a content change —
-                        // terminal failure). After the slot is set this
-                        // worker exits; the driver tick consumes it as
-                        // an explicit task-level failure.
-                        let fatal_b2 = match &e {
-                            HttpError::RangeIgnored => Some((
-                                "probe confirmed range support but download got 200 OK \
-                                 (range_ignored); failing task"
-                                    .to_string(),
-                                format!(
-                                    "taiji.http.range_ignored: probe confirmed range \
-                                     support for {uri}, but download-time range request \
-                                     returned 200 OK (expected partial)"
-                                ),
-                            )),
-                            // A 206 echo with a mismatched/missing/
-                            // pathological start is judged the same (the
-                            // client-layer validate_range_echo converges
-                            // all exits to BadRange; end-point dimension
-                            // deviation is let through by the validation
-                            // face — tolerated by the read loop, never
-                            // reaching this arm).
-                            HttpError::BadRange => Some((
-                                "download got 206 whose content-range echo contradicts \
-                                 the request (bad_range); failing task"
-                                    .to_string(),
-                                format!(
-                                    "taiji.http.bad_range: download-time 206 \
-                                     content-range echo does not match the requested \
-                                     range for {uri} (deterministic protocol \
-                                     contradiction)"
-                                ),
-                            )),
-                            _ => None,
-                        };
-                        if let Some((note, message)) = fatal_b2 {
-                            warn!(target: "taiji::http::worker", gid = %gid,
-                                source = source_idx, extent = alloc.seg.extent,
-                                "{note}");
-                            set_fatal(&fatal, Fatal::Protocol(e, message));
-                            break;
-                        }
+                        // Deterministic protocol contradictions — a
+                        // download-time 200 after the probe confirmed
+                        // range support (capability drift, RangeIgnored)
+                        // and a 206 echo contradicting the request
+                        // (validate_range_echo -> BadRange) are the same
+                        // family (code 8: bad_range/range_ignored, the
+                        // isRangeSatisfied failure family) — are
+                        // **source-level** failures: no byte of the
+                        // contradicting response reached disk (both are
+                        // decided before the read loop), the extent goes
+                        // back for a retry on a fresh connection or
+                        // another source, and the answer books a
+                        // protocol failure against the source in the
+                        // existing ledger accounting. A load balancer
+                        // with one misbehaving edge therefore no longer
+                        // kills a multi-mirror download (upstream aria2
+                        // #1344/#1954, PR#2222: fail the connection/URI
+                        // and move on). The first contradiction is
+                        // recorded on the task: when the budget or the
+                        // source set is later exhausted, the driver's
+                        // close-out names it with the canonical code and
+                        // message instead of a bare no_source — the
+                        // declared terminal face of this family. NOT the
+                        // 412 content-restart channel (412 is content
+                        // drift, self-healing after a re-probe; an echo
+                        // mismatch / capability drift is a protocol
+                        // contradiction, not a content change).
+                        record_contradiction(&contradiction, &e, &uri, &gid);
                         // 412 = server content changed (the If-Match
                         // precondition was rejected) — a deterministic
                         // fact; no failure-cap/backoff burn (a retry
@@ -1242,15 +1276,28 @@ pub fn launch_worker(
                         if single_source && retry_policy.max_tries != u32::MAX {
                             if failures >= retry_policy.max_tries.max(1) {
                                 // A single-source worker must not be respawned
-                                // with a reset retry budget forever.
-                                let message = format!(
-                                    "HTTP request exhausted {} attempts: {e}",
-                                    retry_policy.max_tries
+                                // with a reset retry budget forever. A
+                                // code-8 contradiction keeps its declared
+                                // terminal message (the budget ran out on
+                                // it); every other error keeps the
+                                // exhaustion wording.
+                                let message = contradiction_message(&e, &uri).unwrap_or_else(
+                                    || {
+                                        format!(
+                                            "HTTP request exhausted {} attempts: {e}",
+                                            retry_policy.max_tries
+                                        )
+                                    },
                                 );
                                 set_fatal(&fatal, Fatal::Protocol(e, message));
                                 break;
                             }
                         } else if failures >= WORKER_FAILURE_CAP {
+                            // Multi-source exit-by-cap: the ledger has
+                            // (or will) remove this source; the remaining
+                            // sources keep the task going. A recorded
+                            // contradiction only surfaces if every source
+                            // ends up gone (the driver's close-out).
                             break;
                         }
                         // (Backoff-period permit yield): for backoffs

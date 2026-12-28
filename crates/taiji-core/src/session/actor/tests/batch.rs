@@ -1676,22 +1676,25 @@ async fn batch_group_cross_file_abort_attributed_to_owner_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Positive case 1 (batch-form RangeIgnored fast terminal): a small task
-/// (512KiB, split=2 -> min(split,cap)=2 >= 2, hitting the fast-path batch
-/// group); after the probe confirms the source is segmentable, data-plane
-/// Range requests get 200 (capability drift) -> the batch failure arm must
-/// terminate in one shot: the task fails explicitly with
-/// `taiji.http.range_ignored` and data-plane requests number exactly 1
+/// Positive case 1 (batch-form RangeIgnored source-level stance): a small
+/// task (512KiB, split=2 -> min(split,cap)=2 >= 2, hitting the fast-path
+/// batch group); after the probe confirms the source is segmentable, the
+/// FIRST data-plane Range request gets 200 (capability drift) and every
+/// later one is correct -> the batch failure arm requeues the extent
+/// (no byte of the 200 reaches disk) and the task **completes** with
+/// matching bytes (the pre-stance fatal ended it on the first
+/// occurrence with exactly 1 data request).
 /// (pre-fix the batch arm lacked a fast terminal — RangeIgnored burned the
 /// whole retry cap and ended as an abort with >= 2 data requests). The
 /// final name never appears (the 200 body is never written to disk — the
 /// fetch rejects before reading the body).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batch_group_range_ignored_fails_fast_single_request() {
+async fn batch_group_range_ignored_requeues_and_completes() {
     const TOTAL: u64 = 512 * 1024;
     let dir = temp_dir("http-batch-b2-200");
     let body: Vec<u8> = (0..TOTAL as usize).map(|i| (i % 199) as u8).collect();
-    let origin = spawn_drifting_origin(Arc::new(body.clone()), 200).await;
+    let origin =
+        spawn_drift_origin(Arc::new(body.clone()), DriftMode::Once, DriftAnomaly::PlainOk).await;
     let (handle, join) = SessionActor::spawn();
 
     let gid = gid_of(
@@ -1725,7 +1728,7 @@ async fn batch_group_range_ignored_fails_fast_single_request() {
         );
         stopped
             .iter()
-            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
     })
     .await;
 
@@ -1733,20 +1736,17 @@ async fn batch_group_range_ignored_fails_fast_single_request() {
         .iter()
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
-    let msg = entry.error_message.as_deref().unwrap_or_default();
-    assert!(
-        msg.contains("taiji.http.range_ignored"),
-        "the error message must carry the range_ignored explicit semantics: {msg:?}"
-    );
     assert_eq!(
-        origin.data_request_count(),
-        1,
-        "a deterministic protocol contradiction in the batch-group shape must not burn the retry \
-         cap (exactly 1 data request — the fast-terminal arm)"
+        entry.completed_length,
+        TOTAL,
+        "the task completes despite the one-off download-phase 200"
     );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body, "the 200's bytes never reach disk");
     assert!(
-        !dir.join("f.bin").exists(),
-        "a failed task's final name must not appear (no truncated rename)"
+        origin.data_request_count() >= 2,
+        "the drifted extent is requeued (>= 2 data requests), got {}",
+        origin.data_request_count()
     );
 
     handle.shutdown().await;
@@ -2516,25 +2516,119 @@ async fn spawn_echo_mismatch_origin(body: Arc<Vec<u8>>) -> FlakyOrigin {
     }
 }
 
+/// Fixture: a once-drifting echo origin — the probe (`bytes=0-0`) gets a
+/// correct 206 echo; only the FIRST data-plane Range request gets a 206
+/// whose `Content-Range` echo is offset by +1024, every later data
+/// request is answered correctly (the requeue-then-complete shape for
+/// the source-level contradiction stance).
+async fn spawn_echo_drift_once_origin(body: Arc<Vec<u8>>) -> FlakyOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let data_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let data_requests_t = Arc::clone(&data_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, data_requests) = (Arc::clone(&body), Arc::clone(&data_requests_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    let Some((s, e)) = range else { return };
+                    if s == 0 && e == 0 {
+                        // Probe: a correct 206 echo (the precondition for
+                        // the drift shape — the probe verdict is 206).
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes 0-0/{total}\r\n\
+                             Accept-Ranges: bytes\r\nContent-Length: 1\r\n\r\n"
+                        );
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body[..1]).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    let count = {
+                        let mut q = data_requests.lock().unwrap_or_else(|p| p.into_inner());
+                        q.push(std::time::Instant::now());
+                        q.len()
+                    };
+                    if count == 1 {
+                        // The one drifted answer: an offset-echo 206 (the
+                        // client rejects on the echo mismatch before
+                        // reading the body — no byte lands).
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes {}-{}/{total}\r\n\
+                             Accept-Ranges: bytes\r\nContent-Length: 0\r\n\r\n",
+                            s + 1024,
+                            e + 1024
+                        );
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    // Correct answer.
+                    let end = (e as usize).min(total as usize - 1);
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {s}-{end}/{total}\r\n\
+                         Accept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                        end as u64 - s + 1
+                    );
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body[s as usize..=end]).await.ok();
+                }
+            });
+        }
+    });
+    FlakyOrigin {
+        addr,
+        data_requests,
+    }
+}
+
 /// e2e: a batch-form small task (512KiB, split=2 -> two extents fetching
 /// concurrently); after the probe confirms the source is segmentable, the
-/// download-time 206 echo mismatches the request (offset drift) -> the
-/// batch failure arm must terminate in one shot (aligned with the
-/// range_ignored fast terminal): the task fails explicitly with the code-8
-/// family error (the canonical `taiji.http.bad_range`, the RPC numeric 8
-/// CANNOT_RESUME slot), data-plane requests number exactly 1 (the second
-/// extent hits the owner file's abort inside the 5ms stagger window and
-/// exits Terminal without firing), and the final name never appears (the
-/// drifted body is never written — the echo check rejects before reading
-/// the body). Pre-fix red: BadRange took the normal failure arm, burned the
-/// retry cap (>= 2 data requests), and the error code landed in the
-/// `taiji.http.failed` merge face.
+/// FIRST download-time 206 echo mismatches the request (offset drift) and
+/// every later answer is correct -> the batch failure arm treats the
+/// contradiction as a **source-level** failure (the grid arm's stance):
+/// no byte of the drifted response reaches disk, the extent is requeued,
+/// and the task **completes** with matching bytes (upstream aria2
+/// #1344/#1954, PR#2222: one misbehaving answer must not kill the task;
+/// the pre-stance fatal ended it on the first occurrence with exactly 1
+/// data request).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn batch_group_bad_range_echo_fails_fast_single_request() {
+async fn batch_group_bad_range_echo_requeues_and_completes() {
     const TOTAL: u64 = 512 * 1024;
     let dir = temp_dir("http-p84-badrange");
     let body: Vec<u8> = (0..TOTAL as usize).map(|i| (i % 199) as u8).collect();
-    let origin = spawn_echo_mismatch_origin(Arc::new(body.clone())).await;
+    let origin = spawn_echo_drift_once_origin(Arc::new(body.clone())).await;
     let (handle, join) = SessionActor::spawn();
 
     let gid = gid_of(
@@ -2568,7 +2662,7 @@ async fn batch_group_bad_range_echo_fails_fast_single_request() {
         );
         stopped
             .iter()
-            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
     })
     .await;
 
@@ -2576,30 +2670,17 @@ async fn batch_group_bad_range_echo_fails_fast_single_request() {
         .iter()
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
-    let msg = entry.error_message.as_deref().unwrap_or_default();
-    assert!(
-        msg.contains("taiji.http.bad_range"),
-        "the error message must carry the bad_range explicit semantics (the code-8 family): {msg:?}"
-    );
     assert_eq!(
-        entry
-            .error_engine
-            .as_ref()
-            .map(|e| e.code.as_str())
-            .unwrap_or(""),
-        "taiji.http.bad_range",
-        "the engine failure code must be the canonical bad_range (the RPC numeric face 8 direct), \
-         msg={msg:?}"
+        entry.completed_length,
+        TOTAL,
+        "the task completes despite the one-off echo mismatch"
     );
-    assert_eq!(
-        origin.data_request_count(),
-        1,
-        "a 206 echo mismatch in the batch-group shape must not burn the retry cap (exactly 1 data \
-         request — the fast-terminal arm)"
-    );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body, "the drifted response's bytes never reach disk");
     assert!(
-        !dir.join("f.bin").exists(),
-        "a failed task's final name must not appear (no truncated rename)"
+        origin.data_request_count() >= 2,
+        "the drifted extent is requeued (>= 2 data requests), got {}",
+        origin.data_request_count()
     );
 
     handle.shutdown().await;
@@ -3471,14 +3552,15 @@ async fn p86_short_delivery_completes_via_existing_retry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Matrix 3 e2e (regression anchor: start mismatch keeps the fast
-/// terminal): the origin's 206 echo is offset +1024 wholesale (echo_start
-/// != request start) -> the length-dimension relaxation must NOT erode the
-/// fast terminal: the task fails explicitly (the canonical
-/// `taiji.http.bad_range`, code-8 family), data-plane requests number
-/// exactly 1, and the final name never appears.
+/// Matrix 3 e2e (the start dimension's stance): the origin's 206 echo is
+/// offset +1024 wholesale (echo_start != request start, on every data
+/// request) -> the length-dimension relaxation must NOT erode the start
+/// judgment: the task fails at the attempt budget's end with the canonical
+/// `taiji.http.bad_range` (code-8 family), having retried under the budget
+/// first (>= one full budget of data requests), and the final name never
+/// appears.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p86_start_mismatch_keeps_bad_range_fast_fail() {
+async fn p86_start_mismatch_fails_bad_range_after_budget() {
     const TOTAL: u64 = 512 * 1024;
     let dir = temp_dir("http-p86-startmm");
     let body: Vec<u8> = (0..TOTAL as usize).map(|i| (i % 199) as u8).collect();
@@ -3502,7 +3584,10 @@ async fn p86_start_mismatch_keeps_bad_range_fast_fail() {
     );
 
     let mut stopped: Vec<TorrentStatusView> = Vec::new();
-    wait_until(async || {
+    // The batch arm's exponential backoff runs the full attempt budget
+    // (~13s for 8 attempts per extent), so this anchor polls its own
+    // window instead of the 5s default.
+    for _ in 0..80 {
         stopped = status_list(
             &call(
                 &handle,
@@ -3514,16 +3599,24 @@ async fn p86_start_mismatch_keeps_bad_range_fast_fail() {
             )
             .await,
         );
-        stopped
+        if stopped
             .iter()
             .any(|v| v.gid == gid && v.status == StatusKind::Error)
-    })
-    .await;
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     let entry = stopped
         .iter()
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.status,
+        StatusKind::Error,
+        "an always-drifting source aborts the file at the budget's end"
+    );
     let msg = entry.error_message.as_deref().unwrap_or_default();
     assert!(
         msg.contains("taiji.http.bad_range"),
@@ -3538,10 +3631,10 @@ async fn p86_start_mismatch_keeps_bad_range_fast_fail() {
         "taiji.http.bad_range",
         "the engine failure code must be the canonical bad_range, msg={msg:?}"
     );
-    assert_eq!(
-        origin.data_request_count(),
-        1,
-        "a start mismatch must terminate fast (exactly 1 data request — the card does not erode it)"
+    assert!(
+        origin.data_request_count() >= 8, // SMALL_PATH_FAILURE_CAP
+        "a start mismatch is retried under the attempt budget before the file aborts: {}",
+        origin.data_request_count()
     );
     assert!(
         !dir.join("f.bin").exists(),
@@ -3549,16 +3642,17 @@ async fn p86_start_mismatch_keeps_bad_range_fast_fail() {
     );
 
     handle.shutdown().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), join).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Matrix 4 e2e (regression anchor: the plain-200 fast terminal stays): the
-/// probe gets 206 but the data plane always gets 200 (capability drift) ->
-/// nothing erodes: the task fails explicitly (`taiji.http.range_ignored`),
-/// data-plane requests number exactly 1, and the final name never appears.
+/// Matrix 4 e2e (the plain-200 stance): the probe gets 206 but the data
+/// plane always gets 200 (capability drift) -> no silent restart from
+/// zero and no reward for lying: the source is retried under the attempt
+/// budget, and the file aborts with the canonical
+/// `taiji.http.range_ignored` when the budget runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p86_plain_200_keeps_range_ignored_fast_fail() {
+async fn p86_plain_200_fails_range_ignored_after_budget() {
     const TOTAL: u64 = 512 * 1024;
     let dir = temp_dir("http-p86-200");
     let body: Vec<u8> = (0..TOTAL as usize).map(|i| (i % 199) as u8).collect();
@@ -3582,7 +3676,10 @@ async fn p86_plain_200_keeps_range_ignored_fast_fail() {
     );
 
     let mut stopped: Vec<TorrentStatusView> = Vec::new();
-    wait_until(async || {
+    // The batch arm's exponential backoff runs the full attempt budget
+    // (~13s for 8 attempts per extent), so this anchor polls its own
+    // window instead of the 5s default.
+    for _ in 0..80 {
         stopped = status_list(
             &call(
                 &handle,
@@ -3594,25 +3691,33 @@ async fn p86_plain_200_keeps_range_ignored_fast_fail() {
             )
             .await,
         );
-        stopped
+        if stopped
             .iter()
             .any(|v| v.gid == gid && v.status == StatusKind::Error)
-    })
-    .await;
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 
     let entry = stopped
         .iter()
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.status,
+        StatusKind::Error,
+        "an always-lying source aborts the file at the budget's end"
+    );
     let msg = entry.error_message.as_deref().unwrap_or_default();
     assert!(
         msg.contains("taiji.http.range_ignored"),
         "the error message must carry the range_ignored explicit semantics: {msg:?}"
     );
-    assert_eq!(
-        origin.data_request_count(),
-        1,
-        "the 200 fast terminal must stay (exactly 1 data request — the card does not erode it)"
+    assert!(
+        origin.data_request_count() >= 8, // SMALL_PATH_FAILURE_CAP
+        "the 200 source is retried under the attempt budget before the file aborts: {}",
+        origin.data_request_count()
     );
     assert!(
         !dir.join("f.bin").exists(),
@@ -3620,6 +3725,6 @@ async fn p86_plain_200_keeps_range_ignored_fast_fail() {
     );
 
     handle.shutdown().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), join).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), join).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -950,6 +950,7 @@ impl HttpTaskOpts {
             write_coalesce: self.write_coalesce,
             limiter,
             write_buf_pool: Arc::new(taiji_http::coalesce::WriteBufPool::default()),
+            contradiction: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -4000,6 +4001,13 @@ async fn drive_segmented(
         // which signal wins a same-tick race — exactly the channel the
         // driver would have consumed first before the merge.
         let fatal = crate::lock(&rig.fatal).take();
+        // A recorded code-8 contradiction (RangeIgnored / BadRange)
+        // names the cause when the task dies with every source gone:
+        // the sources were removed for contradicting the protocol, so
+        // the canonical code and the declared message surface instead
+        // of a bare no_source (the source-level retry stance's
+        // terminal face; the record never ends the task early).
+        let contradiction = worker_opts.take_contradiction();
         if let Some(fatal) = fatal {
             // The "fatal once = done, zero superfluous requests" promise is
             // honored here (detached workers would otherwise keep claiming
@@ -4042,16 +4050,28 @@ async fn drive_segmented(
                 // zero (self-healing, not terminal).
                 Fatal::Restart => DriveStop::ContentRestart,
                 // Task-level negative close-out: a worker hit the
-                // all-sources-removed face (acquire -> `NoSource`).
-                Fatal::NoSource => {
-                    fail(
-                        run.persist.as_ref(),
-                        mirror,
-                        EngineFailure::bare("taiji.http.no_source"),
-                        "all sources removed with work remaining".into(),
-                    )
-                    .await
-                }
+                // all-sources-removed face (acquire -> `NoSource`). A
+                // recorded code-8 contradiction names the cause.
+                Fatal::NoSource => match contradiction {
+                    Some((error, message)) => {
+                        fail(
+                            run.persist.as_ref(),
+                            mirror,
+                            EngineFailure::of_http_error(&error),
+                            message,
+                        )
+                        .await
+                    }
+                    None => {
+                        fail(
+                            run.persist.as_ref(),
+                            mirror,
+                            EngineFailure::bare("taiji.http.no_source"),
+                            "all sources removed with work remaining".into(),
+                        )
+                        .await
+                    }
+                },
             };
         }
         // Handle closing (close-out order): once all workers exit,
@@ -4075,15 +4095,18 @@ async fn drive_segmented(
             // ledger emptied) and the grid is not full: an explicit failure
             // (never pretend it could complete). Although all workers have
             // exited, the `.part` occupancy handles are still released
-            // synchronously via the unified teardown.
+            // synchronously via the unified teardown. A recorded code-8
+            // contradiction names the cause (the sources were removed for
+            // contradicting the protocol).
             teardown_segmented!();
-            return fail(
-                run.persist.as_ref(),
-                mirror,
-                EngineFailure::bare("taiji.http.no_source"),
-                "all workers exited before completion".into(),
-            )
-            .await;
+            let (failure, message) = match contradiction {
+                Some((error, message)) => (EngineFailure::of_http_error(&error), message),
+                None => (
+                    EngineFailure::bare("taiji.http.no_source"),
+                    "all workers exited before completion".into(),
+                ),
+            };
+            return fail(run.persist.as_ref(), mirror, failure, message).await;
         }
         // Debounced snapshot (fsync-before-land guaranteed by the pipeline;
         // a failure stays dirty with backoff, the task is not interrupted).
@@ -4626,23 +4649,18 @@ async fn drive_small(
                             return (idx, Ok(()));
                         }
                         Err(e) => {
-                            // Deterministic protocol contradictions do not
-                            // burn the retry cap — once and done (the grid
-                            // worker's fatal semantics). RangeIgnored = a
-                            // mid-download 200 (capability drift). A 412 =
-                            // content changed (a retry would 412 again — the
-                            // outer loop clears progress and re-probes from
-                            // zero). BadRange = the mid-download 206 echo
-                            // mismatching the request — the same
-                            // deterministic contradiction family, terminal
-                            // failure (it does not enter the 412
-                            // ContentRestart channel).
-                            if matches!(
-                                e,
-                                HttpError::RangeIgnored
-                                    | HttpError::PreconditionFailed
-                                    | HttpError::BadRange
-                            ) {
+                            // A 412 (content changed) is terminal at once
+                            // — the outer loop clears progress and
+                            // re-probes from zero. The code-8
+                            // contradictions (RangeIgnored / BadRange)
+                            // are **source-level** failures now (the
+                            // grid arm's stance): no byte of the
+                            // contradicting response reached disk, so the
+                            // range is retried under the attempt budget
+                            // and fails the task with its canonical code
+                            // only when the budget runs out (upstream
+                            // aria2 #1344/#1954, PR#2222).
+                            if matches!(e, HttpError::PreconditionFailed) {
                                 return (idx, Err(e));
                             }
                             turns += 1;
@@ -5191,20 +5209,17 @@ async fn small_batch_worker(
                     taken.attempts
                 };
                 let item = taken.get();
-                // RangeIgnored fast-terminal — a deterministic protocol
-                // contradiction does not burn the retry cap (the per-item
-                // path's rule; the grid arm's fatal is the same idea). A 412
-                // (PreconditionFailed) is judged the same way — a retry
-                // would 412 again; the outer loop clears progress and
-                // re-probes from zero. BadRange (the mid-download 206 echo
-                // mismatching the request) likewise — the same
-                // deterministic contradiction family, once and done as a
-                // terminal failure (it does not enter the 412
-                // ContentRestart channel).
-                if matches!(
-                    e,
-                    HttpError::RangeIgnored | HttpError::PreconditionFailed | HttpError::BadRange
-                ) || attempts >= SMALL_PATH_FAILURE_CAP
+                // A 412 (PreconditionFailed) is terminal at once — a
+                // retry would 412 again; the outer loop clears progress
+                // and re-probes from zero. The code-8 contradictions
+                // (RangeIgnored / BadRange, the mid-download 200 /
+                // echo-mismatch family) are **source-level** failures
+                // now (the grid arm's stance): no byte of the
+                // contradicting response reached disk, so the item goes
+                // back and is retried under the attempt budget — the
+                // file aborts with the canonical code only when the
+                // budget runs out (upstream aria2 #1344/#1954, PR#2222).
+                if matches!(e, HttpError::PreconditionFailed) || attempts >= SMALL_PATH_FAILURE_CAP
                 {
                     batch.abort_with(&item.owner, AbortCause::Failed(e.to_string()));
                     warn!(target: "taiji::core::http", gid = %gid, range = item.idx,

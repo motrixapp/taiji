@@ -1238,9 +1238,14 @@ async fn discover_and_fetch(
                     local_ipv6: None,
                     ..TrackerOptions::default()
                 },
-                // The pre-MSE-negotiation rule (same as the engine): the
-                // announce carries no requirecrypto.
-                require_crypto: false,
+                // Announce crypto parameter (DefaultBtAnnounce.cc:197):
+                // require -> requirecrypto=1, otherwise supportcrypto=1 —
+                // the same session policy the upgraded engine announces
+                // with (its TrackerActorConfig wiring in run/assemble.rs
+                // carries crypto.require_crypto); only the
+                // --bt-tracker-interval scope note about the metadata
+                // announce stays different.
+                require_crypto: cfg.phase.crypto.require_crypto,
                 // The BEP27 single-flight gate does not apply to the
                 // metadata phase: the private bit lives inside the info
                 // dict and is unknowable before the metadata is fetched
@@ -2704,6 +2709,16 @@ mod tests {
     }
 
     async fn metadata_tracker(peers: Vec<std::net::SocketAddr>) -> String {
+        let (url, _) = metadata_tracker_recording(peers).await;
+        url
+    }
+
+    /// The same fixture, recording the request path (the full announce
+    /// query string) of every request it serves — the announce-parameter
+    /// assertion face.
+    async fn metadata_tracker_recording(
+        peers: Vec<std::net::SocketAddr>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2722,9 +2737,13 @@ mod tests {
         let mut body = format!("d8:intervali3600e5:peers{}:", compact.len()).into_bytes();
         body.extend(compact);
         body.push(b'e');
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let body = body.clone();
+                let recorded = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0; 1024];
@@ -2746,6 +2765,7 @@ mod tests {
                         .nth(1)
                         .unwrap_or("")
                         .to_string();
+                    crate::lock(&recorded).push(path.clone());
                     let incomplete = path.split_once('?').is_some_and(|(_, query)| {
                         query.split('&').any(|pair| {
                             pair.split_once('=').is_some_and(|(key, value)| {
@@ -2767,7 +2787,7 @@ mod tests {
                 });
             }
         });
-        format!("http://{address}/announce")
+        (format!("http://{address}/announce"), requests)
     }
 
     pub(super) fn metadata_fixture_config(btih: [u8; 20], directory: PathBuf) -> MagnetTaskConfig {
@@ -3084,6 +3104,61 @@ mod tests {
             hits.load(Ordering::Relaxed) >= 1,
             "the MSE dial reached the peer; only the encrypted face was offered"
         );
+    }
+
+    /// The metadata-phase announce carries the session crypto parameter:
+    /// requirecrypto=1 under bt-require-crypto, supportcrypto=1 otherwise
+    /// (DefaultBtAnnounce.cc:197; the upgraded engine announces with the
+    /// same policy through its TrackerActorConfig wiring in
+    /// run/assemble.rs).
+    #[tokio::test]
+    async fn metadata_announce_carries_the_session_crypto_parameter() {
+        let (_torrent, btih, _info) = web_mirror_torrent();
+        for (crypto, want) in [
+            (taiji_bt::mse::CryptoPolicy::optional(), "supportcrypto=1"),
+            (
+                taiji_bt::mse::CryptoPolicy {
+                    require_crypto: true,
+                    min_level: taiji_bt::mse::CryptoLevel::Plain,
+                },
+                "requirecrypto=1",
+            ),
+        ] {
+            let (tracker, requests) = metadata_tracker_recording(vec![]).await;
+            let directory =
+                std::env::temp_dir().join(format!("taiji-announce-{}", rand::random::<u64>()));
+            let root = CancellationToken::new();
+            let mut cfg = metadata_fixture_config(btih, directory.clone());
+            cfg.phase.crypto = crypto;
+            // The recording tracker is the magnet's only discovery source;
+            // the phase self-drives its first announce on start.
+            cfg.magnet_uri = format!("magnet:?xt=urn:btih:{}&tr={tracker}", hex_lower(&btih));
+            let handle = tokio::spawn({
+                let root = root.clone();
+                async move { MagnetEngine::spawn(cfg, &root).await }
+            });
+            let mut carried = false;
+            for _ in 0..50 {
+                if crate::lock(&requests)
+                    .iter()
+                    .any(|path| path.contains(want))
+                {
+                    carried = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                carried,
+                "{crypto:?}: the announce query must carry {want}; recorded {:?}",
+                crate::lock(&requests)
+            );
+            root.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            // The phase was cancelled before any metadata could be saved;
+            // the directory may never have been created.
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 
     /// The self-connect guard uses the actual bound listener, including

@@ -1811,6 +1811,21 @@ The HTTP `SegmentTransport` implementations
   ends cleanly with the connection pooled (no pool-economics
   regression). The old `body overruns extent` rejection is retired
   on the Range face.
+- Forced-encoding guard (`undecodable_encoding`, upstream aria2
+  #1389 / PR#2268): a data-plane response (both transports) whose
+  `Content-Encoding` header is still present was not decoded —
+  tower-http strips the header only after decoding, and it decodes
+  only a first value byte-exactly `gzip`. Any other head (deflate, br,
+  zstd, stacked codings, case/whitespace variants of gzip) fails the
+  fetch naming the encoding instead of writing the compressed bytes as
+  the file. `identity` is a legitimate "no transformation" marker
+  (RFC 9110 §8.4.1) and passes; the probe's row-7 degradation already
+  routes a non-identity encoding to a single connection at planning
+  time, this guard is the download-time backstop for a server that
+  changes its answer after the probe. Known blind spot (documented on
+  the helper): a two-line header whose first value is byte-exactly
+  `gzip` decodes once and removes the whole multi-valued header — a
+  remaining stacked layer is undetectable at the head.
 - Unknown-length stream cap (`MAX_UNBOUNDED_STREAM_BYTES`, 1 TiB):
   identity streams have no amplification and real large files
   declare Content-Length or support Range; encoded amplification

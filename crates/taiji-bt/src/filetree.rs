@@ -107,6 +107,14 @@ pub enum FileTreeError {
     InfoNotADict,
     #[error("v1 file entry has no valid `path`/`length`")]
     V1FileMissingPath,
+    #[error(
+        "v1 `files` list is empty (BEP 3: a multi-file info dict carries at least one file entry)"
+    )]
+    EmptyFilesList,
+    #[error(
+        "v1 offset accumulation overflows u64 at {path:?} (the declared length sum is unrepresentable)"
+    )]
+    LengthSumOverflow { path: PathBuf },
     #[error("`file tree` key missing: not a v2/hybrid torrent")]
     NoFileTree,
     #[error("`file tree` is not a dict")]
@@ -1511,6 +1519,17 @@ pub fn parse_v1_files(meta: &Value) -> Result<TorrentFiles, FileTreeError> {
     let mut files = Vec::new();
     match info.get(b"files") {
         Some(Value::List(list)) => {
+            // BEP 3: a multi-file info dict carries at least one file
+            // entry — an empty list loops zero times and would admit a
+            // zero-file, zero-piece task that is complete at once (with
+            // `pieces` as an empty byte string the piece-count admission
+            // passes with 0 == 0). Upstream crashes on this input
+            // (`bittorrent_helper.cc` `extractFileEntries` sets
+            // multi-file mode from the mere presence of the key); we
+            // reject.
+            if list.is_empty() {
+                return Err(FileTreeError::EmptyFilesList);
+            }
             let mut offset = 0u64;
             // Uniqueness ledger for non-pad sanitized full paths (pad
             // exemption rationale in the function docs).
@@ -1558,14 +1577,20 @@ pub fn parse_v1_files(meta: &Value) -> Result<TorrentFiles, FileTreeError> {
                 }
                 files.push(FileEntry {
                     v1_offset: Some(offset),
-                    path: built,
+                    path: built.clone(),
                     length,
                     attr,
                     pieces_root: None,
                     piece_layer: None,
                     layer_missing: false,
                 });
-                offset += length;
+                // The offset accumulation never wraps: a wrapped offset
+                // would misalign every later v1 range (the same
+                // unrepresentable-length-sum rejection as the store's
+                // `LengthSumOverflow`, crates/taiji-store/src/layout.rs).
+                offset = offset
+                    .checked_add(length)
+                    .ok_or(FileTreeError::LengthSumOverflow { path: built })?;
             }
         }
         Some(_) => return Err(FileTreeError::V1FileMissingPath),
@@ -1916,6 +1941,68 @@ mod v1_tests {
                 "hybrid piece length {bad_len} must still be rejected (BEP52 face constraint unchanged)"
             );
         }
+    }
+
+    /// An empty `files` list is a rejected structure (BEP 3: a multi-file
+    /// info dict carries at least one file entry; aria2 issue #2379 —
+    /// upstream crashes on this input because `bittorrent_helper.cc`
+    /// `extractFileEntries` sets multi-file mode from the mere presence
+    /// of the key). The old face looped zero times and admitted a
+    /// zero-file, zero-piece task that was complete at once.
+    #[test]
+    fn v1_empty_files_list_rejected() {
+        // Bare multi-file info dict with an empty list (mirrors the
+        // reproduced input, `pieces` present as an empty byte string so
+        // the piece-count admission also passed with 0 == 0).
+        let top = v1_files_top(vec![]);
+        assert!(
+            matches!(parse_v1_files(&top), Err(FileTreeError::EmptyFilesList)),
+            "an empty `files` list must be rejected at parse"
+        );
+
+        // Hybrid face: `file tree` present + empty `files` — parse_v1_files
+        // is the hybrid's v1 view, the same reject (the v2 view's own
+        // empty-directory form is rejected at admission, engine side).
+        let d = |pairs: Vec<(&str, bencode::Value)>| {
+            let mut v: Vec<(Vec<u8>, bencode::Value)> = pairs
+                .into_iter()
+                .map(|(k, x)| (k.as_bytes().to_vec(), x))
+                .collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            bencode::Value::Dict(v)
+        };
+        let info = d(vec![
+            ("files", bencode::Value::List(vec![])),
+            ("file tree", d(vec![])),
+            ("piece length", bencode::Value::Int(16384)),
+        ]);
+        let top = d(vec![("info", info)]);
+        assert!(
+            matches!(parse_v1_files(&top), Err(FileTreeError::EmptyFilesList)),
+            "a hybrid with an empty `files` list must be rejected at parse"
+        );
+    }
+
+    /// The v1 offset accumulation never wraps: three entries of
+    /// `length = i64::MAX` overflow u64 (`i64::MAX * 3 > u64::MAX`).
+    /// Pre-fix `offset += length` panicked in a debug build and wrapped
+    /// in release — a wrapped offset would misalign every later v1
+    /// range. Same rejection shape as the store's `LengthSumOverflow`
+    /// (crates/taiji-store/src/layout.rs).
+    #[test]
+    fn v1_offset_sum_overflow_rejected() {
+        let top = v1_files_top(vec![
+            v1_entry(&["a.bin"], i64::MAX, None),
+            v1_entry(&["b.bin"], i64::MAX, None),
+            v1_entry(&["c.bin"], i64::MAX, None),
+        ]);
+        assert!(
+            matches!(
+                parse_v1_files(&top),
+                Err(FileTreeError::LengthSumOverflow { .. })
+            ),
+            "a wrapped v1 offset sum must be a typed reject, not a panic/wrap"
+        );
     }
 }
 

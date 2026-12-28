@@ -1412,10 +1412,7 @@ async fn a_dead_first_address_falls_through_to_the_next() {
                 .ok_or_else(|| "empty stub list".to_string());
             Box::pin(std::future::ready(first))
         }
-        fn resolve_list_classified(
-            &self,
-            _host: String,
-        ) -> taiji_io::dns::ClassifiedListFuture {
+        fn resolve_list_classified(&self, _host: String) -> taiji_io::dns::ClassifiedListFuture {
             let list = self.0.clone();
             Box::pin(std::future::ready(Ok(list)))
         }

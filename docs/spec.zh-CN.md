@@ -262,7 +262,10 @@ tracker 的凭据受理面。私有种子把 announce 门控为单在途请求�
   传输回退一次）。
 - **MSE**：DH-768 密钥交换、ARC4 方向密钥、带 plain 回退的 crypto
   provide/require 选择；`--bt-require-crypto` 拒绝遗留入站，
-  `--bt-min-crypto-level` 选择 ARC4 档位。
+  `--bt-min-crypto-level` 选择 ARC4 档位。每条 peer 连接按同一出站形态协商:
+  默认 plain 策略直拨遗留握手,arc4 先拨 MSE(新连接上的 plain 回退),
+  require 只拨 MSE。magnet 元数据阶段在其 peer 连接上协商同一策略,
+  其 announce 携带同一加密参数(`requirecrypto=1` / `supportcrypto=1`)。
 
 ### 3.9 做种与完成
 
@@ -408,7 +411,9 @@ force-save 区分）。
 下载槽阻塞。暂停和启动恢复保护优先于两类队列；元数据意图跨重启持久化，
 普通 magnet 自动升级任务仍使用文件下载队列。
 
-Fetching 共用会话级 DHT 与 TCP/µTP 监听器。每个种群共享元数据组装，逐 peer
+Fetching 共用会话级 DHT 与 TCP/µTP 监听器。元数据阶段的 peer 连接按会话
+加密策略协商 MSE,与文件下载引擎完全一致(`--bt-require-crypto` /
+`--bt-min-crypto-level`):明文连接永不可用于要求加密的 face。每个种群共享元数据组装，逐 peer
 流水线请求 4–8 个块，限制重复请求数量，重派拒绝或停滞的块，并在接受元数据
 前校验 infohash。PEX 传输标记触发提前 `ut_holepunch`，宿主 NAT 映射绑定当前
 监听实例。magnet 明确提供的源与 peer 获取并行竞速；有界的已验证缓存只复用

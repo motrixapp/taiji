@@ -956,6 +956,32 @@ btmh, this engine's BEP52-aligned extension). The serving face: a
 connection already holding the metadata answers inbound requests with
 data/reject (`UTMetadataRequestExtensionMessage.cc`).
 
+### Peer-crypto face (MSE in the metadata phase)
+
+The metadata phase negotiates MSE on its peer connections with the same
+session policy as the upgraded engine (`--bt-require-crypto` /
+`--bt-min-crypto-level`, injected into `MetadataPhaseConfig.crypto` at
+the same point as the engine's activation injection). Outbound follows
+the engine's shape mapping (transit.rs `outbound_crypto_shape`, mirrored
+in magnet/network.rs): the default plain policy dials legacy directly
+(zero change for default users), arc4 dials MSE first and falls back to
+legacy on a fresh connection, require dials MSE only. aria2 runs every
+peer connection, metadata included, through
+`PeerInitiateConnectionCommand` -> `InitiatorMSEHandshakeCommand`, and
+the failed negotiation's bytes are not reusable (the fallback dials
+fresh). Inbound, the shared metadata listener sniffs with require-crypto
+held off so a legacy handshake still reveals its infohash, then the
+matched face's policy rejects any plaintext result - a plaintext
+connection is never usable for a face that requires crypto (the
+`ReceiverMSEHandshakeCommand.cc` legacy arm rejects under the same
+option; the reveal-first timing is the declared shared-listener
+divergence, deviations ledger `bt-metadata-require-inbound-reveal`).
+Each face answers the BT handshake with its own peer id (the Candidates
+rows carry infohash -> (reserved, own_id, policy); the bt seam is
+`mse::accept_any_per_peer`). The announce carries the same crypto
+parameter as the engine (`requirecrypto=1` under require, otherwise
+`supportcrypto=1`, `DefaultBtAnnounce.cc`).
+
 ### Intentional divergences from the reference (all declared; no interop
 impact)
 

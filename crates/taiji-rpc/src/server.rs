@@ -940,8 +940,10 @@ fn duplicate_host(headers: &HeaderMap) -> bool {
 /// pseudo headers never reach the header map), and an HTTP/1
 /// absolute-form request-target is likewise parsed into the URI
 /// authority (RFC 9112 §3.2.2: an origin server uses the request
-/// target's host information). `None` = neither form: the in-process
-/// face.
+/// target's host information). `None` = neither form: served. That is the
+/// in-process callers, and also a wire request without a `Host` header —
+/// hyper does not refuse one (RFC 9112 §3.2 is not enforced); a browser
+/// always sends a form, so the rebinding face stays closed.
 fn checked_authority<'a>(uri: &'a Uri, headers: &'a HeaderMap) -> Option<&'a str> {
     uri.authority()
         .map(|a| a.as_str())
@@ -1051,7 +1053,7 @@ fn host_gate(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Option<Respons
         return None;
     }
     let Some(checked) = uri_authority.or(host_header) else {
-        return None; // Neither form: the in-process face.
+        return None; // Neither form is served: in-process callers, a wire request without Host.
     };
     if host_header_names_loopback(checked) {
         return None;
@@ -2376,11 +2378,11 @@ mod tests {
             host_gate(&st, &loopback, &agree).is_none(),
             "an agreeing loopback authority + Host is served"
         );
-        // Neither form: the in-process face stays allowed.
+        // Neither form is served (see `checked_authority`).
         let path_only: Uri = "/jsonrpc".parse().unwrap_or_else(|e| panic!("uri: {e}"));
         assert!(
             host_gate(&st, &path_only, &no_headers).is_none(),
-            "no authority and no Host header = the in-process face, allowed"
+            "no authority and no Host header is served"
         );
     }
 
@@ -2390,9 +2392,11 @@ mod tests {
     /// binds loopback — the Host header must name the loopback listener
     /// (`localhost` ASCII case-insensitive, a 127.0.0.0/8 literal, or
     /// the ::1 literal, each with an optional port); any other Host is
-    /// refused with 403 on POST, the WS upgrade and /metrics. A missing
-    /// Host (in-process requests; hyper itself rejects HTTP/1.1 without
-    /// Host) is allowed. Authenticated deployments are untouched.
+    /// refused with 403 on POST, the WS upgrade and /metrics. A request
+    /// with no authority form is served: the in-process requests, and a
+    /// wire request without `Host` (hyper does not enforce RFC 9112 §3.2;
+    /// a browser always sends one form). Authenticated deployments are
+    /// untouched.
     #[tokio::test]
     async fn anonymous_host_gate_refuses_foreign_host_and_serves_loopback() {
         let (session, actor_join) = taiji_core::session::SessionActor::spawn();
@@ -2489,7 +2493,8 @@ mod tests {
             assert!(body_out.contains("taiji/"), "{host}: {body_out}");
         }
 
-        // A missing Host header is allowed (in-process/test requests).
+        // No authority form at all is served (hyper does not refuse a
+        // wire request without Host).
         let no_host = format!(
             "POST /jsonrpc HTTP/1.1\r\nContent-Type: text/plain\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",

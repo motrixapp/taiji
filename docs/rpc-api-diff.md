@@ -1364,8 +1364,10 @@ surface; the difference direction = taiji security enhancements). Anchors:
   face: duplicate `Host` headers (RFC 7230 §5.4 — hyper does not enforce
   it, and a gate must not be adjudicable by header order) and an authority
   named twice in disagreeing forms. A request with neither authority form
-  (in-process requests) is allowed; authenticated deployments are untouched
-  by the loopback arm. Direction: taiji security enhancement closing the
+  is served: the in-process callers, and a wire request without a `Host`
+  header (hyper does not enforce RFC 9112 §3.2; a browser always sends one
+  form, so the rebinding face stays closed). Authenticated deployments are
+  untouched by the loopback arm. Direction: taiji security enhancement closing the
   DNS-rebinding read face (a page whose own hostname resolves to 127.0.0.1
   reads `tellStatus`/`getOption`/`/metrics` same-origin from the browser's
   point of view; aria2 has no Host check). Anchor: `taiji-rpc::server`

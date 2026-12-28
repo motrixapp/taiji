@@ -32,7 +32,8 @@ Basic（`--rpc-secret` / `--rpc-user` + `--rpc-passwd`）；未设凭据时只�
   与 `--rpc-passwd`；此后任意 authority 均受理）。此门关闭 DNS rebinding
   读面（自身域名解析到 `127.0.0.1` 的页面，在浏览器看来是同源的，可读取
   `tellStatus`/`getOption`/`/metrics`）。已配置凭据的部署不受影响；两种
-  authority 形态皆无（进程内请求）放行。
+  authority 形态皆无的请求放行 —— 进程内调用，以及不带 `Host` 头的线上请求
+  （hyper 不强制 RFC 9112 §3.2）；浏览器必带其一，故 rebinding 读面保持关闭。
 
 ## API 命名面（任一时刻只有一面）
 

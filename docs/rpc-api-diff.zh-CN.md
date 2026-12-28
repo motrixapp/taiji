@@ -1063,8 +1063,10 @@ aria2 无对应守卫面；差异方向 = taiji 安全增强）。锚点：
   设置凭据：`--rpc-secret` 或 Basic `--rpc-user` + `--rpc-passwd`）。
   传输完整性拒绝作用于所有面：重复 `Host` 头（RFC 7230 §5.4 —— hyper 不
   强制，门不得按头的先后顺序裁决）与两种形式各指一处、互不一致的
-  authority。两种 authority 形态皆无（进程内请求）放行；已配置凭据的部
-  署不受回环臂影响。方向：taiji 安全增强，关闭 DNS rebinding 读面（自身
+  authority。两种 authority 形态皆无的请求放行 —— 进程内调用，以及不带
+  `Host` 头的线上请求（hyper 不强制 RFC 9112 §3.2；浏览器必带其一，故
+  rebinding 读面保持关闭）；已配置凭据的部署不受回环臂影响。方向：taiji
+  安全增强，关闭 DNS rebinding 读面（自身
   域名解析到 127.0.0.1 的页面，在浏览器看来是同源的，可读取
   `tellStatus`/`getOption`/`/metrics`；aria2 无任何 Host 检查）。锚：
   `taiji-rpc::server`（`origin_gate`/`host_gate`/`checked_authority`/

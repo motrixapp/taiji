@@ -37,8 +37,10 @@ Transport guards applied to `POST /jsonrpc`, the WebSocket upgrade, and
   closes the DNS-rebinding read face (a page whose own hostname resolves
   to `127.0.0.1` reads `tellStatus`/`getOption`/`/metrics` same-origin
   from the browser's point of view). Authenticated deployments are
-  untouched; a request with neither authority form (in-process requests)
-  is allowed.
+  untouched. A request that names no authority in either form is served:
+  the in-process callers, and a wire request without a `Host` header (hyper
+  does not enforce RFC 9112 §3.2). A browser always sends one form, so the
+  rebinding face stays closed.
 
 ## API Naming Surface (one surface at any given moment)
 

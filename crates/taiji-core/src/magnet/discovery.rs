@@ -16,6 +16,9 @@ pub struct DiscoveryConfig {
     pub dht_entry_points: Vec<SocketAddr>,
     pub dht_entry_point_override: Option<String>,
     pub dht_entry_point_v6_override: Option<String>,
+    /// Metadata-phase peer-crypto policy (see
+    /// [`super::MetadataPhaseConfig::crypto`]).
+    pub crypto: taiji_bt::mse::CryptoPolicy,
 }
 
 impl From<&super::MagnetTaskConfig> for DiscoveryConfig {
@@ -30,6 +33,7 @@ impl From<&super::MagnetTaskConfig> for DiscoveryConfig {
             dht_entry_points: task.dht_entry_points.clone(),
             dht_entry_point_override: task.dht_entry_point_override.clone(),
             dht_entry_point_v6_override: task.dht_entry_point_v6_override.clone(),
+            crypto: task.phase.crypto,
         }
     }
 }

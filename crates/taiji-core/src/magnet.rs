@@ -146,6 +146,13 @@ pub struct MetadataPhaseConfig {
     /// Budget for asynchronous DHT initialization. Tracker, direct-peer and
     /// LSD discovery continue while bootstrap DNS and receipts are pending.
     pub dht_bootstrap_budget: Duration,
+    /// Peer-crypto policy of the metadata phase (`--bt-require-crypto` /
+    /// `--bt-min-crypto-level`, the same session globals the upgraded
+    /// engine gets at activation — the session actor injects both at the
+    /// same point). Default = optional/plain: outbound dials legacy
+    /// directly and inbound accepts both faces — the pre-MSE behavior,
+    /// zero change.
+    pub crypto: taiji_bt::mse::CryptoPolicy,
 }
 
 impl Default for MetadataPhaseConfig {
@@ -157,6 +164,7 @@ impl Default for MetadataPhaseConfig {
             discovery_round: Duration::from_secs(15),
             metadata_deadline: None,
             dht_bootstrap_budget: Duration::from_secs(10),
+            crypto: taiji_bt::mse::CryptoPolicy::optional(),
         }
     }
 }
@@ -1142,6 +1150,7 @@ async fn discover_and_fetch(
                 .collect(),
             cfg.nat.clone(),
             md_token,
+            cfg.phase.crypto,
         )
         .await?
     };
@@ -1229,9 +1238,14 @@ async fn discover_and_fetch(
                     local_ipv6: None,
                     ..TrackerOptions::default()
                 },
-                // The pre-MSE-negotiation rule (same as the engine): the
-                // announce carries no requirecrypto.
-                require_crypto: false,
+                // Announce crypto parameter (DefaultBtAnnounce.cc:197):
+                // require -> requirecrypto=1, otherwise supportcrypto=1 —
+                // the same session policy the upgraded engine announces
+                // with (its TrackerActorConfig wiring in run/assemble.rs
+                // carries crypto.require_crypto); only the
+                // --bt-tracker-interval scope note about the metadata
+                // announce stays different.
+                require_crypto: cfg.phase.crypto.require_crypto,
                 // The BEP27 single-flight gate does not apply to the
                 // metadata phase: the private bit lives inside the info
                 // dict and is unknowable before the metadata is fetched
@@ -2530,7 +2544,6 @@ mod tests {
         btih: [u8; 20],
         responsive: bool,
     ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
-        use taiji_bt::ut_metadata::{ServeOutcome, UtMetadata, serve_request as ut_serve};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2566,86 +2579,156 @@ mod tests {
                         return;
                     }
                     // ext handshake (advertise ut_metadata=2 +
-                    // metadata_size).
-                    let ext = ExtHandshake {
-                        m_ut_metadata: Some(2),
-                        metadata_size: Some(metadata.len() as u32),
-                        ..ExtHandshake::default()
-                    };
-                    let payload = ext.encode().unwrap_or_else(|e| panic!("{e}"));
-                    let mut frame = Vec::with_capacity(5 + payload.len());
-                    frame.extend_from_slice(
-                        ((1 + 1 + payload.len()) as u32).to_be_bytes().as_slice(),
-                    );
-                    frame.push(20u8);
-                    frame.push(0u8);
-                    frame.extend_from_slice(&payload);
-                    if sock.write_all(&frame).await.is_err() {
-                        return;
-                    }
-                    loop {
-                        let mut len_buf = [0u8; 4];
-                        if sock.read_exact(&mut len_buf).await.is_err() {
-                            return;
-                        }
-                        let len = u32::from_be_bytes(len_buf) as usize;
-                        if len == 0 {
-                            continue; // keep-alive
-                        }
-                        let mut body = vec![0u8; len];
-                        if sock.read_exact(&mut body).await.is_err() {
-                            return;
-                        }
-                        // interested -> unchoke (the same as the other
-                        // seeders; the fetch face does not send).
-                        if body[0] == 2 {
-                            let _ = sock.write_all(&[0, 0, 0, 1, 1]).await;
-                            continue;
-                        }
-                        // Extended: ext_id 0 = the peer's handshake
-                        // (ignored); 2 = a ut_metadata request.
-                        if body[0] != 20 || body.len() < 2 || body[1] != 2 {
-                            continue;
-                        }
-                        if !responsive {
-                            continue;
-                        }
-                        let Ok(UtMetadata::Request { index }) = UtMetadata::decode(&body[2..])
-                        else {
-                            continue;
-                        };
-                        let reply = match ut_serve(&metadata, index) {
-                            Ok(ServeOutcome::Data {
-                                index,
-                                total_size,
-                                data,
-                            }) => UtMetadata::Data {
-                                index,
-                                total_size,
-                                data,
-                            },
-                            Ok(ServeOutcome::Reject { index }) => UtMetadata::Reject { index },
-                            Err(_) => return, // out of range -> drop the connection
-                        };
-                        let payload = reply.encode().unwrap_or_else(|e| panic!("{e}"));
-                        let mut frame = Vec::with_capacity(5 + payload.len());
-                        frame.extend_from_slice(
-                            ((1 + 1 + payload.len()) as u32).to_be_bytes().as_slice(),
-                        );
-                        frame.push(20u8);
-                        frame.push(2u8);
-                        frame.extend_from_slice(&payload);
-                        if sock.write_all(&frame).await.is_err() {
-                            return;
-                        }
-                    }
+                    // metadata_size), then the serve loop.
+                    serve_metadata_stream(sock, metadata, responsive).await;
                 });
             }
         });
         (addr, hits)
     }
 
+    /// The post-handshake serving face shared by the plaintext and
+    /// MSE-only synthetic peers: advertise ut_metadata=2 + metadata_size,
+    /// unchoke on interest, answer ut_metadata requests over the
+    /// transparent stream.
+    async fn serve_metadata_stream<S>(mut sock: S, metadata: Arc<Vec<u8>>, responsive: bool)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use taiji_bt::ut_metadata::{ServeOutcome, UtMetadata, serve_request as ut_serve};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ext = ExtHandshake {
+            m_ut_metadata: Some(2),
+            metadata_size: Some(metadata.len() as u32),
+            ..ExtHandshake::default()
+        };
+        let payload = ext.encode().unwrap_or_else(|e| panic!("{e}"));
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.extend_from_slice(((1 + 1 + payload.len()) as u32).to_be_bytes().as_slice());
+        frame.push(20u8);
+        frame.push(0u8);
+        frame.extend_from_slice(&payload);
+        if sock.write_all(&frame).await.is_err() {
+            return;
+        }
+        loop {
+            let mut len_buf = [0u8; 4];
+            if sock.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 {
+                continue; // keep-alive
+            }
+            let mut body = vec![0u8; len];
+            if sock.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            // interested -> unchoke (the same as the other
+            // seeders; the fetch face does not send).
+            if body[0] == 2 {
+                let _ = sock.write_all(&[0, 0, 0, 1, 1]).await;
+                continue;
+            }
+            // Extended: ext_id 0 = the peer's handshake
+            // (ignored); 2 = a ut_metadata request.
+            if body[0] != 20 || body.len() < 2 || body[1] != 2 {
+                continue;
+            }
+            if !responsive {
+                continue;
+            }
+            let Ok(UtMetadata::Request { index }) = UtMetadata::decode(&body[2..]) else {
+                continue;
+            };
+            let reply = match ut_serve(&metadata, index) {
+                Ok(ServeOutcome::Data {
+                    index,
+                    total_size,
+                    data,
+                }) => UtMetadata::Data {
+                    index,
+                    total_size,
+                    data,
+                },
+                Ok(ServeOutcome::Reject { index }) => UtMetadata::Reject { index },
+                Err(_) => return, // out of range -> drop the connection
+            };
+            let payload = reply.encode().unwrap_or_else(|e| panic!("{e}"));
+            let mut frame = Vec::with_capacity(5 + payload.len());
+            frame.extend_from_slice(((1 + 1 + payload.len()) as u32).to_be_bytes().as_slice());
+            frame.push(20u8);
+            frame.push(2u8);
+            frame.extend_from_slice(&payload);
+            if sock.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// An MSE-only synthetic peer (the mainstream encrypted-client
+    /// stance): its acceptor runs `bt-require-crypto`, so a legacy
+    /// handshake is refused and dropped, and ut_metadata is served over
+    /// the negotiated encrypted stream.
+    async fn spawn_mse_metadata_peer(
+        metadata: Arc<Vec<u8>>,
+        btih: [u8; 20],
+    ) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let metadata = Arc::clone(&metadata);
+                tokio::spawn(async move {
+                    // A legacy dial lands LegacyRejected -> drop; an MSE
+                    // dial completes the BT handshake inside the encrypted
+                    // stream.
+                    let Ok(accepted) = taiji_bt::mse::accept_any_per_peer(
+                        sock,
+                        &[(
+                            btih,
+                            Reserved::aria2_default(),
+                            *b"-TJ0001-MSESEEDER001",
+                            // The face policy mirrors the acceptor stance:
+                            // a legacy dial is rejected before the reply.
+                            taiji_bt::mse::CryptoPolicy {
+                                require_crypto: true,
+                                min_level: taiji_bt::mse::CryptoLevel::Plain,
+                            },
+                        )],
+                        taiji_bt::mse::CryptoPolicy {
+                            require_crypto: true,
+                            min_level: taiji_bt::mse::CryptoLevel::Plain,
+                        },
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    serve_metadata_stream(accepted.stream, metadata, true).await;
+                });
+            }
+        });
+        addr
+    }
+
     async fn metadata_tracker(peers: Vec<std::net::SocketAddr>) -> String {
+        let (url, _) = metadata_tracker_recording(peers).await;
+        url
+    }
+
+    /// The same fixture, recording the request path (the full announce
+    /// query string) of every request it serves — the announce-parameter
+    /// assertion face.
+    async fn metadata_tracker_recording(
+        peers: Vec<std::net::SocketAddr>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2664,9 +2747,13 @@ mod tests {
         let mut body = format!("d8:intervali3600e5:peers{}:", compact.len()).into_bytes();
         body.extend(compact);
         body.push(b'e');
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let body = body.clone();
+                let recorded = Arc::clone(&recorded);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0; 1024];
@@ -2688,6 +2775,7 @@ mod tests {
                         .nth(1)
                         .unwrap_or("")
                         .to_string();
+                    crate::lock(&recorded).push(path.clone());
                     let incomplete = path.split_once('?').is_some_and(|(_, query)| {
                         query.split('&').any(|pair| {
                             pair.split_once('=').is_some_and(|(key, value)| {
@@ -2709,7 +2797,7 @@ mod tests {
                 });
             }
         });
-        format!("http://{address}/announce")
+        (format!("http://{address}/announce"), requests)
     }
 
     pub(super) fn metadata_fixture_config(btih: [u8; 20], directory: PathBuf) -> MagnetTaskConfig {
@@ -2867,6 +2955,7 @@ mod tests {
         xpe: Option<std::net::SocketAddr>,
         listen_port: u16,
         deadline: Duration,
+        crypto: taiji_bt::mse::CryptoPolicy,
     ) -> MagnetEnd {
         let mut uri = format!(
             "magnet:?xt=urn:btih:{}&tr=http://127.0.0.1:1/ann",
@@ -2895,6 +2984,7 @@ mod tests {
                 listen_port,
                 discovery_round: Duration::from_millis(100),
                 metadata_deadline: Some(deadline),
+                crypto,
                 ..MetadataPhaseConfig::default()
             },
             dht: None,
@@ -2934,7 +3024,14 @@ mod tests {
     async fn xpe_direct_peer_fetches_metadata() {
         let (_torrent, btih, info) = web_mirror_torrent();
         let (addr, hits) = spawn_xpe_metadata_seeder(Arc::new(info.to_vec()), btih).await;
-        let end = run_with_xpe(btih, Some(addr), 0, Duration::from_secs(15)).await;
+        let end = run_with_xpe(
+            btih,
+            Some(addr),
+            0,
+            Duration::from_secs(15),
+            taiji_bt::mse::CryptoPolicy::optional(),
+        )
+        .await;
         let MagnetEnd::MetadataFetched { metadata, .. } = end else {
             panic!("expected MetadataFetched via x.pe direct peer, got {end:?}")
         };
@@ -2950,6 +3047,130 @@ mod tests {
         );
     }
 
+    /// A metadata peer that only speaks MSE (its acceptor runs
+    /// bt-require-crypto and refuses the legacy handshake — the
+    /// mainstream encrypted-client stance) supplies the metadata once
+    /// the policy requires or prefers crypto: the outbound arm dials MSE
+    /// (require = MSE only; arc4-prefer = MSE-first, successful on the
+    /// first arm) and the BEP9 ut_metadata exchange rides the encrypted
+    /// stream. Upstream anchor: aria2 runs every peer connection,
+    /// metadata included, through `PeerInitiateConnectionCommand` ->
+    /// `InitiatorMSEHandshakeCommand`.
+    #[tokio::test]
+    async fn mse_only_peer_supplies_metadata_when_the_policy_wants_crypto() {
+        let (_torrent, btih, info) = web_mirror_torrent();
+        let peer = spawn_mse_metadata_peer(Arc::new(info.to_vec()), btih).await;
+        let policies = [
+            // --bt-require-crypto=true: MSE only, no plaintext dial.
+            taiji_bt::mse::CryptoPolicy {
+                require_crypto: true,
+                min_level: taiji_bt::mse::CryptoLevel::Plain,
+            },
+            // --bt-min-crypto-level=arc4: MSE-first, negotiation lands
+            // ARC4 on the first arm (no legacy fallback consumed).
+            taiji_bt::mse::CryptoPolicy {
+                require_crypto: false,
+                min_level: taiji_bt::mse::CryptoLevel::Arc4,
+            },
+        ];
+        for crypto in policies {
+            let end = run_with_xpe(btih, Some(peer), 0, Duration::from_secs(15), crypto).await;
+            let MagnetEnd::MetadataFetched { metadata, .. } = end else {
+                panic!("expected MetadataFetched via MSE under {crypto:?}, got {end:?}")
+            };
+            assert_eq!(
+                metadata.as_ref(),
+                info.as_slice(),
+                "info section byte-identical (ut_metadata via the encrypted face, {crypto:?})"
+            );
+        }
+    }
+
+    /// Under require-crypto the plaintext path is never usable: the
+    /// outbound arm is MSE-only (no silent legacy fallback), the
+    /// plaintext synthetic peer cannot complete the connection, and the
+    /// phase fails honestly at the deadline (the upstream
+    /// require-crypto magnet case, aria2 issue #2046).
+    #[tokio::test]
+    async fn require_crypto_never_fetches_metadata_from_a_plaintext_peer() {
+        let (_torrent, btih, info) = web_mirror_torrent();
+        let (peer, hits) = spawn_xpe_metadata_seeder(Arc::new(info.to_vec()), btih).await;
+        let end = run_with_xpe(
+            btih,
+            Some(peer),
+            0,
+            Duration::from_secs(2),
+            taiji_bt::mse::CryptoPolicy {
+                require_crypto: true,
+                min_level: taiji_bt::mse::CryptoLevel::Plain,
+            },
+        )
+        .await;
+        let MagnetEnd::Failed(reason) = &end else {
+            panic!("plaintext metadata under require-crypto must fail, got {end:?}")
+        };
+        assert!(reason.contains("deadline"), "{reason}");
+        assert!(
+            hits.load(Ordering::Relaxed) >= 1,
+            "the MSE dial reached the peer; only the encrypted face was offered"
+        );
+    }
+
+    /// The metadata-phase announce carries the session crypto parameter:
+    /// requirecrypto=1 under bt-require-crypto, supportcrypto=1 otherwise
+    /// (DefaultBtAnnounce.cc:197; the upgraded engine announces with the
+    /// same policy through its TrackerActorConfig wiring in
+    /// run/assemble.rs).
+    #[tokio::test]
+    async fn metadata_announce_carries_the_session_crypto_parameter() {
+        let (_torrent, btih, _info) = web_mirror_torrent();
+        for (crypto, want) in [
+            (taiji_bt::mse::CryptoPolicy::optional(), "supportcrypto=1"),
+            (
+                taiji_bt::mse::CryptoPolicy {
+                    require_crypto: true,
+                    min_level: taiji_bt::mse::CryptoLevel::Plain,
+                },
+                "requirecrypto=1",
+            ),
+        ] {
+            let (tracker, requests) = metadata_tracker_recording(vec![]).await;
+            let directory =
+                std::env::temp_dir().join(format!("taiji-announce-{}", rand::random::<u64>()));
+            let root = CancellationToken::new();
+            let mut cfg = metadata_fixture_config(btih, directory.clone());
+            cfg.phase.crypto = crypto;
+            // The recording tracker is the magnet's only discovery source;
+            // the phase self-drives its first announce on start.
+            cfg.magnet_uri = format!("magnet:?xt=urn:btih:{}&tr={tracker}", hex_lower(&btih));
+            let handle = tokio::spawn({
+                let root = root.clone();
+                async move { MagnetEngine::spawn(cfg, &root).await }
+            });
+            let mut carried = false;
+            for _ in 0..50 {
+                if crate::lock(&requests)
+                    .iter()
+                    .any(|path| path.contains(want))
+                {
+                    carried = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                carried,
+                "{crypto:?}: the announce query must carry {want}; recorded {:?}",
+                crate::lock(&requests)
+            );
+            root.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            // The phase was cancelled before any metadata could be saved;
+            // the directory may never have been created.
+            let _ = std::fs::remove_dir_all(directory);
+        }
+    }
+
     /// The self-connect guard uses the actual bound listener, including
     /// an ephemeral port. A different loopback listener remains a valid peer.
     #[tokio::test]
@@ -2957,9 +3178,10 @@ mod tests {
         let (_torrent, btih, _info) = web_mirror_torrent();
         let token = CancellationToken::new();
         let cfg = metadata_fixture_config(btih, PathBuf::from("/tmp/taiji-self-test"));
-        let network = network::Network::bind(0, cfg.peer_id, vec![], None, &token)
-            .await
-            .unwrap_or_else(|error| panic!("{error}"));
+        let network =
+            network::Network::bind(0, cfg.peer_id, vec![], None, &token, cfg.phase.crypto)
+                .await
+                .unwrap_or_else(|error| panic!("{error}"));
         assert_ne!(network.dialer.port, 0);
         let faces = vec![MetaFace {
             index: 0,
@@ -3068,7 +3290,14 @@ mod tests {
             let xpe: std::net::SocketAddr = format!("{target}:{port}")
                 .parse()
                 .unwrap_or_else(|e| panic!("{e}"));
-            let end = run_with_xpe(btih, Some(xpe), 0, Duration::from_secs(2)).await;
+            let end = run_with_xpe(
+                btih,
+                Some(xpe),
+                0,
+                Duration::from_secs(2),
+                taiji_bt::mse::CryptoPolicy::optional(),
+            )
+            .await;
             let MagnetEnd::Failed(reason) = &end else {
                 panic!("{target}: expected honest failure, got {end:?}")
             };

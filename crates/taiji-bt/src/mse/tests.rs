@@ -9,7 +9,9 @@
 
 use std::time::Duration;
 
-use super::{AcceptError, PeerStream, accept_any, announce_crypto_param, legacy_pstr};
+use super::{
+    AcceptError, PeerStream, accept_any, accept_any_per_peer, announce_crypto_param, legacy_pstr,
+};
 use crate::peer::handshake_exchange;
 use crate::peer_wire::{Handshake, Reserved};
 use taiji_io::mse::{CryptoLevel, CryptoPolicy, Encrypted, Sniff, identify, initiate};
@@ -246,6 +248,116 @@ async fn mse_accept_matches_second_candidate() {
     assert_eq!(1, accepted.matched, "must match the second candidate (v2)");
     assert_eq!(v2, accepted.handshake.info_hash);
     let _ = dialer.await;
+}
+
+/// Per-candidate own peer id (the shared-listener face): the BT
+/// handshake reply carries the peer id of the candidate the peer's
+/// info_hash matched, not a listener-wide id. Non-requiring faces serve a
+/// plaintext caller as usual.
+#[tokio::test]
+async fn accept_per_peer_replies_with_the_matched_candidates_id() {
+    let v1 = [1u8; 20];
+    let v2 = [2u8; 20];
+    let own_1 = *b"-TJ0001-FACEONEFACE1";
+    let own_2 = *b"-TJ0001-FACETWOFACE2";
+    let (a, b) = tokio::io::duplex(1024);
+    let dialer = tokio::spawn(legacy_dial(b, v2));
+    let candidates = vec![
+        (
+            v1,
+            Reserved::aria2_default(),
+            own_1,
+            CryptoPolicy::optional(),
+        ),
+        (v2, Reserved::empty(), own_2, CryptoPolicy::optional()),
+    ];
+    let accepted = accept_any_per_peer(a, &candidates, CryptoPolicy::optional(), TIMEOUT)
+        .await
+        .unwrap_or_else(|e| panic!("accept: {e}"));
+    assert_eq!(1, accepted.matched, "must match the second candidate");
+    assert_eq!(v2, accepted.handshake.info_hash);
+    assert_eq!(
+        *b"-TJ0001-LEGACYDIALER", accepted.handshake.peer_id,
+        "accepted.handshake is the peer's own handshake"
+    );
+    // The dialer's reply carries the matched candidate's own peer id.
+    let reply = dialer.await.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(own_2, reply.peer_id);
+}
+
+/// A face whose policy requires crypto rejects a plaintext handshake
+/// AFTER the decode/match and BEFORE the reply: the legacy dialer gets an
+/// EOF with zero bytes (`ReceiverMSEHandshakeCommand.cc:100` — nothing
+/// the prober can read as a positive infohash confirmation), and the
+/// accept surfaces `LegacyRejected`.
+#[tokio::test]
+async fn accept_per_peer_rejects_a_requiring_face_without_a_reply() {
+    let ih = [7u8; 20];
+    let own = *b"-TJ0001-FACEONEFACE1";
+    let (a, b) = tokio::io::duplex(1024);
+    let dialer = tokio::spawn(async move {
+        let mut s = b;
+        let mine = Handshake {
+            reserved: Reserved::aria2_default(),
+            info_hash: ih,
+            peer_id: [1u8; 20],
+        };
+        let _ = s.write_all(&mine.encode()).await;
+        // The face must close without answering: the 68-byte read fails.
+        let mut buf = [0u8; 68];
+        s.read_exact(&mut buf).await.is_err()
+    });
+    let candidates = vec![(
+        ih,
+        Reserved::aria2_default(),
+        own,
+        CryptoPolicy {
+            require_crypto: true,
+            min_level: CryptoLevel::Plain,
+        },
+    )];
+    let rejected = accept_any_per_peer(a, &candidates, CryptoPolicy::optional(), TIMEOUT).await;
+    match rejected {
+        Err(AcceptError::LegacyRejected) => {}
+        Ok(_) => panic!("a requiring face must reject a plaintext handshake"),
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        dialer.await.unwrap_or_else(|e| panic!("{e}")),
+        "the legacy dialer must receive no reply (EOF, zero bytes)"
+    );
+}
+
+/// A plaintext caller presenting the matched face's own peer id
+/// (self-connect) is dropped before the reply — the default path answers
+/// nothing, byte-identical to the pre-seam accept.
+#[tokio::test]
+async fn accept_per_peer_rejects_a_self_connect_without_a_reply() {
+    let ih = [7u8; 20];
+    let own = *b"-TJ0001-FACEONEFACE1";
+    let (a, b) = tokio::io::duplex(1024);
+    let dialer = tokio::spawn(async move {
+        let mut s = b;
+        let mine = Handshake {
+            reserved: Reserved::aria2_default(),
+            info_hash: ih,
+            peer_id: own,
+        };
+        let _ = s.write_all(&mine.encode()).await;
+        let mut buf = [0u8; 68];
+        s.read_exact(&mut buf).await.is_err()
+    });
+    let candidates = vec![(ih, Reserved::aria2_default(), own, CryptoPolicy::optional())];
+    let rejected = accept_any_per_peer(a, &candidates, CryptoPolicy::optional(), TIMEOUT).await;
+    match rejected {
+        Err(AcceptError::Wire(crate::peer_wire::PeerWireError::SelfConnect)) => {}
+        Ok(_) => panic!("a self-connect must be dropped"),
+        Err(other) => panic!("unexpected error: {other}"),
+    }
+    assert!(
+        dialer.await.unwrap_or_else(|e| panic!("{e}")),
+        "the self-connect dialer must receive no reply (EOF, zero bytes)"
+    );
 }
 
 /// Sniff boundary (the bt-layer vocabulary): the legacy prefix

@@ -956,6 +956,39 @@ btmh, this engine's BEP52-aligned extension). The serving face: a
 connection already holding the metadata answers inbound requests with
 data/reject (`UTMetadataRequestExtensionMessage.cc`).
 
+### Peer-crypto face (MSE in the metadata phase)
+
+The metadata phase negotiates MSE on its peer connections with the same
+session policy as the upgraded engine (`--bt-require-crypto` /
+`--bt-min-crypto-level`, injected into `MetadataPhaseConfig.crypto` at
+the same point as the engine's activation injection). Outbound follows
+the engine's shape mapping (transit.rs `outbound_crypto_shape`, mirrored
+in magnet/network.rs): the default plain policy dials legacy directly
+(zero change for default users), arc4 dials MSE first and falls back to
+legacy on a fresh connection, require dials MSE only. aria2 runs every
+peer connection, metadata included, through
+`PeerInitiateConnectionCommand` -> `InitiatorMSEHandshakeCommand`, and
+the failed negotiation's bytes are not reusable (the fallback dials
+fresh). Inbound, the shared metadata listener sniffs with require-crypto
+held off only so a mixed listener can still serve the non-requiring
+faces; once the caller's handshake is decoded and the candidate matched,
+the matched face's policy rejects a plaintext handshake BEFORE the reply
+is written - a plaintext probe gets zero bytes whether or not the
+infohash matches, byte-identical to the engine's inbound face and the
+`ReceiverMSEHandshakeCommand.cc:100` legacy arm. An MSE caller has
+already proven infohash knowledge (it hashed the infohash into SKEY to
+complete the exchange), so the negotiated-level check - an MSE-plain
+connection is never usable for a face that requires crypto - runs after
+the exchange and reveals nothing. A caller presenting the matched face's
+own peer id (self-connect) is likewise dropped before the reply, the
+same timing as the pre-MSE accept. Each face answers the BT handshake
+with its own peer id (the Candidates rows carry
+infohash -> (reserved, own_id, policy); the bt seam is
+`mse::accept_any_per_peer` with the plaintext entry rejecting pre-reply).
+The announce carries the same crypto parameter as the engine
+(`requirecrypto=1` under require, otherwise `supportcrypto=1`,
+`DefaultBtAnnounce.cc`).
+
 ### Intentional divergences from the reference (all declared; no interop
 impact)
 

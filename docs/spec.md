@@ -289,7 +289,13 @@ torrents gate announces to a single in-flight request (BEP 27).
   configurable TCP/µTP dial policy (prefer-* falls back once per transport).
 - **MSE**: DH-768 key exchange, ARC4 direction keys, crypto provide/require
   selection with plain fallback; `--bt-require-crypto` rejects legacy
-  inbound, `--bt-min-crypto-level` selects the ARC4 tier.
+  inbound, `--bt-min-crypto-level` selects the ARC4 tier. Every peer
+  connection negotiates by the same outbound shape: the default plain
+  policy dials legacy directly, arc4 dials MSE first (plain fallback on a
+  fresh connection), require dials MSE only. The magnet metadata phase
+  negotiates the same policy on its peer connections and its announce
+  carries the same crypto parameter (`requirecrypto=1` /
+  `supportcrypto=1`).
 
 ### 3.9 Seeding and completion
 
@@ -453,7 +459,11 @@ slots cannot block the file-selection workflow. Pause and startup recovery
 holds take precedence over both queues. Metadata intent is persisted across
 restart; normal magnet auto-upgrades still use the payload queue.
 
-Fetching shares session-owned DHT and TCP/µTP listeners. Per-swarm metadata
+Fetching shares session-owned DHT and TCP/µTP listeners. Metadata-phase
+peer connections negotiate MSE under the session crypto policy exactly
+like the payload engine (`--bt-require-crypto` / `--bt-min-crypto-level`):
+a plaintext connection is never usable for a face that requires crypto.
+Per-swarm metadata
 assembly probes with one block per peer and pipelines up to eight after
 progress. An idle supplier with an observed response time can race an overdue
 final block within the existing duplicate-request budget. The original

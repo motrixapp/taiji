@@ -77,6 +77,7 @@ pub(super) fn spawn_dial_with_network(
     let (peers, dialed, total, live) = (peers.clone(), dialed.clone(), total.clone(), live.clone());
     let token = token.child_token();
     let peer_id = cfg.peer_id;
+    let crypto = cfg.phase.crypto;
     let owner = cfg.gid.as_u64();
     let foreground =
         cfg.options.pause_metadata || cfg.options.bt_metadata_only || !cfg.options.follow_torrent;
@@ -138,6 +139,7 @@ pub(super) fn spawn_dial_with_network(
                 &peer_id,
                 face_config.reserved,
                 policy,
+                crypto,
                 punch,
                 punch || relay,
                 &token,
@@ -156,18 +158,29 @@ pub(super) fn spawn_dial_with_network(
                 connect.await
             }
         } else {
+            // Shared-listener-less dial (bare embedded runs): the same
+            // crypto shape as the Dialer path — legacy under the default
+            // policy, MSE (with the fresh-connection legacy fallback)
+            // otherwise.
             let connect = async {
-                let stream = tokio::net::TcpStream::connect(address).await.ok()?;
-                let (stream, hs) = taiji_bt::peer::handshake_exchange(
+                let stream: network::Stream =
+                    Box::new(tokio::net::TcpStream::connect(address).await.ok()?);
+                let (stream, hs) = network::handshake_with_policy(
                     stream,
                     &face_config.info_hash,
                     &peer_id,
                     face_config.reserved,
+                    crypto,
                     HANDSHAKE_TIMEOUT,
+                    || async {
+                        tokio::net::TcpStream::connect(address)
+                            .await
+                            .ok()
+                            .map(|stream| Box::new(stream) as network::Stream)
+                    },
                 )
-                .await
-                .ok()?;
-                Some((Box::new(stream) as network::Stream, hs, Transport::Tcp))
+                .await?;
+                Some((stream, hs, Transport::Tcp))
             };
             tokio::select! { _ = token.cancelled() => None, value = tokio::time::timeout(DIAL_TIMEOUT, connect) => value.ok().flatten() }
         };

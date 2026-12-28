@@ -51,10 +51,14 @@
 #   修正 5 处 refs 悬空路径(taiji/src/… ×4、taiji/tests/… ×1,实际位于
 #   taiji/crates/taiji/… 下,已逐处对行核实引文);known-deviation 组加注 2 条对齐锚
 #   口径。条目数、分组与五字段结构不变。
+#   2026-12-28 扩条(MSE 元数据阶段):新增 1 条 known-deviation
+#   (bt-default-legacy-dial)——元数据阶段 peer 连接接入会话加密策略后,
+#   把既有默认明文拨号形态登记成文;元数据阶段的 require 入站拒绝时机
+#   与引擎入站面及上游一致(识别即断、零字节应答),无需偏差条目。
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# kind: known-deviation(24 条,2026-11-14 起:15 + Phase C 接线新增 9)
+# kind: known-deviation(25 条,2026-12-28 起:24 + MSE 元数据阶段 1)
 #   —— taiji 与 aria2 之间的已声明行为分歧
 #   组内口径注(2026-11-10 复核):其中 2 条(seed-check-sticky-latch、
 #   peer-status-am-choking-live-bool)为对齐锚(alignment pin)——行为与 aria2 一致、
@@ -132,6 +136,14 @@
     aria2 同名选项 bt-sequential-download 被接受但语义是调度策略投影(单一权威源 taiji.setSchedulerPolicy,true/false 投影 sequential/rarest_first,双入口回显一致)——aria2 存为独立选项;投影面差异声明。
   refs: >-
     options.rs:1167-1177("aria2 stores it as an independent option, taiji keeps the policy as the single truth — projection-face diff declared")
+
+- id: bt-default-legacy-dial
+  kind: known-deviation
+  where: "taiji/crates/taiji-engine/src/transit.rs:1682-1690"
+  what: >-
+    出站 BT 拨号的默认明文形态:默认策略(require 关、min=plain)直拨遗留握手,而 aria2 的出站默认是 MSE 优先(PeerInitiateConnectionCommand.h 默认 mseHandshakeEnabled=true)。本地映射比上游保守:默认形态不探测(不给仅遗留 peer 付一次协议探测往返)。require 与 min=arc4 两档与上游同形:require=MSE only、失败不落明文(InitiatorMSEHandshakeCommand.cc);min=arc4=MSE 优先+新连接的明文回退(失败协商的字节不可复用)。该映射覆盖引擎连接与 magnet 元数据阶段的全部 peer 连接(元数据阶段同一策略、同一三分支,2026-12-28 起;此前元数据阶段恒为明文拨号,未单独声明)。
+  refs: >-
+    transit.rs outbound_crypto_shape/handshake_over(三分支映射,决策表测试 outbound_shape_mapping_table);元数据阶段同映射 crates/taiji-core/src/magnet/network.rs outbound_crypto_shape/handshake_with_policy(表测试与双工臂测试同在);docs/design/engine.md "Outbound crypto shape (CryptoShape)";docs/design/core.md magnet.rs "Peer-crypto face";aria2-1.37.0 PeerInitiateConnectionCommand.cc:83、InitiatorMSEHandshakeCommand.cc
 
 - id: proxy-single-slot
   kind: known-deviation

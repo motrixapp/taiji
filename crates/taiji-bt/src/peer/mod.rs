@@ -141,7 +141,10 @@ pub use ext::{
     OUTBOUND_UT_CLOSE_ID, OUTBOUND_UT_HOLEPUNCH_ID, OUTBOUND_UT_METADATA_ID, OUTBOUND_UT_PEX_ID,
 };
 pub use handle::PeerTaskHandle;
-pub use handshake::{handshake_accept, handshake_accept_any, handshake_exchange};
+pub use handshake::{
+    FaceCandidate, handshake_accept, handshake_accept_any, handshake_accept_any_per_peer,
+    handshake_accept_plain_per_peer, handshake_exchange,
+};
 pub use inbound::{HASH_REQUEST_LIMIT, HASH_REQUEST_WINDOW};
 pub use read_pool::ReadPool;
 pub use sources::{HashSource, PieceSource};

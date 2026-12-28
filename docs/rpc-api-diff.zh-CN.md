@@ -1043,6 +1043,24 @@ aria2 无对应守卫面；差异方向 = taiji 安全增强）。锚点：
   生态惯例是隧道方案：wireguard/tailscale/ssh 转发承载机密性与完整
   性），且无租户隔离（下一条）；明文假设 = 凭据可被在途观察者截获，
   须由隧道层吸收。
+- **Origin 门（fail-closed）**：`POST /jsonrpc`、WebSocket 升级与
+  `GET /metrics` 共用一条规则：`Origin` 头与 `Host` 头不同源即 403 拒绝；
+  无 `Origin` 头（非浏览器客户端）放行；`--rpc-allow-origin-all` 放行。
+  本门之前只有 WS 升级有该检查 —— 其他 origin 的页面向回环 daemon 直发
+  简单 POST 的驱动面是敞开的（aria2 #1752 残留；aria2 无任何 Origin
+  检查）。门在 Basic 门之前运行，403 不消耗未授权延迟。
+- **匿名形态 Host 门（fail-closed）**：未配置 `--rpc-secret` 且未配置
+  Basic 凭据时（即只绑回环的形态），`POST /jsonrpc`、WS 升级与
+  `/metrics` 只受理 `Host` 头指向回环监听名的请求 —— `localhost`
+  （ASCII 大小写不敏感）、`127.0.0.0/8` 字面量、`::1` 字面量，均可带可
+  选端口；其余 `Host` 一律 403，拒绝消息给出 Host 值与两条出路（用回环
+  名访问 daemon，或设置 `--rpc-secret`）。缺失 `Host`（进程内请求；
+  hyper 本身拒绝无 Host 的 HTTP/1.1）放行；已配置凭据的部署不受影响。
+  方向：taiji 安全增强，关闭 DNS rebinding 读面（自身域名解析到
+  127.0.0.1 的页面，在浏览器看来是同源的，可读取
+  `tellStatus`/`getOption`/`/metrics`；aria2 无任何 Host 检查）。锚：
+  `taiji-rpc::server`（`origin_gate`/`host_gate`/
+  `host_header_names_loopback`）。
 - **多客户端语义**：单一会话共享一个队列 —— 多客户端以相同凭据连接
   时，看到并操作**同一**任务集/全局选项；无租户隔离，无每客户端队列
   （与 the fork 一致；the fork 同样是全局单会话）。

@@ -1332,6 +1332,28 @@ surface; the difference direction = taiji security enhancements). Anchors:
   forward carry confidentiality and integrity), and there is no tenant isolation
   (next bullet); the plaintext assumption = credentials can be intercepted by
   on-path observers and must be absorbed by the tunnel layer.
+- **Origin gate (fail-closed)**: `POST /jsonrpc`, the WebSocket upgrade, and
+  `GET /metrics` share one rule: an `Origin` header that is not same-origin
+  with `Host` is refused with 403; no `Origin` header (non-browser client)
+  passes; `--rpc-allow-origin-all` passes. Before this gate only the WS
+  upgrade had the check — a page on another origin could drive simple POSTs
+  at the loopback daemon (aria2 issue #1752 residual; aria2 has no Origin
+  check anywhere). The gates precede the Basic gate, so a 403 never consumes
+  the unauthorized delay.
+- **Anonymous-form Host gate (fail-closed)**: when neither `--rpc-secret` nor
+  Basic credentials are configured (the form that binds loopback), `POST
+  /jsonrpc`, the WS upgrade, and `/metrics` answer only to a `Host` header
+  naming the loopback listener — `localhost` (ASCII case-insensitive), a
+  `127.0.0.0/8` literal, or the `::1` literal, each with an optional port;
+  any other `Host` is refused with 403 and a message naming the `Host` value
+  and the two ways forward (reach the daemon by its loopback name, or set
+  `--rpc-secret`). Missing `Host` (in-process requests; hyper rejects
+  HTTP/1.1 without Host) is allowed; authenticated deployments are untouched.
+  Direction: taiji security enhancement closing the DNS-rebinding read face
+  (a page whose own hostname resolves to 127.0.0.1 reads
+  `tellStatus`/`getOption`/`/metrics` same-origin from the browser's point of
+  view; aria2 has no Host check). Anchor: `taiji-rpc::server`
+  (`origin_gate`/`host_gate`/`host_header_names_loopback`).
 - **Multi-client semantics**: a single session shares one queue — when multiple
   clients connect with the same credentials they see and operate on the **same**
   task set / global options; no tenant isolation, no per-client queue (consistent

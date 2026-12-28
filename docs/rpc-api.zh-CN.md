@@ -11,6 +11,25 @@ Basic（`--rpc-secret` / `--rpc-user` + `--rpc-passwd`）；未设凭据时只�
 127.0.0.1 且写操作恒被拒绝。公网暴露请走 VPN 或终结 TLS 的反向代理
 （引擎不内置 TLS）。
 
+## RPC 安全（Origin 与 Host 门）
+
+作用于 `POST /jsonrpc`、WebSocket 升级与 `GET /metrics` 三个面的传输门
+（方向：taiji 安全增强；aria2 无对应面）：
+
+- **Origin 门**：请求携带的 `Origin` 头与 `Host` 头不同源时，三个面均以
+  403 拒绝。无 `Origin` 头 = 非浏览器客户端（curl、aria2 CLI），放行。
+  `--rpc-allow-origin-all` 显式放行任意 Origin（用户显式选择，与 CORS
+  一致）。用于阻止其他 origin 的页面向回环 daemon 直发简单 POST 或升级
+  跨站 WebSocket。
+- **匿名 Host 门**：未配置 `--rpc-secret` 且未配置 Basic 凭据时（即只绑
+  回环的形态），`Host` 头未指向回环监听名的请求以 403 拒绝 —— 受理形态
+  为 `localhost`（ASCII 大小写不敏感）、`127.0.0.0/8` 字面量、`::1` 字面
+  量，均可带可选端口。拒绝消息给出 Host 值与两条出路：用回环名访问
+  daemon，或设置 `--rpc-secret`（此后任意 Host 均受理）。此门关闭 DNS
+  rebinding 读面（自身域名解析到 `127.0.0.1` 的页面，在浏览器看来是同
+  源的，可读取 `tellStatus`/`getOption`/`/metrics`）。已配置凭据的部署
+  不受影响；缺失 `Host` 头（进程内请求）放行。
+
 ## API 命名面（任一时刻只有一面）
 
 方法与事件的规范命名 = `taiji.*`（默认）。开启 `--rpc-aria2-compat`

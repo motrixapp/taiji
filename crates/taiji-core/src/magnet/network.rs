@@ -901,10 +901,10 @@ mod tests {
         }
 
         /// Inbound, loopback listener: the optional face still serves a
-        /// legacy caller; under require-crypto the same legacy dial
-        /// completes the sniff (the infohash reveal) and the reply, but
-        /// the connection never reaches the phase (the shared-listener
-        /// rule, `ReceiverMSEHandshakeCommand.cc` legacy arm).
+        /// legacy caller; under require-crypto the same legacy dial gets
+        /// no reply and the connection never reaches the phase (the
+        /// shared-listener rule, `ReceiverMSEHandshakeCommand.cc` legacy
+        /// arm).
         #[tokio::test]
         async fn legacy_inbound_is_served_when_optional_and_rejected_under_require() {
             // Optional face: served.

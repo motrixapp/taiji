@@ -14,8 +14,8 @@ struct Subscriber {
     faces: Vec<MetaFace>,
     peer_id: [u8; 20],
     /// The task's peer-crypto policy; the shared listener sniffs with
-    /// require off and enforces the matched face's policy after the
-    /// infohash reveal (network::accept_one).
+    /// require off and the matched face's policy rejects a plaintext
+    /// handshake before the reply (network::accept_one).
     crypto: taiji_bt::mse::CryptoPolicy,
     peers: mpsc::Sender<network::Incoming>,
     dht: mpsc::Sender<DhtEvent>,

@@ -8652,3 +8652,452 @@ async fn startup_pending_renames_keep_the_first_claim_across_probe_batches() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&db);
 }
+
+// ---- Content-Disposition header naming (the aria2 determineFilename
+// precedence through the real task pipeline) ----
+
+/// A mock origin whose responses carry a raw `Content-Disposition`
+/// header (raw bytes on purpose: a quoted name may carry non-UTF-8
+/// bytes the ISO-8859-1 decode face must survive). The header slot is
+/// swappable mid-test (the resume test flips it between activations).
+/// Range requests on a range-capable origin get 206; otherwise 200 +
+/// Content-Length.
+struct CdOrigin {
+    addr: std::net::SocketAddr,
+    cd: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl CdOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn set_cd(&self, cd: &[u8]) {
+        *self.cd.lock().unwrap_or_else(|p| p.into_inner()) = cd.to_vec();
+    }
+}
+
+async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow: bool) -> CdOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let cd_slot = Arc::new(std::sync::Mutex::new(cd.to_vec()));
+    let cd_t = Arc::clone(&cd_slot);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = Arc::clone(&body);
+            let cd = Arc::clone(&cd_t);
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    // Read one request head (delimited by \r\n\r\n).
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    let cd_line = b"Content-Disposition: ".to_vec();
+                    let respond = |head_line: String, slice: &[u8]| -> Vec<u8> {
+                        let mut out = head_line.into_bytes();
+                        out.extend_from_slice(&cd_line);
+                        out.extend_from_slice(
+                            &cd.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+                        );
+                        out.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
+                        out.extend_from_slice(slice);
+                        out
+                    };
+                    match range {
+                        Some((s, e)) if serve_range && e < total => {
+                            let end = (e as usize).min(total as usize - 1);
+                            let head_line = format!(
+                                "HTTP/1.1 206 Partial Content\r\n\
+                                 Content-Range: bytes {s}-{end}/{total}\r\n\
+                                 Accept-Ranges: bytes\r\n\
+                                 Last-Modified: {LAST_MODIFIED_MOCK}\r\n\
+                                 Content-Length: {}\r\n",
+                                end - s as usize + 1
+                            );
+                            let slice = &body[s as usize..=end];
+                            if slow {
+                                let resp = respond(head_line, &[]);
+                                sock.write_all(&resp).await.ok();
+                                for chunk in slice.chunks(32 * 1024) {
+                                    sock.write_all(chunk).await.ok();
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                }
+                            } else {
+                                let resp = respond(head_line, slice);
+                                sock.write_all(&resp).await.ok();
+                            }
+                        }
+                        _ => {
+                            let head_line = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\
+                                 Last-Modified: {LAST_MODIFIED_MOCK}\r\n"
+                            );
+                            let resp = respond(head_line, &body);
+                            sock.write_all(&resp).await.ok();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    CdOrigin { addr, cd: cd_slot }
+}
+
+/// The completed task's single file path (the status view face).
+async fn completed_file_path(handle: &SessionHandle, gid: Gid) -> std::path::PathBuf {
+    wait_until(async || {
+        status_list(
+            &call(
+                handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        )
+        .iter()
+        .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+    status_list(
+        &call(
+            handle,
+            SessionCommand::TellStopped {
+                offset: 0,
+                num: u32::MAX,
+                keys: vec![],
+            },
+        )
+        .await,
+    )
+    .into_iter()
+    .find(|v| v.gid == gid)
+    .unwrap_or_else(|| panic!("completed entry"))
+    .files[0]
+        .path
+        .clone()
+        .into()
+}
+
+/// A server-chosen `Content-Disposition` name names the download when
+/// no `--out` was given (aria2 HttpResponse::determineFilename), and
+/// `files[].path` in the status view shows the chosen name. The URL's
+/// last segment (`dl` here) is not used.
+#[tokio::test]
+async fn http_header_name_is_used_when_no_out() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-name");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"server-chosen-name.bin\"",
+        false,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl?token=abc123")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("server-chosen-name.bin"),
+        "files[].path shows the header name"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}")),
+        body,
+        "the data landed under the header name"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--out` wins over the header name (aria2 applies the header only
+/// when the download has no out path; HttpResponseCommand.cc:264).
+#[tokio::test]
+async fn http_out_option_wins_over_header_name() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-out");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"server-chosen-name.bin\"",
+        false,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl?token=abc123")],
+        options: BTreeMap::from([
+            ("dir".to_string(), dir.display().to_string()),
+            ("out".to_string(), "user-chosen.bin".to_string()),
+        ]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("user-chosen.bin"),
+        "--out beats the header name"
+    );
+    assert!(
+        !dir.join("server-chosen-name.bin").exists(),
+        "no header-named copy exists"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A malformed header (unterminated quoted string) falls back to the
+/// URL-derived name (aria2: getContentDispositionFilename empty ->
+/// percent-decoded URL file).
+#[tokio::test]
+async fn http_malformed_header_falls_back_to_url_name() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-bad");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"unterminated",
+        false,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl?token=abc123")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("dl"),
+        "the URL name (query stripped) is used"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A path-bearing header value lands as a plain single-component file
+/// inside `--dir` (the same full sanitization channel as URL names —
+/// separators flattened, never a directory escape).
+#[tokio::test]
+async fn http_path_bearing_header_lands_inside_dir() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-path");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"/etc/passwd\"",
+        false,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path.parent(),
+        Some(dir.as_path()),
+        "the file stays inside --dir (no escape)"
+    );
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("_etc_passwd"),
+        "the separator-bearing name is flattened into one component"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A resumed task keeps the name it was created with: the header is
+/// consulted only once, at first activation — a different header on the
+/// resumed response cannot rename the task.
+#[tokio::test]
+async fn http_resumed_task_keeps_its_stored_name() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-resume");
+    let body: Vec<u8> = (0..512 * 1024u32).map(|i| (i % 199) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"created-name.bin\"",
+        true,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl")],
+        options: BTreeMap::from([
+            ("dir".to_string(), dir.display().to_string()),
+            ("split".to_string(), "1".to_string()),
+            ("max-connection-per-server".to_string(), "1".to_string()),
+        ]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let gid_hex = gid.to_string();
+    let part = dir.join("created-name.bin.part");
+    wait_until(async || part.exists()).await;
+
+    // Pause mid-download, then flip the server's header to a different
+    // name before resuming.
+    let _ = call(
+        &handle,
+        SessionCommand::Pause {
+            gid: gid_hex.clone(),
+        },
+    )
+    .await;
+    wait_until(async || {
+        status_list(
+            &call(
+                &handle,
+                SessionCommand::TellWaiting {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        )
+        .iter()
+        .any(|v| v.gid == gid && v.status == StatusKind::Paused)
+    })
+    .await;
+    origin.set_cd(b"attachment; filename=\"renamed-by-new-header.bin\"");
+
+    wait_until(async || {
+        matches!(
+            call(
+                &handle,
+                SessionCommand::Unpause {
+                    gid: gid_hex.clone()
+                }
+            )
+            .await,
+            Ok(CommandReply::Gid(_))
+        )
+    })
+    .await;
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("created-name.bin"),
+        "the resumed task keeps its stored name (no late rename)"
+    );
+    assert!(
+        !dir.join("renamed-by-new-header.bin").exists(),
+        "the new header never renames the task"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `content-disposition-default-utf8` option flips the decode face
+/// of a plain `filename` (aria2's rule): ISO-8859-1 by default; with
+/// the option set the same bytes are read as UTF-8 and an invalid
+/// sequence fails the header parse (the URL name then applies).
+#[tokio::test]
+async fn http_cd_default_utf8_option_flips_decode_face() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-utf8");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    // A quoted latin-1 high byte (invalid as UTF-8).
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"caf\xE9.bin\"",
+        false,
+    )
+    .await;
+
+    // Task A (default face): ISO-8859-1 → the é name.
+    let add_a = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl?token=a")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid_a = gid_of(&call(&handle, add_a).await);
+    let path_a = completed_file_path(&handle, gid_a).await;
+    assert_eq!(
+        path_a,
+        dir.join("caf\u{e9}.bin"),
+        "the default face reads latin-1"
+    );
+
+    // Task B (--content-disposition-default-utf8=true): the same bytes
+    // are read as UTF-8 → the parse fails → the URL name.
+    let add_b = SessionCommand::AddUri {
+        uris: vec![origin.url("/src.bin")],
+        options: BTreeMap::from([
+            ("dir".to_string(), dir.display().to_string()),
+            (
+                "content-disposition-default-utf8".to_string(),
+                "true".to_string(),
+            ),
+        ]),
+        position: None,
+    };
+    let gid_b = gid_of(&call(&handle, add_b).await);
+    let path_b = completed_file_path(&handle, gid_b).await;
+    assert_eq!(
+        path_b,
+        dir.join("src.bin"),
+        "the utf-8 face rejects the invalid bytes; the URL name applies"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

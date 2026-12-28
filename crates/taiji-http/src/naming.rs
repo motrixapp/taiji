@@ -243,6 +243,14 @@ pub fn sanitize_generated_name(raw: &str) -> String {
 
 /// Full-channel sanitization (explicit byte budget; budget semantics at [`MAX_NAME_BYTES`]).
 pub fn sanitize_generated_name_with_budget(raw: &str, max_bytes: usize) -> String {
+    sanitize_generated_name_checked(raw, max_bytes).unwrap_or_else(|| FALLBACK_NAME.to_string())
+}
+
+/// Full-channel sanitization without the empty-product fallback: None =
+/// the channel exhausted (every character replaced/stripped). The
+/// header-name precedence face uses the None case to fall through to
+/// the URL-derived name instead of the fallback marker.
+pub fn sanitize_generated_name_checked(raw: &str, max_bytes: usize) -> Option<String> {
     // 1. Illegal characters + control codes + path separators -> '_'
     // (separators included for security: the product must stay a
     // single path component — `dir.join` must not escape the
@@ -271,11 +279,7 @@ pub fn sanitize_generated_name_with_budget(raw: &str, max_bytes: usize) -> Strin
     // stem being the full length). The invariant is locked by
     // `windows_component_contract_holds_after_full_sanitize`.
     let clamped = clamp_name(&dereserve_name(trimmed), max_bytes);
-    if clamped.is_empty() {
-        FALLBACK_NAME.to_string()
-    } else {
-        clamped
-    }
+    (!clamped.is_empty()).then_some(clamped)
 }
 
 /// Light-channel sanitization (user-explicit `out=`; **no character

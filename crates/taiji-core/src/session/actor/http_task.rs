@@ -69,6 +69,7 @@ use super::*;
 use taiji_http::aimd::AimdConfig;
 use taiji_http::batch::AbortCause;
 use taiji_http::client::{ClientConfig, HttpClient};
+use taiji_http::content_disposition::{FilenameCharset, parse_filename};
 use taiji_http::cookies::{CookieStore, NetscapeCookie};
 use taiji_http::coordinator;
 use taiji_http::degraded::DegradedJob;
@@ -79,7 +80,8 @@ use taiji_http::grid::BlockGrid;
 use taiji_http::limiter::{HttpLimiter, RateSampleReporter, ThrottledSink};
 use taiji_http::naming::{
     CreationPolicy, FALLBACK_NAME, IncompleteSuffix, OutputPaths, engine_name_budget, plan_output,
-    sanitize_generated_name_with_budget, sanitize_user_name_with_budget,
+    sanitize_generated_name_checked, sanitize_generated_name_with_budget,
+    sanitize_user_name_with_budget,
 };
 use taiji_http::network::{ByteTally, NetworkWait};
 use taiji_http::partfile::{FileAllocation, FileSink, HandlesClosed, PartFile, PartOpenPolicy};
@@ -2238,6 +2240,17 @@ async fn drive_attempt(
         }
         MergedPlan::EmptyFile { .. } => run.uris.first().cloned().unwrap_or_default(),
     };
+    // The terminal response's raw Content-Disposition bytes (the header
+    // naming face; an EmptyFile merge has no probe record). The name is
+    // decided once, here — before any byte is written — so a resumed
+    // task (row.out already stored) never consults it again.
+    let authoritative_cd = match &plan {
+        MergedPlan::Segmented { authoritative, .. }
+        | MergedPlan::SingleConnection { authoritative, .. } => {
+            authoritative.content_disposition.clone()
+        }
+        MergedPlan::EmptyFile { .. } => None,
+    };
 
     // ---- Planning (naming/conflict resolution; blocking face on
     // spawn_blocking) ----
@@ -2277,11 +2290,11 @@ async fn drive_attempt(
         }
     };
     //
-    // Channel tiering: URL-derived names go through full sanitization
-    // (illegal chars/control chars/separators -> `_`, reserved names
-    // suffixed, trailing dots/spaces stripped, byte truncation preserving
-    // the extension — sanitization instead of pure rejection:
-    // URL names are the main source of dirty data and pure
+    // Channel tiering: URL/Content-Disposition-derived names go through
+    // full sanitization (illegal chars/control chars/separators -> `_`,
+    // reserved names suffixed, trailing dots/spaces stripped, byte
+    // truncation preserving the extension — sanitization instead of pure
+    // rejection: these names are the main source of dirty data and pure
     // rejection causes a real failure rate). User-explicit names (`out=`)
     // take the light channel (strip path components + length + reserved
     // names, no character replacement — the cross-product consensus; the
@@ -2296,12 +2309,48 @@ async fn drive_attempt(
     // final name of exactly 254 would make `<final>.part` = 259, over the
     // limit.
     let name_budget = engine_name_budget(&suffix);
-    let name = match run.out.as_deref() {
-        Some(user) if !user.trim().is_empty() => sanitize_user_name_with_budget(user, name_budget),
-        _ => sanitize_generated_name_with_budget(
-            &derive_name_from_url(&authoritative_url).unwrap_or_else(|| FALLBACK_NAME.to_string()),
-            name_budget,
-        ),
+    // The explicit-out tier also covers the task's already-stored name:
+    // a name a previous activation decided (mirrored on the row) is the
+    // task's name — the naming precedence below runs only when no name
+    // exists yet, so a resumed task keeps its stored name (aria2's
+    // determineFilename applies only while fe->getPath() is empty; a
+    // different header on the resumed response never renames it).
+    let stored_out = {
+        let m = crate::lock(&mirror);
+        (!m.out.trim().is_empty()).then(|| m.out.clone())
+    };
+    let user_out = run
+        .out
+        .as_deref()
+        .filter(|user| !user.trim().is_empty())
+        .map(str::to_owned)
+        .or(stored_out);
+    let name = match user_out.as_deref() {
+        Some(user) => sanitize_user_name_with_budget(user, name_budget),
+        None => {
+            // Naming precedence (aria2 HttpResponse::determineFilename +
+            // HttpResponseCommand.cc:264: the header name applies only
+            // when the download has no --out): --out > the
+            // Content-Disposition name > the URL name > the fallback.
+            // The header name rides the same full sanitization channel
+            // as the URL name (a server-chosen `..\\..\\x.bin` lands as
+            // a plain single component inside --dir); one that
+            // sanitizes to nothing falls through to the URL name.
+            let default_charset = if persisted_cfg.content_disposition_default_utf8 {
+                FilenameCharset::Utf8
+            } else {
+                FilenameCharset::Iso8859_1
+            };
+            let from_header = authoritative_cd
+                .as_deref()
+                .and_then(|raw| parse_filename(raw, default_charset))
+                .and_then(|raw| sanitize_generated_name_checked(&raw, name_budget));
+            let from_url = derive_name_from_url(&authoritative_url)
+                .map(|raw| sanitize_generated_name_with_budget(&raw, name_budget));
+            from_header
+                .or(from_url)
+                .unwrap_or_else(|| FALLBACK_NAME.to_string())
+        }
     };
     let final_path = run.dir.join(&name);
     let planned = {

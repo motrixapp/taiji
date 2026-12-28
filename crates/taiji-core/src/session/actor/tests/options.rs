@@ -3234,3 +3234,40 @@ async fn metadata_intent_is_durable_at_admission_and_survives_restart() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_file(db);
 }
+
+/// The explicit-direct marker echoes: a run with the bypass set (or a
+/// `direct` value) echoes `all-proxy=direct` so a controller can tell
+/// explicit-direct from unset (unset = the environment face resolves at
+/// client assembly; direct = it is off). The default face echoes no
+/// all-proxy at all (the key-budget governance above stays unchanged).
+#[test]
+fn direct_bypass_echoes_all_proxy_direct() {
+    use crate::session::actor::commands;
+    // Default: no all-proxy key.
+    let echo = commands::http_runtime_option_echo(&http_task::HttpTaskOpts::default());
+    assert!(
+        !echo.contains_key("all-proxy"),
+        "the default face omits all-proxy, got {echo:?}"
+    );
+    // The bypass: the direct marker.
+    let bypass = http_task::HttpTaskOpts {
+        proxy_env_disabled: true,
+        ..http_task::HttpTaskOpts::default()
+    };
+    let echo = commands::http_runtime_option_echo(&bypass);
+    assert_eq!(
+        echo.get("all-proxy").map(String::as_str),
+        Some("direct"),
+        "explicit-direct echoes the marker: {echo:?}"
+    );
+    // A real proxy value still echoes verbatim.
+    let proxied = http_task::HttpTaskOpts {
+        proxy: Some("http://p.test:8080".into()),
+        ..http_task::HttpTaskOpts::default()
+    };
+    let echo = commands::http_runtime_option_echo(&proxied);
+    assert_eq!(
+        echo.get("all-proxy").map(String::as_str),
+        Some("http://p.test:8080")
+    );
+}

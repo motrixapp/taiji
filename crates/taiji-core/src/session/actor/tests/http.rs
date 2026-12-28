@@ -4856,6 +4856,9 @@ fn http_task_option_tables_match_parsers() {
                     .is_some()
             }
             "remote-time" => persist_of(name, "true").remote_time,
+            "content-disposition-default-utf8" => {
+                persist_of(name, "true").content_disposition_default_utf8
+            }
             "http-host-finalize" => persist_of(name, "true").host_finalize,
             other => panic!("HTTP_PERSIST_OPTION_NAMES contains an unknown arm {other:?}"),
         };

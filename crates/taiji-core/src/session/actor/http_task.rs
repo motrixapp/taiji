@@ -431,6 +431,12 @@ pub(in crate::session) struct HttpPersistConfig {
     /// is set from the remote Last-Modified).
     #[serde(default)]
     pub remote_time: bool,
+    /// `--content-disposition-default-utf8` (persisted at creation: the
+    /// header-naming decode face is decided with the task — aria2's
+    /// per-download initial option; a session default change never
+    /// re-decodes an in-flight task's name rule).
+    #[serde(default)]
+    pub content_disposition_default_utf8: bool,
     /// Full option inventory from the migration importer (serialized option
     /// rows verbatim). Runtime items (header/UA/proxy/credentials) are rebuilt
     /// from session options by the resume face and never enter the runtime, but
@@ -556,6 +562,7 @@ impl Default for HttpPersistConfig {
             rename_pending: false,
             checksum: None,
             remote_time: false,
+            content_disposition_default_utf8: false,
             imported_options: None,
             imported_progress: false,
             origin_fork_key: None,
@@ -7164,12 +7171,13 @@ mod tests {
         );
     }
 
-    /// The import fold face (the three persistence keys): checksum/
-    /// remote-time/http-incomplete-suffix fold into [`HttpPersistConfig`]
-    /// via the persist driver — the verdict faces read the row payload, so
-    /// a value landing in cfg is the start of end-to-end consumption. TLS
-    /// trust keys (check-certificate/ca-certificate) do not fold (the
-    /// fail-closed stance).
+    /// The import fold face (the four persistence keys): checksum/
+    /// remote-time/http-incomplete-suffix/content-disposition-default-utf8
+    /// fold into [`HttpPersistConfig`] via the persist driver — the verdict
+    /// faces read the row payload, so a value landing in cfg is the start
+    /// of end-to-end consumption. TLS trust keys
+    /// (check-certificate/ca-certificate) do not fold (the fail-closed
+    /// stance).
     #[test]
     fn fold_imported_options_maps_persist_face_keys() {
         let digest = "ab".repeat(32);
@@ -7182,6 +7190,10 @@ mod tests {
                 (
                     "http-incomplete-suffix".to_string(),
                     ".crdownload".to_string(),
+                ),
+                (
+                    "content-disposition-default-utf8".to_string(),
+                    "true".to_string(),
                 ),
                 // TLS trust keys do not fold: carried on an imported row, they still never
                 // take effect (the new session's default verification — the tightening
@@ -7202,6 +7214,10 @@ mod tests {
         assert!(
             cfg.remote_time,
             "imported remote-time must fold into the persist face"
+        );
+        assert!(
+            cfg.content_disposition_default_utf8,
+            "the imported header-naming decode face must fold into the persist face"
         );
         assert_eq!(
             cfg.incomplete_suffix, ".crdownload",
@@ -7403,6 +7419,7 @@ mod tests {
             rename_pending: true,
             checksum: Some("sha-256=abcd".into()),
             remote_time: true,
+            content_disposition_default_utf8: true,
             imported_options: None,
             imported_progress: true,
             origin_fork_key: None,
@@ -7420,6 +7437,10 @@ mod tests {
         assert!(back.rename_pending);
         assert_eq!(back.checksum.as_deref(), Some("sha-256=abcd"));
         assert!(back.remote_time);
+        assert!(
+            back.content_disposition_default_utf8,
+            "the header-naming decode face round-trips faithfully"
+        );
         assert!(
             back.imported_progress,
             "the imported-bitmap flag round-trips faithfully"

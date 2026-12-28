@@ -1090,6 +1090,14 @@ pub const ARIA2_OPTION_NAMES: &[&str] = &[
     // HTTP task face (addUri per-task / CLI `taiji http`).
     "checksum",
     "remote-time",
+    // The Content-Disposition decode face (reference prefs.cc
+    // `makePref("content-disposition-default-utf8")`; the factory gives
+    // it setInitialOption — a per-download initial option,
+    // OptionHandlerFactory.cc:1057-1060 — mirrored as a persist-face
+    // row: the quoted-string read of a plain `filename` (ISO-8859-1 by
+    // default, UTF-8 when set) is decided with the task at creation;
+    // `filename*` carries its own charset either way).
+    "content-disposition-default-utf8",
     "timeout",
     "connect-timeout",
     "max-tries",
@@ -2795,6 +2803,7 @@ pub(crate) const HTTP_PERSIST_OPTION_NAMES: &[&str] = &[
     "http-incomplete-suffix",
     "checksum",
     "remote-time",
+    "content-disposition-default-utf8",
 ];
 
 /// HTTP task runtime option face (parse point =

@@ -1305,12 +1305,17 @@ mod tests {
         // rejected at parse time with an error naming the literal (the
         // https:// form is rejected at Url::parse the same way;
         // upstream aria2 #2119) — not left to fail later as a DNS
-        // error on a garbage host.
+        // error on a garbage host. A zone id (`%25en0` is the
+        // percent-encoded `%en0`) is part of that rejection: the
+        // control connection has no scope face for it, and Url::parse
+        // rejects the same literal on the https face
+        // (InvalidIpv6Address) — the same verdict.
         for bad_literal in [
             "ftp://[7:7A:EC6f:::4:Cc6:dDe:75]/f",
             "ftp://[2001:db8::1::2]/f",
             "ftp://[2001:db8:0:0:0:0:0]/f",
             "ftp://[xyz::1]/f",
+            "ftp://[fe80::1%25en0]/f",
         ] {
             let err = parse_ftp_url(bad_literal)
                 .err()
@@ -1320,6 +1325,12 @@ mod tests {
                 "{bad_literal}: {err}"
             );
         }
+        // An explicit port `0` parses (pre-existing acceptance,
+        // unchanged): the dial maps it through the FTP default /
+        // implicit-TLS port placement and the connect fails on port 0
+        // like any unreachable address — rejection there is the dial's
+        // job, not the parser's.
+        assert!(parse_ftp_url("ftp://[::1]:0/f").is_ok());
     }
 
     #[test]

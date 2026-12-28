@@ -186,9 +186,10 @@ pub struct Url {
     /// `priority` (1..=999999; default = [`DEFAULT_PRIORITY`]).
     pub priority: u32,
     /// `type` attribute text (kept verbatim, not validated; absent =
-    /// None). The reference maps it to a resource type
-    /// (`MetalinkParserController.cc` `setTypeOfResource`); the task
-    /// layer consults it to keep a `type="bittorrent"` reference (the
+    /// None). aria2's v3 parser maps it to a resource type
+    /// (`MetalinkParserController.cc` `setTypeOfResource`); its v4 parser
+    /// ignores it and takes the type from the URI scheme. The task layer
+    /// consults it to keep a torrent-typed reference (`bittorrent`, the
     /// Metalink v3 spelling of a torrent mirror) out of the HTTP mirror
     /// set.
     pub url_type: Option<String>,

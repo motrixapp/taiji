@@ -194,8 +194,12 @@ pub(super) fn written_progress(faces: &[FaceState]) -> crate::config::PresetProg
 /// `[u32 BE file_index][u32 BE piece_count][ceil(count/8) B bitmap]`
 /// concatenated, bit order matching [`ProgressModel`] (MSB first).
 /// Files with 0 pieces encode as empty bitmap entries (file_index
-/// alignment kept). All files at 0 pieces (empty torrent, unreachable
-/// state) -> None.
+/// alignment kept). All files at 0 pieces -> None: reachable and
+/// legitimate — a single zero-length file is a real file (BEP 3: a
+/// multi-file info dict carries at least one file entry) and declares
+/// no pieces, so the task starts as a zero-piece face complete at once
+/// (the empty *file set* is refused at parse/admission; the empty
+/// *pieces* face is not).
 pub(super) fn encode_v2_file_bits(progress: &ProgressModel) -> Option<Vec<u8>> {
     if progress.files.iter().all(|f| f.piece_count == 0) {
         return None;

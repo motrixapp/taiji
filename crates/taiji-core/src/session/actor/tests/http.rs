@@ -8662,9 +8662,15 @@ async fn startup_pending_renames_keep_the_first_claim_across_probe_batches() {
 /// swappable mid-test (the resume test flips it between activations).
 /// Range requests on a range-capable origin get 206; otherwise 200 +
 /// Content-Length.
+/// Per-path header override slot (the malformed-vs-valid contrast
+/// arm: one origin answering different headers per path).
+type CdForPath = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
 struct CdOrigin {
     addr: std::net::SocketAddr,
     cd: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// Absent path = the default slot.
+    cd_for_path: CdForPath,
 }
 
 impl CdOrigin {
@@ -8674,6 +8680,13 @@ impl CdOrigin {
 
     fn set_cd(&self, cd: &[u8]) {
         *self.cd.lock().unwrap_or_else(|p| p.into_inner()) = cd.to_vec();
+    }
+
+    fn set_cd_for_path(&self, path: &str, cd: &[u8]) {
+        self.cd_for_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((path.to_string(), cd.to_vec()));
     }
 }
 
@@ -8685,6 +8698,8 @@ async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow:
     let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
     let cd_slot = Arc::new(std::sync::Mutex::new(cd.to_vec()));
     let cd_t = Arc::clone(&cd_slot);
+    let cd_for_path: CdForPath = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cd_for_path_t = Arc::clone(&cd_for_path);
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -8692,6 +8707,7 @@ async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow:
             };
             let body = Arc::clone(&body);
             let cd = Arc::clone(&cd_t);
+            let cd_for_path = Arc::clone(&cd_for_path_t);
             tokio::spawn(async move {
                 let mut buf: Vec<u8> = Vec::new();
                 loop {
@@ -8708,6 +8724,12 @@ async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow:
                         }
                     };
                     let total = body.len() as u64;
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or_default()
+                        .to_string();
                     let range = head
                         .to_ascii_lowercase()
                         .split("\r\n")
@@ -8716,13 +8738,18 @@ async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow:
                             let (s, e) = v.trim().split_once('-')?;
                             Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
                         });
+                    let cd_value = cd_for_path
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| cd.lock().unwrap_or_else(|p| p.into_inner()).clone());
                     let cd_line = b"Content-Disposition: ".to_vec();
-                    let respond = |head_line: String, slice: &[u8]| -> Vec<u8> {
+                    let respond = move |head_line: String, slice: &[u8]| -> Vec<u8> {
                         let mut out = head_line.into_bytes();
                         out.extend_from_slice(&cd_line);
-                        out.extend_from_slice(
-                            &cd.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-                        );
+                        out.extend_from_slice(&cd_value);
                         out.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
                         out.extend_from_slice(slice);
                         out
@@ -8764,7 +8791,11 @@ async fn spawn_cd_origin(body: Arc<Vec<u8>>, serve_range: bool, cd: &[u8], slow:
             });
         }
     });
-    CdOrigin { addr, cd: cd_slot }
+    CdOrigin {
+        addr,
+        cd: cd_slot,
+        cd_for_path,
+    }
 }
 
 /// The completed task's single file path (the status view face).
@@ -8846,7 +8877,10 @@ async fn http_header_name_is_used_when_no_out() {
 }
 
 /// `--out` wins over the header name (aria2 applies the header only
-/// when the download has no out path; HttpResponseCommand.cc:264).
+/// when the download has no out path; HttpResponseCommand.cc:264), and
+/// the same origin's header is in effect for the same directory when
+/// `--out` is absent — the contrast that separates this precedence pin
+/// from the pre-feature behavior (which ignored the header entirely).
 #[tokio::test]
 async fn http_out_option_wins_over_header_name() {
     let (handle, join) = SessionActor::spawn();
@@ -8877,7 +8911,21 @@ async fn http_out_option_wins_over_header_name() {
     );
     assert!(
         !dir.join("server-chosen-name.bin").exists(),
-        "no header-named copy exists"
+        "no header-named copy exists yet"
+    );
+
+    // Contrast arm: the same origin, no --out — the header decides.
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/other?token=abc123")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("server-chosen-name.bin"),
+        "without --out the same origin's header names the download"
     );
 
     handle.shutdown().await;
@@ -8887,7 +8935,10 @@ async fn http_out_option_wins_over_header_name() {
 
 /// A malformed header (unterminated quoted string) falls back to the
 /// URL-derived name (aria2: getContentDispositionFilename empty ->
-/// percent-decoded URL file).
+/// percent-decoded URL file), while the same origin answering a valid
+/// header on another path names the file from it — the contrast that
+/// makes the fallback a feature face rather than the pre-feature
+/// behavior of ignoring the header entirely.
 #[tokio::test]
 async fn http_malformed_header_falls_back_to_url_name() {
     let (handle, join) = SessionActor::spawn();
@@ -8900,6 +8951,7 @@ async fn http_malformed_header_falls_back_to_url_name() {
         false,
     )
     .await;
+    origin.set_cd_for_path("/good", b"attachment; filename=\"good-header-name.bin\"");
 
     let add = SessionCommand::AddUri {
         uris: vec![origin.url("/dl?token=abc123")],
@@ -8912,6 +8964,20 @@ async fn http_malformed_header_falls_back_to_url_name() {
         path,
         dir.join("dl"),
         "the URL name (query stripped) is used"
+    );
+
+    // Contrast arm: the same origin, a parseable header on another path.
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/good")],
+        options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("good-header-name.bin"),
+        "the valid header on the second path names the download"
     );
 
     handle.shutdown().await;
@@ -9095,6 +9161,50 @@ async fn http_cd_default_utf8_option_flips_decode_face() {
         path_b,
         dir.join("src.bin"),
         "the utf-8 face rejects the invalid bytes; the URL name applies"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// C1 (U+0080) under `--content-disposition-default-utf8=true`: the
+/// parse keeps the name (aria2's UTF-8 face keeps it too — its
+/// detectDirTraversal sees only 0x00-0x1f and 0x7f), but taiji's full
+/// sanitization channel maps every control codepoint — C1 included —
+/// to `_`, so the file lands as `caf_.bin` where aria2 would keep
+/// `caf\u{80}.bin` (the per-face delta registered in the ledger's
+/// cd-naming-sanitize-not-reject row).
+#[tokio::test]
+async fn http_c1_byte_under_utf8_face_sanitizes_to_underscore() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-cd-c1");
+    let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_cd_origin(
+        Arc::new(body.clone()),
+        true,
+        b"attachment; filename=\"caf\xC2\x80.bin\"",
+        false,
+    )
+    .await;
+
+    let add = SessionCommand::AddUri {
+        uris: vec![origin.url("/dl")],
+        options: BTreeMap::from([
+            ("dir".to_string(), dir.display().to_string()),
+            (
+                "content-disposition-default-utf8".to_string(),
+                "true".to_string(),
+            ),
+        ]),
+        position: None,
+    };
+    let gid = gid_of(&call(&handle, add).await);
+    let path = completed_file_path(&handle, gid).await;
+    assert_eq!(
+        path,
+        dir.join("caf_.bin"),
+        "the C1 codepoint is sanitized to `_` under the utf-8 face"
     );
 
     handle.shutdown().await;

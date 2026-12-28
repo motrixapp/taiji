@@ -882,19 +882,21 @@ impl HttpTaskOpts {
     /// resolves in the client layer's `build_transport`:
     /// `accept_invalid_certs` set means the CA file is ignored —
     /// `--check-certificate=false` wins, aria2 semantics). The proxy
-    /// slots unset by the option face resolve from the environment in
-    /// one explicit step (`taiji_http::proxy_env`, the real-environment
-    /// adapter; aria2 `option_processing.cc` reads each variable only
-    /// when the option is unset) — unless this run disabled the
+    /// slots unset by the option face resolve from the environment at
+    /// client assembly (`build_with_dns` — the one place every
+    /// taiji-http `ClientConfig` becomes a client, so the webseed and
+    /// media faces resolve identically) unless this run disabled the
     /// environment face ([`Self::proxy_env_disabled`], the CLI
-    /// `--no-proxy` bypass / an explicitly empty proxy value).
+    /// `--no-proxy` bypass / an explicitly empty proxy value — carried
+    /// as [`ClientConfig::env_proxies_disabled`]).
     pub(super) fn to_client_config(&self) -> ClientConfig {
-        let mut cfg = ClientConfig {
+        ClientConfig {
             read_timeout: self.read_timeout,
             connect_timeout: self.connect_timeout,
             retry: self.retry.clone(),
             proxy: self.proxy.clone(),
             proxy_https: self.proxy_https.clone(),
+            env_proxies_disabled: self.proxy_env_disabled,
             // Transparent-decompression switch (`--http-accept-gzip`):
             // true = no identity header (reqwest negotiates and
             // decompresses on the data plane); default false = the
@@ -911,13 +913,7 @@ impl HttpTaskOpts {
             local_address: self.local_address,
             address_family_balance: self.address_family_balance,
             ..ClientConfig::default()
-        };
-        taiji_http::proxy_env::apply_env_proxies(
-            &mut cfg,
-            self.proxy_env_disabled,
-            &taiji_http::proxy_env::RealProxyEnv,
-        );
-        cfg
+        }
     }
 
     /// -> [`FtpConfig`] (FTP transport projection): TLS mode / connection reuse

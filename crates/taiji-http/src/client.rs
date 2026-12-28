@@ -189,6 +189,29 @@ pub struct ClientConfig {
     /// every other scheme falls to the global slot; both slots `None`
     /// = direct connection. Part of the pool bucket key.
     pub proxy_https: Option<String>,
+    /// Dedicated plain-HTTP proxy (environment-only: `HTTP_PROXY` /
+    /// `http_proxy`, resolved by [`crate::proxy_env`] — the option
+    /// face has no http-specific slot, `--http-proxy` is declared not
+    /// accepted). Registers after [`Self::proxy_https`] and before
+    /// [`Self::proxy`]: a plain-HTTP target prefers this slot (aria2's
+    /// per-scheme preference — the scheme-specific variable wins over
+    /// `all_proxy`), an https target never matches it (with only this
+    /// slot set, https goes direct — aria2 same semantics). Part of
+    /// the pool bucket key.
+    pub proxy_http: Option<String>,
+    /// The run's explicit-direct face (the CLI `--no-proxy` bypass / a
+    /// `direct` proxy value, projected from
+    /// `HttpTaskOpts::proxy_env_disabled`): the environment-proxy
+    /// resolution is skipped at client assembly (`build_with_dns`) —
+    /// unset slots mean direct for this client, never "inherit the
+    /// environment". Part of the pool bucket key.
+    pub env_proxies_disabled: bool,
+    /// The resolved `no_proxy` exclusion list (`NO_PROXY`/`no_proxy`,
+    /// carried by [`crate::proxy_env::EnvProxies`] through the same
+    /// injected seam as the slots): applied to every registered proxy
+    /// as reqwest's `NoProxy` at client assembly. Part of the pool
+    /// bucket key.
+    pub no_proxy: Option<String>,
     /// TLS certificate verification off (`--check-certificate=false`;
     /// default false = verification on).
     pub accept_invalid_certs: bool,
@@ -307,6 +330,9 @@ impl Default for ClientConfig {
             pinned_resolve: Vec::new(),
             proxy: None,
             proxy_https: None,
+            proxy_http: None,
+            env_proxies_disabled: false,
+            no_proxy: None,
             accept_invalid_certs: false,
             ca_cert_path: None,
             identity_cert_path: None,
@@ -693,6 +719,24 @@ impl HttpClient {
         metrics: Arc<MetricsRegistry>,
         dns: Arc<SharedDns>,
     ) -> Result<Self, HttpError> {
+        // The environment-proxy face closes here — the one place every
+        // `ClientConfig` becomes a client (task, webseed, media, every
+        // test seam): unset slots resolve from the environment through
+        // the injected seam (`crate::proxy_env`, the production adapter
+        // = `RealProxyEnv`), unless this run disabled the face (the CLI
+        // `--no-proxy` bypass / a `direct` proxy value). The folded
+        // values and the resolved exclusion list are stored on the
+        // client's config (proxy classification and the `NoProxy` face
+        // read them). Idempotent for a config that already carries the
+        // resolution (the task projection pre-folds the option face's
+        // `direct` marker into the disabled flag).
+        let resolved = crate::proxy_env::resolve_effective(
+            cfg.env_proxies_disabled,
+            &crate::proxy_env::RealProxyEnv,
+        );
+        let mut cfg = cfg;
+        crate::proxy_env::apply_env_proxies(&mut cfg, &resolved);
+        cfg.no_proxy = resolved.no_proxy;
         let k = cfg.http2_max_connections.max(1) as usize;
         let conn_established = Arc::new(AtomicU64::new(0));
         let mut inners = Vec::with_capacity(k);
@@ -746,10 +790,17 @@ impl HttpClient {
         &self.cfg.retry
     }
 
-    /// Whether requests to `uri` go through a proxy (`--all-proxy`, or
+    /// Whether requests to `uri` go through a proxy (`--all-proxy`,
+    /// the environment's http-scheme slot for an http URI, or
     /// `--https-proxy` for an https URI).
     pub fn goes_through_proxy(&self, uri: &str) -> bool {
-        self.cfg.proxy.is_some() || (self.cfg.proxy_https.is_some() && uri.starts_with("https:"))
+        if self.cfg.proxy.is_some() {
+            return true;
+        }
+        if self.cfg.proxy_https.is_some() && uri.starts_with("https:") {
+            return true;
+        }
+        self.cfg.proxy_http.is_some() && uri.starts_with("http:")
     }
 
     /// [`status_error`] for a response fetched from `uri`.
@@ -1568,26 +1619,39 @@ fn build_transport(
     // URL userinfo, carried by reqwest). socks5(h) needs the reqwest
     // `socks` feature (not enabled; rejected explicitly at parsing).
     //
-    // Registration order = **dedicated slot before the global slot**:
-    // reqwest evaluates multiple proxies first-match-wins by
-    // registration order (the proxy-selection loop in its `connect.rs`
-    // takes the first hit `intercept`), and the `Proxy::https` matcher
-    // only intercepts https targets — https targets are captured by
-    // the dedicated slot, every other scheme falls to the global slot
-    // (precedence "dedicated slot > --all-proxy"). With only one slot
-    // configured, the other simply never registers (semantics
-    // unchanged).
+    // Registration order = **scheme-dedicated slots before the global
+    // slot** (https first, then plain http, then all): reqwest
+    // evaluates multiple proxies first-match-wins by registration
+    // order (the proxy-selection loop in its `connect.rs` takes the
+    // first hit `intercept`), and the dedicated matchers only
+    // intercept their own scheme — an https target is captured by the
+    // dedicated slot, a plain-HTTP target prefers the http slot (the
+    // per-scheme variable over `all_proxy`, aria2's preference), and
+    // every other scheme falls to the global slot. With only one slot
+    // configured, the others simply never register (semantics
+    // unchanged). The http-specific slot is environment-only
+    // (`HTTP_PROXY`/`http_proxy` via `crate::proxy_env` — the option
+    // face has no http-specific slot).
+    let no_proxy = cfg
+        .no_proxy
+        .as_deref()
+        .and_then(reqwest::NoProxy::from_string);
     if let Some(https_proxy_url) = &cfg.proxy_https {
         let proxy = reqwest::Proxy::https(https_proxy_url)
             .map_err(|e| HttpError::Transport(format!("invalid proxy url: {e}")))?;
-        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
+    }
+    if let Some(http_proxy_url) = &cfg.proxy_http {
+        let proxy = reqwest::Proxy::http(http_proxy_url)
+            .map_err(|e| HttpError::Transport(format!("invalid proxy url: {e}")))?;
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
     }
     if let Some(proxy_url) = &cfg.proxy {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|e| HttpError::Transport(format!("invalid proxy url: {e}")))?;
-        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+        builder = builder.proxy(proxy.no_proxy(no_proxy.clone()));
     }
-    if cfg.proxy.is_none() && cfg.proxy_https.is_none() {
+    if cfg.proxy.is_none() && cfg.proxy_https.is_none() && cfg.proxy_http.is_none() {
         // No slot applies (explicit or environment-resolved — the
         // resolution face folded the environment into the config
         // upstream): kill the implicit matcher. Without this, reqwest
@@ -1598,8 +1662,8 @@ fn build_transport(
         // target instead of being rejected (upstream aria2
         // #1719/#1830/#153; the option face and the environment
         // resolver both reject socks explicitly). The `no_proxy`
-        // exclusion list rides the registered proxies above
-        // (`NoProxy::from_env`, NO_PROXY/no_proxy).
+        // exclusion list rides the registered proxies above (reqwest
+        // `NoProxy`, built from the resolved `NO_PROXY`/`no_proxy`).
         builder = builder.no_proxy();
     }
     // Egress bind (`--interface`): None = the OS default route (status

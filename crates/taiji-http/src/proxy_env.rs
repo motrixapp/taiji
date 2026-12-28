@@ -57,6 +57,10 @@ impl ProxyEnv for RealProxyEnv {
 pub struct EnvProxies {
     /// `HTTPS_PROXY` / `https_proxy` — the dedicated HTTPS slot.
     pub https_proxy: Option<String>,
+    /// `HTTP_PROXY` / `http_proxy` — the http-scheme slot (plain-HTTP
+    /// targets; the option face has no http-specific slot, so this is
+    /// an environment-only slot).
+    pub http_proxy: Option<String>,
     /// `ALL_PROXY` / `all_proxy` — the global slot.
     pub all_proxy: Option<String>,
     /// `NO_PROXY` / `no_proxy` — the exclusion list (raw; parsed by
@@ -67,7 +71,10 @@ pub struct EnvProxies {
 impl EnvProxies {
     /// Whether any environment slot resolved.
     pub fn any(&self) -> bool {
-        self.https_proxy.is_some() || self.all_proxy.is_some() || self.no_proxy.is_some()
+        self.https_proxy.is_some()
+            || self.http_proxy.is_some()
+            || self.all_proxy.is_some()
+            || self.no_proxy.is_some()
     }
 }
 
@@ -87,35 +94,42 @@ fn slot(env: &dyn ProxyEnv, upper: &str, lower: &str) -> Option<String> {
 pub fn resolve(env: &dyn ProxyEnv) -> EnvProxies {
     EnvProxies {
         https_proxy: validated(slot(env, "HTTPS_PROXY", "https_proxy"), "HTTPS_PROXY"),
+        http_proxy: validated(slot(env, "HTTP_PROXY", "http_proxy"), "HTTP_PROXY"),
         all_proxy: validated(slot(env, "ALL_PROXY", "all_proxy"), "ALL_PROXY"),
         no_proxy: slot(env, "NO_PROXY", "no_proxy"),
     }
 }
 
-/// Fills the unset proxy slots of a client config from the resolved
-/// environment (the option face wins — aria2 `option_processing.cc`:
-/// each variable is consulted only when the option is unset). `disabled`
-/// = the run's explicit direct face (the CLI `--no-proxy` bypass / an
-/// explicitly empty proxy value): the environment is not consulted at
-/// all and the slots stay unset.
-pub fn apply_env_proxies(
-    config: &mut crate::client::ClientConfig,
-    disabled: bool,
-    env: &dyn ProxyEnv,
-) {
+/// The effective resolution for one client build: the run's explicit
+/// direct face (`disabled` — the CLI `--no-proxy` bypass / a
+/// `direct` proxy value) resolves to nothing; otherwise the
+/// environment is resolved through `env` (the production adapter is
+/// [`RealProxyEnv`]; tests inject a table).
+pub fn resolve_effective(disabled: bool, env: &dyn ProxyEnv) -> EnvProxies {
     if disabled {
         tracing::debug!(
             target: "taiji::http::proxy",
             "proxy bypass active; environment proxies are disabled for this run"
         );
-        return;
+        return EnvProxies::default();
     }
-    let resolved = resolve(env);
+    resolve(env)
+}
+
+/// Fills the unset proxy slots of a client config from the resolved
+/// plan (the option face wins per slot — aria2 `option_processing.cc`:
+/// each variable is consulted only when the option is unset; the
+/// http-scheme variable fills the http-specific slot, which the option
+/// face has no counterpart for).
+pub fn apply_env_proxies(config: &mut crate::client::ClientConfig, resolved: &EnvProxies) {
     if resolved.https_proxy.is_some() && config.proxy_https.is_none() {
-        config.proxy_https = resolved.https_proxy;
+        config.proxy_https = resolved.https_proxy.clone();
+    }
+    if resolved.http_proxy.is_some() && config.proxy_http.is_none() {
+        config.proxy_http = resolved.http_proxy.clone();
     }
     if resolved.all_proxy.is_some() && config.proxy.is_none() {
-        config.proxy = resolved.all_proxy;
+        config.proxy = resolved.all_proxy.clone();
     }
 }
 
@@ -194,6 +208,16 @@ mod tests {
             resolve(&env).https_proxy.as_deref(),
             Some("http://p.test:1")
         );
+        // The plain-HTTP slot (the most common shell proxy shape).
+        let env = Table::default().with("http_proxy", "http://h.test:1");
+        assert_eq!(resolve(&env).http_proxy.as_deref(), Some("http://h.test:1"));
+        let env = Table::default()
+            .with("HTTP_PROXY", "http://upper-h.test:1")
+            .with("http_proxy", "http://lower-h.test:1");
+        assert_eq!(
+            resolve(&env).http_proxy.as_deref(),
+            Some("http://upper-h.test:1")
+        );
         // Both exported: the upper-case spelling wins (hyper-util's
         // matcher order — the shell that exports both keeps its
         // behavior).
@@ -214,6 +238,7 @@ mod tests {
     fn socks_and_malformed_values_are_ignored() {
         for (variable, value) in [
             ("HTTPS_PROXY", "socks5://s.test:1080"),
+            ("HTTP_PROXY", "socks5://s.test:1080"),
             ("ALL_PROXY", "socks4a://s.test:1080"),
             ("ALL_PROXY", "ftp://not-a-proxy.test:21"),
             ("ALL_PROXY", "p.test:8080"),
@@ -241,23 +266,31 @@ mod tests {
 
     #[test]
     fn the_fold_fills_only_unset_slots() {
-        let env = Table::default()
-            .with("HTTPS_PROXY", "https://env-hs.test:8443")
-            .with("ALL_PROXY", "http://env-p.test:8080")
-            .with("NO_PROXY", "direct.test");
-        // The option face wins per slot.
+        let resolved = EnvProxies {
+            https_proxy: Some("https://env-hs.test:8443".into()),
+            http_proxy: Some("http://env-h.test:8080".into()),
+            all_proxy: Some("http://env-p.test:8080".into()),
+            no_proxy: Some("direct.test".into()),
+        };
+        // The option face wins per slot; the http-scheme slot is
+        // environment-only (the option face has no http-specific slot).
         let mut cfg = crate::client::ClientConfig {
             proxy: Some("http://option-p.test:1".into()),
             ..crate::client::ClientConfig::default()
         };
-        apply_env_proxies(&mut cfg, false, &env);
+        apply_env_proxies(&mut cfg, &resolved);
         assert_eq!(cfg.proxy.as_deref(), Some("http://option-p.test:1"));
         assert_eq!(cfg.proxy_https.as_deref(), Some("https://env-hs.test:8443"));
-        // Disabled: the environment is not consulted at all.
+        assert_eq!(cfg.proxy_http.as_deref(), Some("http://env-h.test:8080"));
+        // Disabled: the effective resolution is empty (the environment
+        // is not consulted at all).
+        let resolved = resolve_effective(true, &Table::default());
+        assert_eq!(resolved, EnvProxies::default());
         let mut cfg = crate::client::ClientConfig::default();
-        apply_env_proxies(&mut cfg, true, &env);
+        apply_env_proxies(&mut cfg, &resolved);
         assert_eq!(cfg.proxy, None);
         assert_eq!(cfg.proxy_https, None);
+        assert_eq!(cfg.proxy_http, None);
     }
 
     #[test]

@@ -1555,12 +1555,27 @@ fn build_transport(
     if let Some(https_proxy_url) = &cfg.proxy_https {
         let proxy = reqwest::Proxy::https(https_proxy_url)
             .map_err(|e| HttpError::Transport(format!("invalid proxy url: {e}")))?;
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
     }
     if let Some(proxy_url) = &cfg.proxy {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|e| HttpError::Transport(format!("invalid proxy url: {e}")))?;
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+    }
+    if cfg.proxy.is_none() && cfg.proxy_https.is_none() {
+        // No slot applies (explicit or environment-resolved — the
+        // resolution face folded the environment into the config
+        // upstream): kill the implicit matcher. Without this, reqwest
+        // would keep honoring http_proxy/https_proxy/all_proxy/no_proxy
+        // from the environment, and its env matcher accepts socks
+        // schemes while the reqwest socks feature is off — an
+        // `ALL_PROXY=socks5://…` would be dialed as an HTTP CONNECT
+        // target instead of being rejected (upstream aria2
+        // #1719/#1830/#153; the option face and the environment
+        // resolver both reject socks explicitly). The `no_proxy`
+        // exclusion list rides the registered proxies above
+        // (`NoProxy::from_env`, NO_PROXY/no_proxy).
+        builder = builder.no_proxy();
     }
     // Egress bind (`--interface`): None = the OS default route (status
     // quo). Some = every outbound TCP connection binds this local

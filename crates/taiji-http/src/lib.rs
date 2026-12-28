@@ -43,6 +43,7 @@ pub mod partfile;
 pub mod perhost;
 pub mod pool;
 pub mod probe;
+pub mod proxy_env;
 mod publication_fs;
 pub mod rate;
 pub mod redirect_guard;

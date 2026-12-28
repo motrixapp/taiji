@@ -614,8 +614,18 @@ pub(super) struct HttpTaskOpts {
     /// (reqwest evaluates multiple proxies first-match-wins by
     /// registration order; the `Proxy::https` matcher only intercepts
     /// https targets). `None` = unset (https targets fall to the
-    /// global slot, semantics unchanged).
+    /// global slot, then the environment via the explicit resolution
+    /// face — `proxy_env`; aria2 reads `HTTPS_PROXY`/`https_proxy`
+    /// only when the option is unset).
     pub proxy_https: Option<String>,
+    /// The run's explicit-direct face (the CLI `--no-proxy` bypass /
+    /// an explicitly empty proxy value): environment proxies are not
+    /// consulted at all — unset slots mean direct, never "inherit the
+    /// environment". Default false = unset slots resolve from the
+    /// environment (`HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/
+    /// `all_proxy`, `NO_PROXY`/`no_proxy`, every value through the
+    /// option face's scheme gate).
+    pub proxy_env_disabled: bool,
     /// `--referer` (the Referer header value): projected onto the task's
     /// `RequestCtx.referer`, carried by the client on every hop (probe
     /// and fetch share the same seam). `None` = not sent.
@@ -814,6 +824,7 @@ impl Default for HttpTaskOpts {
             retry: RetryPolicy::default(),
             proxy: None,
             proxy_https: None,
+            proxy_env_disabled: false,
             referer: None,
             accept_gzip: false,
             auth: None,
@@ -870,9 +881,15 @@ impl HttpTaskOpts {
     /// client-layer default). The CA path is passed through as-is (ordering
     /// resolves in the client layer's `build_transport`:
     /// `accept_invalid_certs` set means the CA file is ignored —
-    /// `--check-certificate=false` wins, aria2 semantics).
+    /// `--check-certificate=false` wins, aria2 semantics). The proxy
+    /// slots unset by the option face resolve from the environment in
+    /// one explicit step (`taiji_http::proxy_env`, the real-environment
+    /// adapter; aria2 `option_processing.cc` reads each variable only
+    /// when the option is unset) — unless this run disabled the
+    /// environment face ([`Self::proxy_env_disabled`], the CLI
+    /// `--no-proxy` bypass / an explicitly empty proxy value).
     pub(super) fn to_client_config(&self) -> ClientConfig {
-        ClientConfig {
+        let mut cfg = ClientConfig {
             read_timeout: self.read_timeout,
             connect_timeout: self.connect_timeout,
             retry: self.retry.clone(),
@@ -894,7 +911,13 @@ impl HttpTaskOpts {
             local_address: self.local_address,
             address_family_balance: self.address_family_balance,
             ..ClientConfig::default()
-        }
+        };
+        taiji_http::proxy_env::apply_env_proxies(
+            &mut cfg,
+            self.proxy_env_disabled,
+            &taiji_http::proxy_env::RealProxyEnv,
+        );
+        cfg
     }
 
     /// -> [`FtpConfig`] (FTP transport projection): TLS mode / connection reuse
@@ -7575,6 +7598,41 @@ mod tests {
         .unwrap_or_else(|e| panic!("fold: {e}"));
         assert_eq!(folded.proxy_https.as_deref(), Some("http://hs.test:8443"));
         assert_eq!(folded.referer.as_deref(), Some("https://ref.example/"));
+    }
+
+    /// The explicit-direct marker (the CLI `--no-proxy` bypass): the
+    /// reserved `direct` value is accepted, clears the slot, and
+    /// disables the environment-proxy face for the run; a real option
+    /// value keeps the environment face on.
+    #[test]
+    fn a_direct_proxy_value_marks_the_run_direct() {
+        use super::super::http_task_runtime_options;
+        let opts_of = |pairs: &[(&str, &str)]| {
+            http_task_runtime_options(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                &HttpTaskOpts::default(),
+            )
+            .unwrap_or_else(|e| panic!("opts: {e}"))
+        };
+        // `direct` = direct connection, environment face off.
+        let opts = opts_of(&[("all-proxy", "direct")]);
+        assert_eq!(opts.proxy, None);
+        assert!(
+            opts.proxy_env_disabled,
+            "the reserved direct value disables the environment face"
+        );
+        // A real value keeps the environment face on (unset slots
+        // resolve from the environment via taiji_http::proxy_env —
+        // table-tested there with an injected lookup).
+        let opts = opts_of(&[("all-proxy", "http://p.test:8080")]);
+        assert_eq!(opts.proxy.as_deref(), Some("http://p.test:8080"));
+        assert!(!opts.proxy_env_disabled);
+        // Either slot's direct value marks the run.
+        let opts = opts_of(&[("https-proxy", "DIRECT")]);
+        assert!(opts.proxy_env_disabled && opts.proxy_https.is_none());
     }
 
     /// The config_json payload round-trip (creation-time persisted items

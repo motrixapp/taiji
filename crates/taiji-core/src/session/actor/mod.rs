@@ -1107,13 +1107,18 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
         }),
     ),
     // Proxy scheme gate (a defense line; the socks rejection = the
-    // declared limitation of reqwest's socks feature being disabled). A
-    // fold slot (a proxied task's request identity restores with the row).
+    // declared limitation of reqwest's socks feature being disabled).
+    // The reserved value `direct` = direct connection with the
+    // environment face disabled for this run (the CLI `--no-proxy`
+    // bypass marker). A fold slot (a proxied task's request identity
+    // restores with the row).
     OptionDecl::table_row(
         "all-proxy",
         OptionFace::http_runtime().folding(),
         HttpTaskApply::Runtime(|o, v| {
-            o.proxy = Some(parse_proxy_url(v, "--all-proxy")?);
+            let proxy = parse_proxy_url(v, "--all-proxy")?;
+            o.proxy_env_disabled = o.proxy_env_disabled || proxy.eq_ignore_ascii_case("direct");
+            o.proxy = (!proxy.eq_ignore_ascii_case("direct")).then_some(proxy);
             Ok(())
         }),
     ),
@@ -1122,13 +1127,16 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
     // `ClientConfig.proxy_https`, registered ahead of the global slot at
     // transport build time (reqwest's registration order is
     // first-match-wins; `Proxy::https` only intercepts https targets).
-    // A fold slot (the proxy identity restores with the row, same as
-    // all-proxy).
+    // The reserved value `direct` = direct with the environment face
+    // disabled (same rule as all-proxy). A fold slot (the proxy identity
+    // restores with the row, same as all-proxy).
     OptionDecl::table_row(
         "https-proxy",
         OptionFace::http_runtime().folding(),
         HttpTaskApply::Runtime(|o, v| {
-            o.proxy_https = Some(parse_proxy_url(v, "--https-proxy")?);
+            let proxy = parse_proxy_url(v, "--https-proxy")?;
+            o.proxy_env_disabled = o.proxy_env_disabled || proxy.eq_ignore_ascii_case("direct");
+            o.proxy_https = (!proxy.eq_ignore_ascii_case("direct")).then_some(proxy);
             Ok(())
         }),
     ),
@@ -1169,9 +1177,15 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
 
 /// Proxy URL value domain (shared by `--all-proxy` / `--https-proxy`;
 /// `option` = the option name in the error wording): an http/https proxy
-/// URL; socks forms are explicitly rejected.
+/// URL; socks forms are explicitly rejected. The reserved value `direct`
+/// is the explicit-direct marker: accepted, and the fold arm disables
+/// the environment-proxy face for the run (the CLI `--no-proxy` bypass
+/// marker).
 fn parse_proxy_url(v: &str, option: &'static str) -> Result<String, SessionError> {
     let proxy = v.trim();
+    if proxy.eq_ignore_ascii_case("direct") {
+        return Ok("direct".to_string());
+    }
     let socks = ["socks5://", "socks5h://", "socks4://", "socks4a://"]
         .iter()
         .any(|p| proxy.to_ascii_lowercase().starts_with(p));

@@ -947,14 +947,17 @@ impl HttpArgs {
         // single slot + the `--https-proxy` dedicated slot + credential
         // folding; ambiguous input propagates as Err — see
         // [`HttpArgs::resolved_proxies`]) + the `--no-proxy` whole-value
-        // bypass (bypassed = a payload with zero proxy keys, direct
-        // connection).
+        // bypass: bypassed = the reserved `all-proxy=direct` value (the
+        // engine's explicit-direct marker — the environment proxy face
+        // stays off for this run and the connection is direct).
         let proxies = self.resolved_proxies()?;
         let bypassed = self
             .no_proxy
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty());
-        if !bypassed {
+        if bypassed {
+            options.insert("all-proxy".to_string(), "direct".to_string());
+        } else {
             if let Some(p) = proxies.all_proxy {
                 options.insert("all-proxy".to_string(), p);
             }
@@ -1170,8 +1173,10 @@ impl HttpArgs {
     /// time: the two slots are sent COEXISTING (the `all-proxy` +
     /// `https-proxy` payload keys), and reqwest's first-match-wins with
     /// the dedicated slot registered first yields "dedicated > all > no
-    /// proxy". The `--no-proxy` bypass = the caller drops this resolution
-    /// result (a payload with zero proxy keys).
+    /// proxy". The `--no-proxy` bypass = the payload carries the
+    /// reserved `all-proxy=direct` marker instead of this resolution
+    /// (the engine's explicit-direct face; environment proxies stay
+    /// off for that run).
     pub(crate) fn resolved_proxies(&self) -> Result<ProxySlots, String> {
         let given = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
         // A single all-slot source (the batch-C rule unchanged).

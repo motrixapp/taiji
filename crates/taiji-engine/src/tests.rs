@@ -16,6 +16,7 @@
     use taiji_bt::piece_stat::PieceStatMan;
 
     use taiji_store::layout::Layout;
+    use taiji_bt::peer::PieceSource as _;
     use taiji_store::merkle;
 
     use tokio::sync::{mpsc, oneshot};
@@ -9168,4 +9169,140 @@ async fn public_config_surface_accepts_the_injected_seams() {
         "the choke round's unchoke stamp reads the seam clock"
     );
     root.cancel();
+}
+
+// ---- Serve-health: a seeding task whose payload files were deleted ----
+
+/// aria2 issue #1394 (the remaining half): a seeding task whose payload
+/// files were deleted keeps running and answers every request with a BEP 3
+/// reject — the session shows a seeder that serves nothing. The serve-health
+/// probe rides the seeding source ([`crate::faces::FaceSource`]): every
+/// disk-touching serving read counts, and a read whose failure kind is
+/// `NotFound` counts toward the deleted-payload window (the store surfaces
+/// a missing file as an error — `torrent_writer`
+/// `read_missing_file_errors_while_eof_stays_sparse_zero`). The decision
+/// (crate::serve_health): when a whole [`SERVE_HEALTH_WINDOW`] closed with
+/// only not-found reads (>= [`SERVE_HEALTH_MIN_FAILURES`]), the seeding
+/// tick ends the task with an explicit failure naming the missing file; a
+/// window with any served read — the file-present case, the task keeps
+/// seeding — and a single transient error never trip.
+#[test]
+fn serve_health_fails_a_seeding_task_whose_payload_reads_all_not_found() {
+    use crate::serve_health::{SERVE_HEALTH_MIN_FAILURES, ServeHealthWindow, ServeReadProbe};
+
+    // Real seeding source over a real payload file (the same shape as the
+    // faces.rs FaceSource read tests).
+    let dir = std::env::temp_dir().join(format!(
+        "taiji-serve-health-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let layout = Layout::plan_v2_compact(
+        &[taiji_store::layout::PlanEntry {
+            path: std::path::PathBuf::from("a.bin"),
+            length: 70_000,
+            padding: false,
+        }],
+        16384,
+    )
+    .unwrap_or_else(|e| panic!("plan: {e}"));
+    let payload = dir.join("a.bin");
+    std::fs::write(&payload, vec![7u8; 70_000]).unwrap_or_else(|e| panic!("write: {e}"));
+    let probe = ServeReadProbe::new();
+    // Unpooled reader (temporary open per read): a deleted file fails
+    // its next serving read with NotFound. The pooled face keeps an
+    // unlinked file's open handle serving until LRU eviction — the
+    // window simply does not fill until serving actually breaks, which
+    // is the honest criterion (serving data from an unlinked inode is
+    // not yet a dead seeder).
+    let src = Arc::new(crate::faces::FaceSource {
+        reader: taiji_store::torrent_writer::TorrentReader::new(layout.clone(), dir.clone()),
+        goffs: Arc::new(vec![0u64]),
+        probe: Some(Arc::clone(&probe)),
+    });
+
+    let mut buf = vec![0u8; 16384];
+    // File present: the serving read succeeds — the served half of the
+    // criterion (the task keeps seeding).
+    let served = src.read_block(0, 0, &mut buf);
+    assert!(
+        served.as_ref().map(|n| *n).unwrap_or(0) == 16384,
+        "the payload file serves: {served:?}"
+    );
+    // File removed: the same serving read now fails with NotFound (the
+    // reject path the peers see) and the probe records it.
+    std::fs::remove_file(&payload).unwrap_or_else(|e| panic!("remove: {e}"));
+    assert!(src.read_block(0, 0, &mut buf).is_err(), "deleted payload read errs");
+    assert!(
+        probe.first_missing().is_some(),
+        "the probe records the missing payload path"
+    );
+
+    let t0 = Instant::now();
+
+    // (1) Mixed window (a served read first): never trips — the
+    // file-present leg of the criterion.
+    let mixed = ServeReadProbe::new();
+    mixed.note_attempt(); // the served read above, replayed as a delta
+    mixed.note_attempt();
+    mixed.note_not_found("unused");
+    let mut w = ServeHealthWindow::new(t0);
+    assert!(
+        w.poll(&mixed, t0 + Duration::from_secs(60)).is_none(),
+        "a window with a served read never ends the task"
+    );
+
+    // (2) Single transient error: below the threshold, never trips.
+    let single = ServeReadProbe::new();
+    single.note_attempt();
+    single.note_not_found("a.bin");
+    let mut w = ServeHealthWindow::new(t0);
+    assert!(
+        w.poll(&single, t0 + Duration::from_secs(60)).is_none(),
+        "a single transient not-found never ends the task"
+    );
+
+    // (3) Full bad window: every serving read failed NotFound, at least
+    // SERVE_HEALTH_MIN_FAILURES of them -> the task ends naming the file.
+    let dead = ServeReadProbe::new();
+    for _ in 0..SERVE_HEALTH_MIN_FAILURES {
+        dead.note_attempt();
+        dead.note_not_found(payload.to_str().unwrap_or("a.bin"));
+    }
+    let mut w = ServeHealthWindow::new(t0);
+    let verdict = w.poll(&dead, t0 + Duration::from_secs(60));
+    let verdict =
+        verdict.unwrap_or_else(|| panic!("a full not-found window must end the task"));
+    assert!(
+        verdict.contains("a.bin"),
+        "the failure names the missing file: {verdict}"
+    );
+
+    // (4) Below-threshold window: the accumulators restart at every
+    // closed window, so a count spread over windows never accumulates —
+    // the next window needs its own minimum.
+    let slow = ServeReadProbe::new();
+    for _ in 0..(SERVE_HEALTH_MIN_FAILURES - 1) {
+        slow.note_attempt();
+        slow.note_not_found("a.bin");
+    }
+    let mut w = ServeHealthWindow::new(t0);
+    assert!(
+        w.poll(&slow, t0 + Duration::from_secs(60)).is_none(),
+        "a below-threshold window never ends the task"
+    );
+    for _ in 0..(SERVE_HEALTH_MIN_FAILURES - 1) {
+        slow.note_attempt();
+        slow.note_not_found("a.bin");
+    }
+    assert!(
+        w.poll(&slow, t0 + Duration::from_secs(120)).is_none(),
+        "the next window restarts from zero: two short windows do not add up"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

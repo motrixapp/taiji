@@ -95,6 +95,14 @@ pub(super) struct EngineLoop {
     pub(super) seeding_sources: Vec<Option<Arc<dyn PieceSource>>>,
     /// v2 hash-serving sources (mounted once all faces complete).
     pub(super) seeding_hash_sources: Vec<Option<Arc<dyn HashSource>>>,
+    /// Serve-health probe (deleted-payload fail-out; aria2 #1394
+    /// residual): every seeding source reports its serving-read
+    /// outcomes here, the 1s seeding tick evaluates the window
+    /// (`serve_health`). Always mounted; only seeding-phase reads feed
+    /// it (the probe rides the FaceSource).
+    pub(super) serve_probe: Option<Arc<crate::serve_health::ServeReadProbe>>,
+    /// Serve-health window state (the decision half of `serve_probe`).
+    pub(super) serve_health: crate::serve_health::ServeHealthWindow,
     /// BEP53 select-file mask (None = select all).
     pub(super) selected_mask: Option<Arc<[bool]>>,
     /// Per-file priorities projected to a piece-level table (None = the

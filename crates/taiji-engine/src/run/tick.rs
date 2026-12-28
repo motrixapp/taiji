@@ -755,6 +755,29 @@ pub(super) async fn handle_seed_tick(
         // module docs).
         super::stall::stall_valve_tick(state, zero_delta, actor_cmds).await;
     }
+    // Serve-health (aria2 #1394 residual): a seeding task whose payload
+    // files were deleted keeps running and rejects every request — the
+    // session would show a seeder that serves nothing. The seeding
+    // sources report serving-read outcomes into `serve_probe`
+    // (crate::serve_health module docs); when a whole window closed
+    // with only `NotFound` failures (>= SERVE_HEALTH_MIN_FAILURES of
+    // them), end the task with an explicit failure naming the missing
+    // file. A single transient error never reaches the threshold, and
+    // every window restarts from zero.
+    if state.completed
+        && let Some(probe) = state.serve_probe.as_ref()
+        && let Some(missing) = state.serve_health.poll(probe, state.clock.now())
+    {
+        warn!(target: "taiji::core::engine",
+            missing = %missing,
+            "seeding payload file is missing; ending the task \
+             (every serving read in the window failed with 'file not found')");
+        return ControlFlow::Break(EngineEnd::Failed(format!(
+            "seeding payload file is missing: {missing} (every serving read in the \
+             window failed with 'file not found'; the payload was deleted while the \
+             task kept seeding)"
+        )));
+    }
     // Peer turnover: past the hard cap, optimistically disconnect the
     // worst max(n*4%, 1) peers every 90s (libtorrent `session_impl.cpp`
     // snapshot + `torrent.cpp` worst-first; anchors and trade-offs in

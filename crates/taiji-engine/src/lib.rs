@@ -280,6 +280,10 @@ mod run;
 /// Driver determinism seams: the injected clock and RNG handles
 /// (SPEC G6) — re-exported on the public facade below.
 mod seam;
+/// Serve-health tracking for seeding tasks (deleted-payload fail-out;
+/// the probe rides the seeding source, the window decision runs at the
+/// 1s seeding tick).
+mod serve_health;
 mod strategy;
 mod superseed;
 mod tracker;

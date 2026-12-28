@@ -386,12 +386,23 @@ async fn preview_follows_the_download_and_the_ledger_reproduces_it() {
     );
 
     // 2. Audio whole, video started but gated to nothing: the preview
-    //    is pending and nothing is written.
+    //    is pending and nothing is written. The wait ends on the
+    //    origin's own observation — its served log holds the video
+    //    track's first request — not on the driver's state alone:
+    //    "started" can run ahead of the request on a loaded machine,
+    //    and the assertion below reads that log.
     wait_until(
-        "the audio rendition to finish and the video track to start",
+        "the audio rendition to finish and the origin to see the \
+         video track's first request",
         || {
             delivered(&feed, "a") == AUDIO_SEGMENTS as usize
                 && track(&feed, "v").is_some_and(|t| t.started())
+                && origin
+                    .served
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|(tag, _)| *tag == 'v')
         },
     )
     .await;

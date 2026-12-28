@@ -868,11 +868,21 @@ async fn live_differential_outside_whitelist_is_zero_diff() {
         "aria2.searchDownloadResult",
         "aria2.setTaskCookies",
     ];
-    let expected_missing: Vec<String> = known_fork_only
+    let mut expected_missing: Vec<String> = known_fork_only
         .iter()
         .filter(|name| so.iter().any(|value| value == **name))
         .map(|name| (*name).to_string())
         .collect();
+    // Under `--no-default-features` the metalink gate is off and
+    // `aria2.addMetalink` legitimately leaves taiji's surface (declared at
+    // taiji-rpc/src/lib.rs: "feature off → addMetalink is not
+    // registered"); the fork reference keeps it, so it joins the declared
+    // missing set for that leg.
+    #[cfg(not(feature = "metalink"))]
+    if so.iter().any(|value| value == "aria2.addMetalink") {
+        expected_missing.push("aria2.addMetalink".to_string());
+    }
+    expected_missing.sort();
     assert_eq!(
         set_diff(&so, &sn),
         expected_missing,

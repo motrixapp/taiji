@@ -669,8 +669,10 @@ async fn probe_retry_exhaustion_reports_transport_error() {
     );
 }
 
-/// 4xx is not retried (`UnexpectedResponse` is not Transport-class — a
-/// deterministic failure): exactly one request.
+/// 404 is outside the throttle family (no backoff ladder) but inside
+/// the no-range fallback family (#2051): exactly two requests — the
+/// ranged probe, then the one fallback plain GET — and the error is
+/// unchanged.
 #[tokio::test]
 async fn probe_does_not_retry_4xx() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -695,9 +697,13 @@ async fn probe_does_not_retry_4xx() {
     assert_eq!(
         res,
         Err(HttpError::UnexpectedResponse { status: 404 }),
-        "4xx stops after one request"
+        "4xx stops after the ranged probe plus the one fallback"
     );
-    assert_eq!(hits.load(Ordering::Relaxed), 1, "4xx must not retry");
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        2,
+        "no backoff ladder for 4xx: the ranged probe + the single no-range fallback"
+    );
 }
 
 /// A probe answered `429` carrying `Retry-After` is retried with the
@@ -781,5 +787,99 @@ async fn probe_throttle_ladder_is_bounded_by_max_tries() {
         hits.load(Ordering::Relaxed),
         3,
         "attempts are bounded by --max-tries"
+    );
+}
+
+/// A server that rejects any Range header answers the ranged probe 416
+/// (out-of-table) — the probe retries ONCE without the Range header,
+/// classifies the plain GET's 200 + Content-Length with the no-range
+/// verdicts, and the source survives (upstream aria2 #2051).
+#[tokio::test]
+async fn range_rejecting_server_falls_back_to_plain_get() {
+    let ranged = Arc::new(AtomicUsize::new(0));
+    let plain = Arc::new(AtomicUsize::new(0));
+    let (ranged_c, plain_c) = (Arc::clone(&ranged), Arc::clone(&plain));
+    let app = Router::new().route(
+        "/f.bin",
+        get(move |headers: HeaderMap| async move {
+            if headers.contains_key(header::RANGE) {
+                ranged_c.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::RANGE_NOT_SATISFIABLE, "rejecting").into_response();
+            }
+            plain_c.fetch_add(1, Ordering::Relaxed);
+            // The probe never reads the body: a 1-byte body with its
+            // matching Content-Length is a full no-range answer.
+            (StatusCode::OK, [(header::CONTENT_LENGTH, "1")], "x").into_response()
+        }),
+    );
+    let addr = spawn(app).await;
+
+    let verdict = probe(addr, "/f.bin")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        matches!(verdict, ProbeVerdict::NoRangeWithLength(_)),
+        "the plain GET's no-range verdict classifies the source: {verdict:?}"
+    );
+    assert_eq!(ranged.load(Ordering::Relaxed), 1, "one ranged probe");
+    assert_eq!(plain.load(Ordering::Relaxed), 1, "one fallback plain GET");
+}
+
+/// A server that answered the ranged probe never sees the fallback:
+/// the plain-GET face is never hit.
+#[tokio::test]
+async fn a_range_capable_server_never_sees_the_fallback() {
+    let plain = Arc::new(AtomicUsize::new(0));
+    let plain_c = Arc::clone(&plain);
+    let app = Router::new().route(
+        "/f.bin",
+        get(move |headers: HeaderMap| async move {
+            if !headers.contains_key(header::RANGE) {
+                plain_c.fetch_add(1, Ordering::Relaxed);
+                return (StatusCode::INTERNAL_SERVER_ERROR, "must not be hit").into_response();
+            }
+            row1_response()
+        }),
+    );
+    let addr = spawn(app).await;
+
+    let verdict = probe(addr, "/f.bin")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(verdict, ProbeVerdict::RangeWithLength(_)));
+    assert_eq!(
+        plain.load(Ordering::Relaxed),
+        0,
+        "an answered ranged probe never triggers the no-range fallback"
+    );
+}
+
+/// An auth-family answer (401) keeps the deterministic drop: no
+/// no-range fallback (the item's exclusion — 401/403/407 have their own
+/// faces).
+#[tokio::test]
+async fn an_auth_answer_never_triggers_the_fallback() {
+    let plain = Arc::new(AtomicUsize::new(0));
+    let plain_c = Arc::clone(&plain);
+    let app = Router::new().route(
+        "/f.bin",
+        get(move |headers: HeaderMap| async move {
+            if !headers.contains_key(header::RANGE) {
+                plain_c.fetch_add(1, Ordering::Relaxed);
+            }
+            (StatusCode::UNAUTHORIZED, "auth").into_response()
+        }),
+    );
+    let addr = spawn(app).await;
+
+    assert_eq!(
+        probe(addr, "/f.bin").await,
+        Err(HttpError::UnexpectedResponse { status: 401 }),
+        "401 keeps the first-occurrence drop"
+    );
+    assert_eq!(
+        plain.load(Ordering::Relaxed),
+        0,
+        "an auth answer never triggers the no-range fallback"
     );
 }

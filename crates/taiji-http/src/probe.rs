@@ -386,7 +386,31 @@ pub async fn probe_uri(
                     );
                     tokio::time::sleep(backoff).await;
                 }
-                _ => return Err(e),
+                _ => {
+                    // A server that rejects any Range header answers the
+                    // ranged probe with a status a plain GET may not
+                    // produce: retry the probe once without the header
+                    // and classify from that response (upstream aria2
+                    // #2051). A server that answered the ranged probe
+                    // never sees the fallback.
+                    if probe_range_fallback_eligible(&e) {
+                        tracing::debug!(
+                            target: "taiji::http::probe",
+                            uri = %redact_str(uri),
+                            code = e.code(),
+                            "ranged probe rejected; retrying once without the Range header"
+                        );
+                        let followed = client.get_raw(uri, ctx).await?;
+                        if let Some(e) = client.proxy_gateway_error(
+                            followed.final_url.as_str(),
+                            followed.response.status().as_u16(),
+                        ) {
+                            return Err(e);
+                        }
+                        return classify(followed);
+                    }
+                    return Err(e);
+                }
             },
             ok => return ok,
         }
@@ -442,11 +466,51 @@ pub async fn probe_uri_waiting(
                     );
                     wait.wait(backoff, None).await;
                 }
-                _ => return Err(e),
+                _ => {
+                    // The same no-range fallback (upstream aria2
+                    // #2051); a server that answered the ranged probe
+                    // never sees it.
+                    if probe_range_fallback_eligible(&e) {
+                        tracing::debug!(
+                            target: "taiji::http::probe",
+                            uri = %redact_str(uri),
+                            code = e.code(),
+                            "ranged probe rejected; retrying once without the Range header"
+                        );
+                        let followed = client.get_raw(uri, ctx).await?;
+                        if let Some(e) = client.proxy_gateway_error(
+                            followed.final_url.as_str(),
+                            followed.response.status().as_u16(),
+                        ) {
+                            return Err(e);
+                        }
+                        return classify(followed);
+                    }
+                    return Err(e);
+                }
             },
             ok => return ok,
         }
     }
+}
+
+/// Whether the ranged probe's error may be retried once without the
+/// `Range` header ([`HttpClient::get_raw`], upstream aria2 #2051): a
+/// status a plain GET may not produce — `400` (a rejected/malformed
+/// request), `404`, `416`, and the `5xx` family. Auth-family answers
+/// (`401`/`403`/`407`) are not eligible — they have their own faces and
+/// keep the deterministic drop. A `416` whose `Content-Range` carried a
+/// verdict (`bytes */N`) exits as [`HttpError::BadRange`] or the
+/// empty-file verdict — the server answered the ranged probe, so the
+/// fallback is never seen; throttle answers ride the bounded ladder
+/// ([`probe_throttle_backoff`]).
+pub fn probe_range_fallback_eligible(e: &HttpError) -> bool {
+    matches!(
+        e,
+        HttpError::UnexpectedResponse {
+            status: 400 | 404 | 416 | 500..=599
+        }
+    )
 }
 
 /// The probe face's throttle verdict and its backoff: `429`/`503`

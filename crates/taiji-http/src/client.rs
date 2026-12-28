@@ -836,6 +836,17 @@ impl HttpClient {
         .await
     }
 
+    /// Probe-plane plain GET (no `Range` header; raw headers preserved,
+    /// the same identity policy): the probe face's no-range fallback —
+    /// a server that rejected the ranged probe with a status a plain
+    /// GET may not produce (400/404/416/5xx, upstream aria2 #2051) is
+    /// probed once without the header and classified from that
+    /// response's no-range verdicts.
+    pub async fn get_raw(&self, url: &str, ctx: &RequestCtx) -> Result<Followed, HttpError> {
+        self.execute(&self.raw, url, ctx, None, self.cfg.identity_encoding)
+            .await
+    }
+
     /// Manual redirect loop. `transport` is chosen by the caller
     /// (data-plane/probe-plane instance; the only difference is
     /// auto-decompression). The first hop carries the full credential

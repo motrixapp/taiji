@@ -10288,7 +10288,44 @@ async fn spawn_probe_script_origin(
                             let (s, e) = v.trim().split_once('-')?;
                             Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
                         });
-                    let Some((s, e)) = range else { return };
+                    // The probe face is a ranged request (bytes=0-0) or
+                    // a plain GET (the no-range fallback face): both
+                    // consume the script. A data-plane ranged request
+                    // gets a correct 206 slice.
+                    let Some((s, e)) = range else {
+                        probe_requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        let step = {
+                            let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str(
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                            None => {
+                                let mut resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n"
+                                );
+                                resp.push_str("Connection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                        }
+                    };
                     if s == 0 && e == 0 {
                         probe_requests
                             .lock()
@@ -10408,15 +10445,19 @@ async fn http_probe_429_once_then_good_completes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A probe answered `404` still drops the source on the first response
-/// (deterministic 4xx outside the throttle family — unchanged): the
-/// single-source task fails with `no_source` after exactly one probe.
+/// A probe answered `404` still fails the single-source task with
+/// `no_source`: outside the throttle family (no ladder), but after the
+/// one no-range fallback (#2051) — two probe-phase requests total, and
+/// the source is dropped when the fallback 404s too.
 #[tokio::test]
 async fn http_probe_404_drops_source_immediately() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-probe-404");
     let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin = spawn_probe_script_origin(Arc::new(body.clone()), vec![(404, None)]).await;
+    // Two 404 steps: the ranged probe, then the one no-range fallback —
+    // both deterministic answers drop the source.
+    let origin =
+        spawn_probe_script_origin(Arc::new(body.clone()), vec![(404, None), (404, None)]).await;
 
     let gid = gid_of(
         &call(
@@ -10460,8 +10501,8 @@ async fn http_probe_404_drops_source_immediately() {
     );
     assert_eq!(
         origin.probe_count(),
-        1,
-        "a 404 probe is not retried (the drop is immediate)"
+        2,
+        "no throttle ladder, but the one no-range fallback fires before the drop"
     );
 
     handle.shutdown().await;
@@ -10611,6 +10652,174 @@ async fn http_forced_deflate_fails_without_a_completed_file() {
         !dir.join("f.bin").exists(),
         "a failed task's final name must not appear (no encoded file on disk)"
     );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Range-allergic origin: any request carrying a `Range` header is
+/// answered `416` (no `Content-Range` — the out-of-table shape); a
+/// plain GET is answered `200` with Content-Length and the full body.
+struct RangeAllergicOrigin {
+    addr: std::net::SocketAddr,
+    ranged_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    plain_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl RangeAllergicOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn ranged_count(&self) -> usize {
+        self.ranged_hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    fn plain_count(&self) -> usize {
+        self.plain_hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_range_allergic_origin(body: Arc<Vec<u8>>) -> RangeAllergicOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let ranged_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let plain_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ranged_t, plain_t) = (Arc::clone(&ranged_hits), Arc::clone(&plain_hits));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, ranged_hits, plain_hits) =
+                (Arc::clone(&body), Arc::clone(&ranged_t), Arc::clone(&plain_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                // One request per connection: the answer closes it.
+                {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let ranged = head.to_ascii_lowercase().contains("range: bytes=");
+                    if ranged {
+                        ranged_hits
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        sock.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    plain_hits
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(std::time::Instant::now());
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n"
+                    );
+                    resp.push_str("Connection: close\r\n\r\n");
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body).await.ok();
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    RangeAllergicOrigin {
+        addr,
+        ranged_hits,
+        plain_hits,
+    }
+}
+
+/// A server that rejects any Range header does not lose the source
+/// (upstream aria2 #2051): the ranged probe's 416 is retried ONCE
+/// without the Range header, the plain GET's 200 + Content-Length
+/// gives the no-range verdicts, and the task completes
+/// single-connection with matching bytes. On the pre-fallback face the
+/// 416 dropped the source and the single-source task failed with
+/// `no_source`.
+#[tokio::test]
+async fn http_range_allergic_probe_falls_back_to_plain_get() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-fallback");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_range_allergic_origin(Arc::new(body.clone())).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(
+        origin.ranged_count(),
+        1,
+        "the ranged probe is asked once (the 416 triggers the fallback); plain asks: {}",
+        origin.plain_count()
+    );
+    // Two plain GETs: the probe's no-range fallback plus the degraded
+    // single-connection download itself (the no-range verdict downloads
+    // plain).
+    assert_eq!(origin.plain_count(), 2, "fallback probe + degraded download");
 
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;

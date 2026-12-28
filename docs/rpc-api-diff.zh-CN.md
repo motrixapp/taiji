@@ -904,10 +904,17 @@
   两参数同在时 `filename*` 胜出）；纯 `filename` 按字面取用（不做百分号
   解码），其引号串字节缺省按 ISO-8859-1 读，任务携带
   `--content-disposition-default-utf8=true` 时按 UTF-8 读（每下载面：
-  addUri 选项 / changeOption / CLI 旗标；随任务行创建时持久化，复用保持
-  其解码面；aria2 的 changeGlobalOption 位在 taiji 无对应面 —— 会话全局
-  默认不被消费）。头名字走与 URL 名相同的全量净化通道（带分隔符的头值
-  落为 `--dir` 内的单分量普通文件；净化后为空的名字回落 URL 名）。宽容
+  addUri 选项 / changeOption / CLI 旗标，并同其余 persist 族键一样由
+  `getOption` 回显；随任务行创建时持久化，复用保持其解码面；aria2 的
+  changeGlobalOption 位在 taiji 无对应面 —— 会话全局默认不被消费）。
+  头名字走与 URL 名相同的全量净化通道（带分隔符的头值落为 `--dir` 内的
+  单分量普通文件；净化后为空的名字回落 URL 名）。由哪个镜像裁定：合并
+  的 authoritative 记录 —— `Segmented` 计划取首个可分段源，否则
+  `SingleConnection` 取首个存活源（`taiji-http::probe::merge_probes`）
+  —— 应答不同名字的镜像不会在中途翻转任务名。`416 bytes */0` 空文件
+  合并没有探针记录，因此不带头名（与上游一致：`>= 300` 响应从不应用该
+  头，`HttpResponseCommand.cc:226-230`）；`200` 且 `Content-Length: 0`
+  则会使用头名。宽容
   形态差与"净化替代拒绝"差已登记于 `docs/compat/aria2-v1-deviations.yaml`
   （`cd-naming-tolerated-forms` / `cd-naming-sanitize-not-reject` /
   `cd-ext-unknown-charset-absent`）。名字只在首次激活裁一次：复用的任务

@@ -1158,13 +1158,20 @@ differences all fall under the following entries:
   absent per RFC 6266 §4.3; `filename*` wins when both parameters are present); a
   plain `filename` is taken literally (no percent-decoding) and its quoted bytes
   read ISO-8859-1 unless the task carries `--content-disposition-default-utf8=true`
-  (the per-download face: addUri options / changeOption / the CLI flag; persisted
-  with the row at creation, so a resume keeps its decode rule; aria2's
-  changeGlobalOption bit has no taiji face — the session-global default is not
-  consumed). The header name rides the same full sanitization channel as URL
-  names (a separator-bearing value lands as a single component inside `--dir`; a
-  name that sanitizes to nothing falls back to the URL name). The tolerance
-  differences and the sanitize-vs-reject difference are registered in
+  (the per-download face: addUri options / changeOption / the CLI flag, echoed back
+  by `getOption` like every persist-family key; persisted with the row at creation,
+  so a resume keeps its decode rule; aria2's changeGlobalOption bit has no taiji
+  face — the session-global default is not consumed). The header name rides the
+  same full sanitization channel as URL names (a separator-bearing value lands as
+  a single component inside `--dir`; a name that sanitizes to nothing falls back
+  to the URL name). Which mirror decides: the merge's authoritative record — the
+  first segmentable source in the `Segmented` plan, else the first alive source in
+  `SingleConnection` (`taiji-http::probe::merge_probes`) — mirrors answering
+  different names never flip the name. The `416 bytes */0` empty-file merge
+  carries no probe record and so no header name (matching upstream, which never
+  applies the header on a >= 300 response, `HttpResponseCommand.cc:226-230`);
+  a `200` with `Content-Length: 0` does use it. The tolerance differences and the
+  sanitize-vs-reject difference are registered in
   `docs/compat/aria2-v1-deviations.yaml` (`cd-naming-tolerated-forms` /
   `cd-naming-sanitize-not-reject` / `cd-ext-unknown-charset-absent`). The name is
   decided once, at first activation: a resumed task keeps its stored name even

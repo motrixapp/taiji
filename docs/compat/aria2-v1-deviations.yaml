@@ -283,19 +283,29 @@
   kind: known-deviation
   where: "taiji/crates/taiji-core/src/session/actor/http_task.rs:2318-2356"
   what: >-
-    服务器所择名的处置差:aria2 的 getContentDispositionFilename 用 detectDirTraversal + 分隔符检查
-    直接拒绝含路径分隔符/穿越形态/控制符的名字并回落 URL 名;Taiji 将头名字送入与 URL 名相同的全量
-    清洗通道(`< > : " | ? *`/控制符/分隔符 → `_`、保留名加缀、尾点尾空格剥除、按预算截断),
-    带路径的头值(如 filename="/etc/passwd")落为 --dir 内的单分量普通文件;清洗后为空的名字回落
-    URL 名(非回退名)。命名优先级 --out > 头名 > URL 名 > 回退,仅在首次激活裁一次:
-    复用的任务保持已存名(恢复响应带不同头亦不改名,aria2 determineFilename 仅在 fe->getPath()
-    为空时适用,同向)。
+    服务器所择名的处置差(按 aria2 解码面分层):缺省 ISO-8859-1 面 —— quoted-string 字节须过
+    isIso8859p1(util.cc:294,0x20-0x7e 或 >= 0xa0),C0/C1(0x80-0x9f)/DEL 任一即整体解析失败
+    并回落 URL 名;--content-disposition-default-utf8 面 —— UTF-8 DFA 放行 C1,
+    detectDirTraversal(util.cc:2162)仅查 0x00-0x1f 与 0x7f,分隔符检查不管 >= 0x80
+    (createSafePath 的 escapePath 非 MinGW 亦只转义 0x00-0x1f/0x7f),故该面 C0/DEL 被拒回落、
+    C1 被保留在名字里。taiji 两侧一致:解析层容忍全部字节(ISO 面按 latin-1 逐字节读),
+    全量清洗通道把每个 char::is_control 码点(C0/C1/DEL)映射为 `_`,路径分隔符/穿越形态同样
+    清洗而非拒绝 —— 带路径的头值(如 filename="/etc/passwd")落为 --dir 内的单分量普通文件;
+    清洗后为空的名字回落 URL 名(非回退名)。即:ISO 面 C0/C1/DEL、UTF-8 面 C0/DEL 的
+    "拒绝 vs 清洗" 与 UTF-8 面 C1 的 "保留 vs 清洗" 均为本条声明面。另:aria2 在解析缓冲处
+    截断至 1023 字节(util.cc:1571,std::array<char,1_k>),taiji 解析整个头值(线性)仅在
+    净化预算处截断(默认 247 字节)。命名优先级 --out > 头名 > URL 名 > 回退,仅在首次激活
+    裁一次:复用的任务保持已存名(恢复响应带不同头亦不改名,aria2 determineFilename 仅在
+    fe->getPath() 为空时适用,同向)。
   refs: >-
-    aria2-1.37.0 util.cc:1568-1600(getContentDispositionFilename 的 reject 面)与 util.cc:2162
-    (detectDirTraversal);HttpResponseCommand.cc:264(createSafePath 应用点,仅无 --out 时);
+    aria2-1.37.0 util.cc:294(isIso8859p1)、:1568-1600(getContentDispositionFilename 的
+    reject 面)、:1571(1KiB 解析缓冲)、:2162(detectDirTraversal)与 :2179(escapePath 的
+    转义域);HttpResponseCommand.cc:264(createSafePath 应用点,仅无 --out 时);
     taiji 侧 taiji_http::naming::sanitize_generated_name_checked(全量通道的 None 面)+
     http_task.rs 驱动命名点;pin 测试 http_path_bearing_header_lands_inside_dir /
-    http_resumed_task_keeps_its_stored_name(taiji-core session::actor::tests::http)
+    http_resumed_task_keeps_its_stored_name / http_c1_byte_under_utf8_face_sanitizes_to_
+    underscore(taiji-core session::actor::tests::http)与 c1_quoted_bytes_parse_per_face
+    (taiji-http content_disposition::tests)
 
 - id: cd-ext-unknown-charset-absent
   kind: known-deviation

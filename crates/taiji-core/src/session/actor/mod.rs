@@ -774,7 +774,10 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
     // by "\n"; each line "Name: value". Key present = whole-table
     // replacement (incremental semantics counted per key, not accumulated
     // onto the baseline). The fold face = a cumulative key (import
-    // manifests join into a single value in serialized order).
+    // manifests join into a single value in serialized order). A
+    // `User-Agent` line here yields to the `user-agent` option when both
+    // are set (one User-Agent per request; the option wins, the line is
+    // dropped — upstream aria2 #2272).
     OptionDecl::table_row(
         "header",
         OptionFace::http_runtime().folding().accumulating(),
@@ -1097,7 +1100,9 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
         }),
     ),
     // Fold slot (the fold_imported_options request-identity domain): the
-    // UA default is left to the client layer.
+    // UA default is left to the client layer. When a `User-Agent` line
+    // coexists in `header`, this option wins and the line is dropped (one
+    // User-Agent per request; upstream aria2 #2272).
     OptionDecl::table_row(
         "user-agent",
         OptionFace::http_runtime().folding(),

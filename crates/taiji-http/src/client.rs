@@ -1207,6 +1207,20 @@ impl HttpClient {
             if !keep_credentials && is_credential_header(name) {
                 continue;
             }
+            // Exactly one User-Agent per request (reqwest appends
+            // same-name headers — a `User-Agent` line among the custom
+            // headers stacked over the dedicated option's value makes
+            // strict HTTP/2 servers reject the request; upstream aria2
+            // #2272): the dedicated `user-agent` option wins, the
+            // header line is dropped (logged, never silently). Without
+            // the option the header line is the UA fact and travels.
+            if ctx.user_agent.is_some() && name.eq_ignore_ascii_case("user-agent") {
+                tracing::debug!(
+                    target: "taiji::http::client",
+                    "dropping the User-Agent header line: the user-agent option wins"
+                );
+                continue;
+            }
             rb = apply_header(rb, name, value);
         }
         if keep_credentials && extra_auth.is_none() {

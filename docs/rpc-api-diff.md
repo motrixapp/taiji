@@ -1171,8 +1171,13 @@ differences all fall under the following entries:
   backoff pace (throttling waits = a server protocol signal), and `--retry-wait`
   does not override the server value (client backoff parameters and server protocol
   signals are different domains); without the header the default pace is unchanged.
-  A probe-phase 429 still stops on the first occurrence (probing has no backoff
-  loop). The AIMD 429-Throttled reduction multiplier coexists with the polite wait.
+  A probe answered `429`/`503` (and a bare `408`/`5xx`) is retried with its
+  backoff — a clamped `Retry-After` wins — up to the task's `--max-tries`
+  budget before the source is dropped, and a task whose every source is
+  throttled waits the clamped `Retry-After` and re-probes (bounded rounds)
+  instead of failing on the first response; `4xx` outside the throttle family
+  keeps the first-occurrence drop (upstream aria2 #2295/#1421). The AIMD
+  429-Throttled reduction multiplier coexists with the polite wait.
   The degraded single-connection path shares the tolerance: a 429/503 (and any
   408/5xx) answered to the degraded stream restarts the stream (wait = the
   clamped `Retry-After` or the restart backoff, bounded by the restart budget;
@@ -1188,7 +1193,14 @@ differences all fall under the following entries:
   `http_degraded_503_once_then_correct_completes` +
   `http_degraded_429_waits_retry_after_then_completes` +
   `http_degraded_403_fails_immediately` +
-  `http_degraded_persistent_503_fails_after_budget`.
+  `http_degraded_persistent_503_fails_after_budget`. Anchors (probe face):
+  `taiji-http::probe` (`probe_throttle_backoff`, the bounded ladder in
+  `probe_uri`/`probe_uri_waiting`, the classification rows in `classify`);
+  e2e anchored tests = `probe_429_with_retry_after_is_retried` +
+  `probe_throttle_ladder_is_bounded_by_max_tries` +
+  `probe_does_not_retry_4xx` (the unchanged deterministic drop) +
+  `http_probe_429_once_then_good_completes` +
+  `http_probe_404_drops_source_immediately`.
 - **Content-Disposition naming (on by default; an aria2 behavior taiji had not
   implemented at all)**: the terminal response's `Content-Disposition` header names
   the download when no `--out` was given — precedence `--out` > header name > URL

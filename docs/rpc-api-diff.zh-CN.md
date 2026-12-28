@@ -912,8 +912,13 @@
   （上限 = RetryPolicy.max_wait，规格 §4.1 退避封顶；防恶意服务器吊死
   我们）。语义：**服务器值优先**于默认退避节奏（节流等待 = 服务器协议
   信号），且 `--retry-wait` 不覆盖服务器值（客户端退避参数与服务器
-  协议信号是不同域）；无该头时默认节奏不变。探测期 429 仍在首次即停
-  （探测没有退避环）。AIMD 的 429-Throttled 缩减乘子与礼貌等待并存。
+  协议信号是不同域）；无该头时默认节奏不变。探测被答 `429`/`503`
+  （以及裸 `408`/`5xx`）时按其退避重试 —— 有可解析 `Retry-After` 则
+  用钳制后的服务器值 —— 直至任务的 `--max-tries` 预算耗尽才弃源；当
+  每一个源都被节流时，任务等待钳制后的 `Retry-After` 并重新探测
+  （有界轮次）而非在首次回答即失败；节流族之外的 `4xx` 保持首次即弃
+  （上游 aria2 #2295/#1421）。AIMD 的 429-Throttled 缩减乘子与礼貌
+  等待并存。
   降级单连接路径共享同一容忍度：降级流收到 429/503（以及任意
   408/5xx）时重启该流（等待 = 钳制后的 `Retry-After` 或重启退避，
   受重启预算约束；重启从零开始）而非在首次回答即失败 —— 其余 4xx
@@ -928,7 +933,14 @@
   + `http_degraded_503_once_then_correct_completes` +
   `http_degraded_429_waits_retry_after_then_completes` +
   `http_degraded_403_fails_immediately` +
-  `http_degraded_persistent_503_fails_after_budget`。
+  `http_degraded_persistent_503_fails_after_budget`。探测面锚点：
+  `taiji-http::probe`（`probe_throttle_backoff`、`probe_uri`/
+  `probe_uri_waiting` 中的有界阶梯、`classify` 的分类行）；e2e 锚定
+  测试 = `probe_429_with_retry_after_is_retried` +
+  `probe_throttle_ladder_is_bounded_by_max_tries` +
+  `probe_does_not_retry_4xx`（不变的确定性弃源）+
+  `http_probe_429_once_then_good_completes` +
+  `http_probe_404_drops_source_immediately`。
 - **Content-Disposition 命名（默认开启；aria2 有而 taiji 此前完全未实现
   的行为）**：无 `--out` 时，终响应的 `Content-Disposition` 头为下载命名
   —— 优先级 `--out` > 头名 > URL 名 > 回退（上游同法应用该头：

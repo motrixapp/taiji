@@ -5328,6 +5328,8 @@ async fn probe_ftp_source(
         accept_ranges: probe.resume_supported,
         encoding: None,
         content_type: None,
+        // FTP carries no Content-Disposition (an HTTP-only header).
+        content_disposition: None,
     };
     match probe.validator.total_len {
         None => Err(HttpError::Transport(

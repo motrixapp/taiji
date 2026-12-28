@@ -21,14 +21,18 @@ Basic（`--rpc-secret` / `--rpc-user` + `--rpc-passwd`）；未设凭据时只�
   `--rpc-allow-origin-all` 显式放行任意 Origin（用户显式选择，与 CORS
   一致）。用于阻止其他 origin 的页面向回环 daemon 直发简单 POST 或升级
   跨站 WebSocket。
-- **匿名 Host 门**：未配置 `--rpc-secret` 且未配置 Basic 凭据时（即只绑
-  回环的形态），`Host` 头未指向回环监听名的请求以 403 拒绝 —— 受理形态
-  为 `localhost`（ASCII 大小写不敏感）、`127.0.0.0/8` 字面量、`::1` 字面
-  量，均可带可选端口。拒绝消息给出 Host 值与两条出路：用回环名访问
-  daemon，或设置 `--rpc-secret`（此后任意 Host 均受理）。此门关闭 DNS
-  rebinding 读面（自身域名解析到 `127.0.0.1` 的页面，在浏览器看来是同
-  源的，可读取 `tellStatus`/`getOption`/`/metrics`）。已配置凭据的部署
-  不受影响；缺失 `Host` 头（进程内请求）放行。
+- **匿名 authority 门**：未配置 `--rpc-secret` 且未配置 Basic 凭据时（即
+  只绑回环的形态），authority 未指向回环监听名的请求以 403 拒绝 —— 受理
+  形态为 `localhost`（ASCII 大小写不敏感）、`127.0.0.0/8` 字面量、`::1`
+  字面量，均可带可选端口。受检 authority 取请求 URI 的 authority（HTTP/2
+  `:authority` 或 HTTP/1 绝对形式 request-target —— RFC 9112 §3.2.2），
+  否则取 `Host` 头；两种形态同时出现且不一致的请求拒绝，重复 `Host` 头
+  的请求同样拒绝（RFC 7230 §5.4）。拒绝消息给出 authority 值与出路：用
+  回环名访问 daemon，或设置凭据 —— `--rpc-secret` 或 Basic（`--rpc-user`
+  与 `--rpc-passwd`；此后任意 authority 均受理）。此门关闭 DNS rebinding
+  读面（自身域名解析到 `127.0.0.1` 的页面，在浏览器看来是同源的，可读取
+  `tellStatus`/`getOption`/`/metrics`）。已配置凭据的部署不受影响；两种
+  authority 形态皆无（进程内请求）放行。
 
 ## API 命名面（任一时刻只有一面）
 

@@ -1052,17 +1052,22 @@ aria2 无对应守卫面；差异方向 = taiji 安全增强）。锚点：
   本门之前只有 WS 升级有该检查 —— 其他 origin 的页面向回环 daemon 直发
   简单 POST 的驱动面是敞开的（aria2 #1752 残留；aria2 无任何 Origin
   检查）。门在 Basic 门之前运行，403 不消耗未授权延迟。
-- **匿名形态 Host 门（fail-closed）**：未配置 `--rpc-secret` 且未配置
-  Basic 凭据时（即只绑回环的形态），`POST /jsonrpc`、WS 升级与
-  `/metrics` 只受理 `Host` 头指向回环监听名的请求 —— `localhost`
-  （ASCII 大小写不敏感）、`127.0.0.0/8` 字面量、`::1` 字面量，均可带可
-  选端口；其余 `Host` 一律 403，拒绝消息给出 Host 值与两条出路（用回环
-  名访问 daemon，或设置 `--rpc-secret`）。缺失 `Host`（进程内请求；
-  hyper 本身拒绝无 Host 的 HTTP/1.1）放行；已配置凭据的部署不受影响。
-  方向：taiji 安全增强，关闭 DNS rebinding 读面（自身域名解析到
-  127.0.0.1 的页面，在浏览器看来是同源的，可读取
+- **匿名形态 authority 门（fail-closed）**：未配置 `--rpc-secret` 且未配置
+  Basic 凭据时（即只绑回环的形态），`POST /jsonrpc`、WS 升级与 `/metrics`
+  只受理指向回环监听名的受检 authority —— `localhost`（ASCII 大小写不敏
+  感）、`127.0.0.0/8` 字面量、`::1` 字面量，均可带可选端口；受检
+  authority 取请求 URI 的 authority（HTTP/2 `:authority`，或 HTTP/1 绝对
+  形式 request-target —— RFC 9112 §3.2.2），否则取 `Host` 头（hyper 1.x
+  把 `:authority` 映射进请求 URI；h2 crate 从不把它呈现为 `Host` 头）。
+  其余 authority 一律 403，拒绝消息给出值与出路（用回环名访问 daemon，或
+  设置凭据：`--rpc-secret` 或 Basic `--rpc-user` + `--rpc-passwd`）。
+  传输完整性拒绝作用于所有面：重复 `Host` 头（RFC 7230 §5.4 —— hyper 不
+  强制，门不得按头的先后顺序裁决）与两种形式各指一处、互不一致的
+  authority。两种 authority 形态皆无（进程内请求）放行；已配置凭据的部
+  署不受回环臂影响。方向：taiji 安全增强，关闭 DNS rebinding 读面（自身
+  域名解析到 127.0.0.1 的页面，在浏览器看来是同源的，可读取
   `tellStatus`/`getOption`/`/metrics`；aria2 无任何 Host 检查）。锚：
-  `taiji-rpc::server`（`origin_gate`/`host_gate`/
+  `taiji-rpc::server`（`origin_gate`/`host_gate`/`checked_authority`/
   `host_header_names_loopback`）。
 - **多客户端语义**：单一会话共享一个队列 —— 多客户端以相同凭据连接
   时，看到并操作**同一**任务集/全局选项；无租户隔离，无每客户端队列

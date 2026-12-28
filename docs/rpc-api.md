@@ -21,17 +21,24 @@ Transport guards applied to `POST /jsonrpc`, the WebSocket upgrade, and
   opt-in, consistent with CORS). This keeps a page on another origin from
   driving simple POSTs at the loopback daemon or upgrading a cross-site
   WebSocket.
-- **Anonymous Host gate**: when neither `--rpc-secret` nor Basic credentials
-  are configured (the form that binds loopback only), requests whose `Host`
-  header does not name the loopback listener are refused with 403 —
-  accepted forms are `localhost` (ASCII case-insensitive), a `127.0.0.0/8`
-  literal, or the `::1` literal, each with an optional port. The refusal
-  message names the `Host` value and the two ways forward: reach the daemon
-  by its loopback name, or set `--rpc-secret` (any `Host` is then served).
-  This closes the DNS-rebinding read face (a page whose own hostname
-  resolves to `127.0.0.1` reads `tellStatus`/`getOption`/`/metrics`
-  same-origin from the browser's point of view). Authenticated deployments
-  are untouched; a missing `Host` header (in-process requests) is allowed.
+- **Anonymous authority gate**: when neither `--rpc-secret` nor Basic
+  credentials are configured (the form that binds loopback only), requests
+  whose authority does not name the loopback listener are refused with 403
+  — accepted forms are `localhost` (ASCII case-insensitive), a
+  `127.0.0.0/8` literal, or the `::1` literal, each with an optional port.
+  The checked authority is the request URI's authority when the request
+  names one (an HTTP/2 `:authority`, or an absolute-form HTTP/1
+  request-target — RFC 9112 §3.2.2), else the `Host` header; a request
+  naming the authority in both forms that disagree is refused, and so is a
+  request with duplicate `Host` headers (RFC 7230 §5.4). The refusal
+  message names the authority value and the ways forward: reach the daemon
+  by its loopback name, or set credentials — `--rpc-secret` or Basic
+  (`--rpc-user` with `--rpc-passwd`; any authority is then served). This
+  closes the DNS-rebinding read face (a page whose own hostname resolves
+  to `127.0.0.1` reads `tellStatus`/`getOption`/`/metrics` same-origin
+  from the browser's point of view). Authenticated deployments are
+  untouched; a request with neither authority form (in-process requests)
+  is allowed.
 
 ## API Naming Surface (one surface at any given moment)
 

@@ -39,10 +39,11 @@
 #
 # 【统计快照】2026-11-10 创建,共 46 条;2026-11-14 Phase C 台账接线扩至 56 条:
 #   known-deviation 24 · taiji-extension 28 · fold 2 · test-gating 2
-#   2026-12-28 增 2 条 known-deviation(metalink-url-bittorrent-type,
+#   2026-12-28 增 3 条 known-deviation(metalink-url-bittorrent-type,
 #   url type=bittorrent 从 HTTP 镜像集剔除;file-allocation-declared-
-#   not-accepted,--file-allocation 声明为不受理)。实际总数以文件内
-#   `- id:` 计数为准(历史快照数字已滞后)
+#   not-accepted,--file-allocation 声明为不受理;seeding-deleted-
+#   payload-fails-out,缺载荷 seeding 任务以 error 终态)。实际总数以
+#   文件内 `- id:` 计数为准(历史快照数字已滞后)
 #   2026-11-14 扩条(Phase C 差分测试改为按本台账 id 豁免):新增 9 条
 #   known-deviation(method-face-missing / echo-shared-value-faces /
 #   getoption-echo-face / http-option-invalid-tightening /
@@ -66,7 +67,8 @@
 
 # ------------------------------------------------------------------------------
 # kind: known-deviation(2026-12-28 增 metalink-url-bittorrent-type、
-#   file-allocation-declared-not-accepted 两条;组内条数以 `- id:` 计数为准)
+#   file-allocation-declared-not-accepted、seeding-deleted-payload-fails-out
+#   三条;组内条数以 `- id:` 计数为准)
 #   —— taiji 与 aria2 之间的已声明行为分歧
 #   组内口径注(2026-11-10 复核):其中 2 条(seed-check-sticky-latch、
 #   peer-status-am-choking-live-bool)为对齐锚(alignment pin)——行为与 aria2 一致、
@@ -346,6 +348,14 @@
     metalink `<url type="bittorrent">`(v3 写法的 torrent 引用)的处置差(方向:taiji 保护性差异,非对齐):参考侧 url@type→TYPE_BITTORRENT 的映射只存在于 Metalink v3 解析器(MetalinkParserStateV3Impl.cc:375 对属性调 setTypeOfResource;映射本体 MetalinkParserController.cc:194-215),而 taiji 在解析面即拒绝 v3 文档(UnsupportedVersion),可展开的只有 v4;v4 里参考侧完全不消费 url@type(V4 url 臂只读 location/priority,MetalinkParserStateV4Impl.cc:151-184),有效类型由 URI scheme 推导(setURLOfResource 对 TYPE_UNKNOWN 回退 setTypeOfResource(scheme),MetalinkParserController.cc:184-193)——即在 taiji 接受的唯一文档类别里,参考侧把 type="bittorrent" 的 URL 按 https scheme 当载荷镜像下载(等同 taiji 修复前的错文件缺陷)。taiji 作为模型扩展(Url::url_type)消费该属性:ASCII 去空白 + ASCII 大小写不敏感地匹配 bittorrent/torrent,命中即从 HTTP 镜像集剔除并警告提示改用 <metaurl mediatype="torrent">(taiji 的镜像面没有 torrent 路由缝;仅剩该形态 URL 的条目走既有空镜像路径,不产出任务);其余任何值(含缺失)与参考一致按 scheme 选取镜像。
   refs: >-
     参考锚 MetalinkParserStateV3Impl.cc:375(type 属性进 setTypeOfResource)、MetalinkParserController.cc:184-193(scheme 回退)与 194-215(映射表,v3-only 可达)、MetalinkParserStateV4Impl.cc:151-184(V4 url 臂无 type 读取);taiji 侧 crates/taiji-metalink/src/parser.rs:799-808(v3 拒绝)、taiji-metalink/src/model.rs(Url::url_type 逐字保留)、taiji-metalink/src/parser.rs(url@type 解析)、taiji-rpc/src/metalink.rs(trim+大小写不敏感剔除);测试 taiji-rpc/src/metalink.rs bittorrent_typed_url_is_not_downloaded_as_payload(精确/混合大小写/带空白拼写均零任务;type="http" 与缺失值保持镜像)、taiji-metalink/src/parser.rs url_type_attribute_is_kept;docs/rpc-api-diff.md §6(展开语义条)
+
+- id: seeding-deleted-payload-fails-out
+  kind: known-deviation
+  where: "taiji/crates/taiji-engine/src/serve_health.rs:24-38"
+  what: >-
+    种子任务载荷文件被删除后的处置差(方向:taiji 主动终态,aria2 恒保活):aria2 对 payload 缺失的 seeding 任务保持运行并对每个请求按 BEP 3 回 reject(aria2 issue #1394 残留面;读侧错误面已先行对齐——缺文件是显式错误而非零缓冲);taiji 在 1s seeding tick 评估 serve-health 窗口,60s 窗口(SERVE_HEALTH_WINDOW,与 autosave 周期同尺度)内全部 serving read 均以 NotFound 失败且至少 4 次(SERVE_HEALTH_MIN_FAILURES;阈值 ≥2 保证单次瞬时错误永不触发,窗口重置使跨窗失败不累计;任一 served read 在窗即不触发——含未链接文件的缓存句柄仍在出种的形态)时,任务以 EngineEnd::Failed 结束并携带缺失文件路径——会话呈现 status=error + errorMessage,而非一个什么都不出种的"健康"seeder;下载相位与已配置凭据的部署不受影响(探针只挂 seeding FaceSource)。
+  refs: >-
+    crates/taiji-engine/src/serve_health.rs(探针 + 窗口决策与常量);crates/taiji-engine/src/run/tick.rs(handle_seed_tick 的 poll 接线,completed 门);crates/taiji-engine/src/faces.rs FaceSource(note_read/read_batch 计数面,经 attach_seeding_sources 两条完成路径挂载);测试 crates/taiji-engine/src/tests.rs serve_health_fails_a_seeding_task_whose_payload_reads_all_not_found(满窗触发并点名文件;混合/单次/不足阈值/跨窗各行静默);前提锚 crates/taiji-store/src/torrent_writer.rs read_missing_file_errors_while_eof_stays_sparse_zero(缺文件读=显式错误);终态投影 crates/taiji-core/src/magnet.rs(EngineEnd::Failed → TorrentState::Error);docs/design/engine.md §progress.rs(声明句)
 
 - id: file-allocation-declared-not-accepted
   kind: known-deviation

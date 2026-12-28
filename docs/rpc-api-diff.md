@@ -1348,20 +1348,29 @@ surface; the difference direction = taiji security enhancements). Anchors:
   at the loopback daemon (aria2 issue #1752 residual; aria2 has no Origin
   check anywhere). The gates precede the Basic gate, so a 403 never consumes
   the unauthorized delay.
-- **Anonymous-form Host gate (fail-closed)**: when neither `--rpc-secret` nor
-  Basic credentials are configured (the form that binds loopback), `POST
-  /jsonrpc`, the WS upgrade, and `/metrics` answer only to a `Host` header
-  naming the loopback listener — `localhost` (ASCII case-insensitive), a
-  `127.0.0.0/8` literal, or the `::1` literal, each with an optional port;
-  any other `Host` is refused with 403 and a message naming the `Host` value
-  and the two ways forward (reach the daemon by its loopback name, or set
-  `--rpc-secret`). Missing `Host` (in-process requests; hyper rejects
-  HTTP/1.1 without Host) is allowed; authenticated deployments are untouched.
-  Direction: taiji security enhancement closing the DNS-rebinding read face
-  (a page whose own hostname resolves to 127.0.0.1 reads
-  `tellStatus`/`getOption`/`/metrics` same-origin from the browser's point of
-  view; aria2 has no Host check). Anchor: `taiji-rpc::server`
-  (`origin_gate`/`host_gate`/`host_header_names_loopback`).
+- **Anonymous-form authority gate (fail-closed)**: when neither `--rpc-secret`
+  nor Basic credentials are configured (the form that binds loopback), `POST
+  /jsonrpc`, the WS upgrade, and `/metrics` answer only to a checked
+  authority naming the loopback listener — `localhost` (ASCII
+  case-insensitive), a `127.0.0.0/8` literal, or the `::1` literal, each
+  with an optional port; the checked authority is the request URI's
+  authority when the request names one (an HTTP/2 `:authority`, or an
+  absolute-form HTTP/1 request-target — RFC 9112 §3.2.2), else the `Host`
+  header (hyper 1.x maps `:authority` into the request URI; the h2 crate
+  never surfaces it as a `Host` header). Any other authority is refused
+  with 403 and a message naming the value and the ways forward (reach the
+  daemon by its loopback name, or set credentials: `--rpc-secret` or Basic
+  `--rpc-user` + `--rpc-passwd`). Transport-integrity refusals run on every
+  face: duplicate `Host` headers (RFC 7230 §5.4 — hyper does not enforce
+  it, and a gate must not be adjudicable by header order) and an authority
+  named twice in disagreeing forms. A request with neither authority form
+  (in-process requests) is allowed; authenticated deployments are untouched
+  by the loopback arm. Direction: taiji security enhancement closing the
+  DNS-rebinding read face (a page whose own hostname resolves to 127.0.0.1
+  reads `tellStatus`/`getOption`/`/metrics` same-origin from the browser's
+  point of view; aria2 has no Host check). Anchor: `taiji-rpc::server`
+  (`origin_gate`/`host_gate`/`checked_authority`/
+  `host_header_names_loopback`).
 - **Multi-client semantics**: a single session shares one queue — when multiple
   clients connect with the same credentials they see and operate on the **same**
   task set / global options; no tenant isolation, no per-client queue (consistent

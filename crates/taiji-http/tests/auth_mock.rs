@@ -609,11 +609,14 @@ async fn slow_tail_read_idle_times_out() {
 
 // ---------- 429 ----------
 
-/// 429 is an out-of-table status (no dedicated arm in aria2's status
-/// switch → EX_BAD_STATUS fallback): fails in one shot, no retry (4xx
-/// is not Transport-class).
+/// A probe answered `429` carrying `Retry-After` rides the bounded
+/// throttle ladder (upstream aria2 #2295/#1421): retried within
+/// `--max-tries` honoring the clamped server wait, and the budget's
+/// last throttle answer surfaces as the error. 4xx outside the
+/// throttle family (401/403/404) keeps the deterministic
+/// first-occurrence drop.
 #[tokio::test]
-async fn status_429_fails_immediately_without_retry() {
+async fn status_429_is_retried_by_the_probe_throttle_ladder() {
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
     let app = Router::new().route(
@@ -631,13 +634,26 @@ async fn status_429_fails_immediately_without_retry() {
     let base = spawn(app).await;
 
     let mut cfg = ClientConfig::default();
-    cfg.retry.max_tries = 5; // 4xx is not Transport-class → retry does not engage
+    cfg.retry.max_tries = 2; // the ladder: the first probe + one retry
     let cl = HttpClient::new(cfg).unwrap_or_else(|e| panic!("client: {e}"));
+    let started = std::time::Instant::now();
     let res = probe_uri(&cl, &format!("{base}/f.bin"), &RequestCtx::default()).await;
     assert_eq!(
         res,
-        Err(HttpError::UnexpectedResponse { status: 429 }),
-        "429 = an out-of-table status propagates verbatim"
+        Err(HttpError::RetryAfter {
+            status: 429,
+            after_secs: 1
+        }),
+        "429 + Retry-After surfaces as the throttle answer at the budget's end"
     );
-    assert_eq!(hits.load(Ordering::Relaxed), 1, "4xx must not retry");
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        2,
+        "the ladder bounds the attempts at --max-tries"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "the retry waited the clamped Retry-After, got {elapsed:?}"
+    );
 }

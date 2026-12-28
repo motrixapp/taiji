@@ -33,7 +33,10 @@ use taiji_io::mse::{self, MseError, Prefixed, Sniff};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::peer::handshake_accept_any_per_peer;
+use crate::peer::{
+    FaceCandidate, handshake_accept_any, handshake_accept_any_per_peer,
+    handshake_accept_plain_per_peer,
+};
 use crate::peer_wire::{Handshake, PeerWireError, Reserved};
 
 // Policy/transport types are re-exported with this module's public
@@ -156,32 +159,14 @@ pub struct Accepted<S> {
 /// require-crypto is on); otherwise run the MSE receive handshake
 /// (multi-candidate req2/req3 matching) -> complete the legacy BT
 /// handshake over the negotiated transparent stream. The legacy path pays
-/// no MSE cost (a 20B read plus one memcmp-shaped check, `MSEHandshake.cc`).
+/// no MSE cost (a 20B read plus one memcmp-shaped check, `MSEHandshake.cc`)
+/// and no per-connection allocation beyond the main-era shape.
 /// All candidates share one own peer id; use [`accept_any_per_peer`] when
 /// each face keeps its own.
 pub async fn accept_any<S>(
     stream: S,
     my_peer_id: &[u8; 20],
     candidates: &[([u8; 20], Reserved)],
-    policy: CryptoPolicy,
-    timeout: Duration,
-) -> Result<Accepted<S>, AcceptError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let candidates: Vec<_> = candidates
-        .iter()
-        .map(|(ih, reserved)| (*ih, *reserved, *my_peer_id))
-        .collect();
-    accept_any_per_peer(stream, &candidates, policy, timeout).await
-}
-
-/// [`accept_any`] with a per-candidate own peer id: the BT handshake
-/// reply uses the peer id of the candidate its info_hash matched (the
-/// metadata phase keeps one own id per magnet face on a shared listener).
-pub async fn accept_any_per_peer<S>(
-    stream: S,
-    candidates: &[([u8; 20], Reserved, [u8; 20])],
     policy: CryptoPolicy,
     timeout: Duration,
 ) -> Result<Accepted<S>, AcceptError>
@@ -196,7 +181,7 @@ where
                 return Err(AcceptError::LegacyRejected);
             }
             let (stream, matched, handshake) =
-                handshake_accept_any_per_peer(stream, candidates, timeout).await?;
+                handshake_accept_any(stream, my_peer_id, candidates, timeout).await?;
             Ok(Accepted {
                 stream: PeerStream::Legacy(stream),
                 matched,
@@ -205,11 +190,73 @@ where
             })
         }
         Sniff::Encrypted => {
-            let hashes: Vec<[u8; 20]> = candidates.iter().map(|(ih, _, _)| *ih).collect();
+            let hashes: Vec<[u8; 20]> = candidates.iter().map(|(ih, _)| *ih).collect();
             let (negotiated, _) = mse::receive(stream, &hashes, policy, timeout).await?;
             // The BT handshake inside the MSE payload: the IA is already
             // pre-seeded with plaintext, so reuse the multi-candidate
             // accept.
+            let (stream, matched, handshake) =
+                handshake_accept_any(negotiated.stream, my_peer_id, candidates, timeout).await?;
+            tracing::debug!(target: LOG_TARGET, crypto = ?negotiated.crypto, "accepted encrypted peer");
+            Ok(Accepted {
+                stream: PeerStream::Encrypted(Box::new(stream)),
+                matched,
+                handshake,
+                crypto: negotiated.crypto,
+            })
+        }
+        // peek_sniff only returns after reading 1+pstr.len() bytes, so
+        // NeedMore is unreachable; defensively mapped to EOF.
+        Sniff::NeedMore => Err(MseError::Eof.into()),
+    }
+}
+
+/// [`accept_any`] with a per-candidate face row
+/// ([`crate::peer::handshake::FaceCandidate`]): the BT handshake reply
+/// uses the peer id of the candidate its info_hash matched (the metadata
+/// phase keeps one own id per magnet face on a shared listener), and the
+/// plaintext entry enforces the matched face's policy before the reply —
+/// a face that requires crypto rejects a legacy handshake with
+/// [`AcceptError::LegacyRejected`] without writing anything, exactly like
+/// the single-id face under a requiring policy.
+pub async fn accept_any_per_peer<S>(
+    stream: S,
+    candidates: &[FaceCandidate],
+    policy: CryptoPolicy,
+    timeout: Duration,
+) -> Result<Accepted<S>, AcceptError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (stream, sniff) = mse::peek_sniff(stream, legacy_pstr(), timeout).await?;
+    match sniff {
+        Sniff::Legacy => {
+            if policy.require_crypto {
+                tracing::debug!(target: LOG_TARGET, "rejecting legacy handshake (require-crypto)");
+                return Err(AcceptError::LegacyRejected);
+            }
+            let (stream, matched, handshake) =
+                handshake_accept_plain_per_peer(stream, candidates, timeout)
+                    .await
+                    .map_err(|e| match e {
+                        PeerWireError::LegacyRejected => AcceptError::LegacyRejected,
+                        other => AcceptError::Wire(other),
+                    })?;
+            Ok(Accepted {
+                stream: PeerStream::Legacy(stream),
+                matched,
+                handshake,
+                crypto: CryptoLevel::Plain,
+            })
+        }
+        Sniff::Encrypted => {
+            let hashes: Vec<[u8; 20]> = candidates.iter().map(|(ih, _, _, _)| *ih).collect();
+            let (negotiated, _) = mse::receive(stream, &hashes, policy, timeout).await?;
+            // The BT handshake inside the MSE payload: the IA is already
+            // pre-seeded with plaintext, so reuse the multi-candidate
+            // accept (the caller has proven infohash knowledge, so no
+            // face-policy rejection applies here; the negotiated level is
+            // checked by the caller).
             let (stream, matched, handshake) =
                 handshake_accept_any_per_peer(negotiated.stream, candidates, timeout).await?;
             tracing::debug!(target: LOG_TARGET, crypto = ?negotiated.crypto, "accepted encrypted peer");

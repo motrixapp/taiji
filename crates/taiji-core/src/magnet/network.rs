@@ -503,35 +503,41 @@ fn accept_one(
         let _permit = permit;
         let accept = async {
             // Shared-listener sniff rule: require_crypto is held off so a
-            // legacy handshake still reveals its infohash; the matched
-            // face's policy rejects below (the legacy arm of
-            // `ReceiverMSEHandshakeCommand.cc` runs the same check after
-            // identification). min_level still drives the MSE level
-            // selection, so an arc4 minimum cannot negotiate down to plain.
+            // mixed listener can still serve the non-requiring faces; the
+            // matched face's policy rejects a plaintext handshake inside
+            // the seam BEFORE the reply is written — a plaintext probe
+            // gets zero bytes whether or not the infohash matches, the
+            // same as the engine's inbound face
+            // (`ReceiverMSEHandshakeCommand.cc:100`). min_level still
+            // drives the MSE level selection, so an arc4 minimum cannot
+            // negotiate down to plain.
             let sniff = taiji_bt::mse::CryptoPolicy {
                 require_crypto: false,
                 min_level: listener_crypto.min_level,
             };
+            // The snapshot is owned because a mutex guard must not be held
+            // across the accept's await points; one small per-connection
+            // copy bounded by the face count.
             let rows = crate::lock(&candidates).clone();
-            let faces: Vec<_> = rows
-                .iter()
-                .map(|(hash, reserved, own_id, _)| (*hash, *reserved, *own_id))
-                .collect();
             let accepted =
-                taiji_bt::mse::accept_any_per_peer(stream, &faces, sniff, Duration::from_secs(10))
+                taiji_bt::mse::accept_any_per_peer(stream, &rows, sniff, Duration::from_secs(10))
                     .await
                     .ok()?;
             let (_, _, own_id, face_crypto) = rows[accepted.matched];
             // A plaintext connection is never usable for a face that
-            // requires crypto: both a legacy handshake and an MSE-plain
-            // negotiation land at the Plain level (the receiver-side
-            // provide of `ReceiverMSEHandshakeCommand.cc` picks ARC4-only
-            // under require; the MSE-plain result is rejected here).
+            // requires crypto. The legacy face was already rejected inside
+            // the seam before anything was written; this check now catches
+            // only an MSE-plain negotiation, which is safe to inspect
+            // after the fact — an MSE caller has proven infohash knowledge
+            // (it hashed the infohash into SKEY to complete the exchange),
+            // so this drop reveals nothing.
             if accepted.crypto == taiji_bt::mse::CryptoLevel::Plain && face_crypto.require_crypto {
                 tracing::debug!(target: "taiji::core::magnet", %address,
                     "plaintext inbound rejected (bt-require-crypto)");
                 return None;
             }
+            // The MSE arm's self-connect drop (the plaintext entry rejects
+            // it before the reply).
             if accepted.handshake.peer_id == own_id {
                 return None;
             }
@@ -762,7 +768,15 @@ mod tests {
                 let accepted = ok(
                     taiji_bt::mse::accept_any_per_peer(
                         b,
-                        &[(IH, Reserved::aria2_default(), PEER_ID)],
+                        &[(
+                            IH,
+                            Reserved::aria2_default(),
+                            PEER_ID,
+                            CryptoPolicy {
+                                require_crypto: true,
+                                min_level: CryptoLevel::Plain,
+                            },
+                        )],
                         require(),
                         TIMEOUT,
                     )
@@ -922,7 +936,9 @@ mod tests {
             drop(network);
             token.cancel();
 
-            // Require face: rejected after the reveal.
+            // Require face: rejected before the reply — the legacy dial
+            // fails at the handshake exchange (EOF, zero bytes), the same
+            // wire behavior as the engine's inbound face under require.
             let token = CancellationToken::new();
             let mut network = ok(
                 Network::bind(
@@ -937,13 +953,9 @@ mod tests {
                 "bind require listener",
             );
             let address = std::net::SocketAddr::from(([127, 0, 0, 1], network.dialer.port));
-            let (_stream, reply) = ok(
-                dial_legacy(address).await,
-                "legacy dial completes the sniff against the require face",
-            );
-            assert_eq!(
-                MY_ID, reply.peer_id,
-                "the reply is written before the rejection"
+            assert!(
+                dial_legacy(address).await.is_err(),
+                "a plaintext dial naming a requiring face must get no reply"
             );
             let served = tokio::time::timeout(Duration::from_millis(500), network.incoming.recv())
                 .await
@@ -952,6 +964,143 @@ mod tests {
                 !served,
                 "a plaintext inbound must never reach a require-crypto face"
             );
+            drop(network);
+            token.cancel();
+        }
+
+        /// A raw plaintext probe: write the 68-byte legacy handshake
+        /// naming `info_hash`, then read until EOF or a full reply
+        /// (68 bytes); returns the number of bytes the listener answered
+        /// with. A face that rejects without answering closes the
+        /// connection, so a read of 0 is the no-reply signal; a served
+        /// face's 68-byte reply is read without waiting for its
+        /// connection close.
+        async fn probe_reply_bytes(
+            address: std::net::SocketAddr,
+            info_hash: [u8; 20],
+            peer_id: [u8; 20],
+        ) -> usize {
+            let mut probe = tokio::net::TcpStream::connect(address)
+                .await
+                .unwrap_or_else(|e| panic!("probe connect: {e}"));
+            let handshake = Handshake {
+                reserved: Reserved::aria2_default(),
+                info_hash,
+                peer_id,
+            };
+            probe
+                .write_all(&handshake.encode())
+                .await
+                .unwrap_or_else(|e| panic!("probe write: {e}"));
+            let mut answered = [0u8; taiji_bt::peer_wire::HANDSHAKE_LEN];
+            let mut total = 0;
+            let read = async {
+                while total < answered.len() {
+                    let n = probe.read(&mut answered[total..]).await?;
+                    if n == 0 {
+                        break; // EOF
+                    }
+                    total += n;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            ok(
+                ok(
+                    tokio::time::timeout(Duration::from_secs(2), read).await,
+                    "probe read: timeout",
+                ),
+                "probe read",
+            );
+            total
+        }
+
+        /// Socket-level regression for the require-crypto enumeration
+        /// oracle: a raw plaintext probe that names a requiring face gets
+        /// ZERO bytes — byte-identical to a wrong-infohash probe, so the
+        /// close confirms nothing about which infohashes this client
+        /// holds. The same caller against an optional face is served the
+        /// 68-byte reply.
+        #[tokio::test]
+        async fn require_face_answers_nothing_to_a_plaintext_probe() {
+            let token = CancellationToken::new();
+            let network = ok(
+                Network::bind(
+                    0,
+                    MY_ID,
+                    vec![(IH, Reserved::aria2_default())],
+                    None,
+                    &token,
+                    require(),
+                )
+                .await,
+                "bind require listener",
+            );
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], network.dialer.port));
+            assert_eq!(
+                0,
+                probe_reply_bytes(address, IH, PEER_ID).await,
+                "a right infohash guess must not be confirmed with a reply"
+            );
+            assert_eq!(
+                0,
+                probe_reply_bytes(address, [0x99; 20], PEER_ID).await,
+                "a wrong infohash must get the same zero bytes"
+            );
+            drop(network);
+            token.cancel();
+
+            let token = CancellationToken::new();
+            let network = ok(
+                Network::bind(
+                    0,
+                    MY_ID,
+                    vec![(IH, Reserved::aria2_default())],
+                    None,
+                    &token,
+                    CryptoPolicy::optional(),
+                )
+                .await,
+                "bind optional listener",
+            );
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], network.dialer.port));
+            assert_eq!(
+                68,
+                probe_reply_bytes(address, IH, PEER_ID).await,
+                "an optional face serves the plaintext caller"
+            );
+            drop(network);
+            token.cancel();
+        }
+
+        /// The default path's self-connect drop answers nothing: a caller
+        /// presenting the listener's own peer id gets zero bytes
+        /// (byte-identical to the pre-seam accept, where the self-connect
+        /// check ran before the reply) and never reaches the phase.
+        #[tokio::test]
+        async fn self_connect_receives_no_reply_under_the_default_policy() {
+            let token = CancellationToken::new();
+            let mut network = ok(
+                Network::bind(
+                    0,
+                    MY_ID,
+                    vec![(IH, Reserved::aria2_default())],
+                    None,
+                    &token,
+                    CryptoPolicy::optional(),
+                )
+                .await,
+                "bind listener",
+            );
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], network.dialer.port));
+            assert_eq!(
+                0,
+                probe_reply_bytes(address, IH, MY_ID).await,
+                "a caller presenting our own peer id must get zero bytes"
+            );
+            let served = tokio::time::timeout(Duration::from_millis(500), network.incoming.recv())
+                .await
+                .is_ok();
+            assert!(!served, "a self-connect must never reach the phase");
             drop(network);
             token.cancel();
         }
@@ -1062,7 +1211,12 @@ mod tests {
                 ok(
                     taiji_bt::mse::accept_any_per_peer(
                         stream,
-                        &[(IH, Reserved::aria2_default(), PEER_ID)],
+                        &[(
+                            IH,
+                            Reserved::aria2_default(),
+                            PEER_ID,
+                            CryptoPolicy::optional(),
+                        )],
                         CryptoPolicy::optional(),
                         Duration::from_secs(10),
                     )

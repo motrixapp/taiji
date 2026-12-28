@@ -2690,7 +2690,17 @@ mod tests {
                     // stream.
                     let Ok(accepted) = taiji_bt::mse::accept_any_per_peer(
                         sock,
-                        &[(btih, Reserved::aria2_default(), *b"-TJ0001-MSESEEDER001")],
+                        &[(
+                            btih,
+                            Reserved::aria2_default(),
+                            *b"-TJ0001-MSESEEDER001",
+                            // The face policy mirrors the acceptor stance:
+                            // a legacy dial is rejected before the reply.
+                            taiji_bt::mse::CryptoPolicy {
+                                require_crypto: true,
+                                min_level: taiji_bt::mse::CryptoLevel::Plain,
+                            },
+                        )],
                         taiji_bt::mse::CryptoPolicy {
                             require_crypto: true,
                             min_level: taiji_bt::mse::CryptoLevel::Plain,

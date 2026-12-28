@@ -828,6 +828,15 @@ pub enum PeerWireError {
     },
     #[error("invalid handshake: {0}")]
     InvalidHandshake(String),
+    /// A plaintext handshake was rejected by the local crypto policy:
+    /// identified, dropped, nothing written
+    /// (`ReceiverMSEHandshakeCommand.cc:100`).
+    #[error("legacy handshake rejected: bt-require-crypto is enabled")]
+    LegacyRejected,
+    /// The caller presented our own peer id (a self-connect): dropped,
+    /// nothing written.
+    #[error("self connect: the caller presented our own peer id")]
+    SelfConnect,
     #[error("unknown message id {0}")]
     UnknownMessageId(u8),
     #[error("invalid payload for id {id}: {reason}")]

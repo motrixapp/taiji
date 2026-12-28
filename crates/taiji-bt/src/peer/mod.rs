@@ -142,7 +142,8 @@ pub use ext::{
 };
 pub use handle::PeerTaskHandle;
 pub use handshake::{
-    handshake_accept, handshake_accept_any, handshake_accept_any_per_peer, handshake_exchange,
+    FaceCandidate, handshake_accept, handshake_accept_any, handshake_accept_any_per_peer,
+    handshake_accept_plain_per_peer, handshake_exchange,
 };
 pub use inbound::{HASH_REQUEST_LIMIT, HASH_REQUEST_WINDOW};
 pub use read_pool::ReadPool;

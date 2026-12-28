@@ -982,6 +982,30 @@ fn get_option_echo_keys_are_fully_declared() {
             "HTTP runtime-family echo key {k:?} is not registered in the declaration table"
         );
     }
+    // The reverse direction for the always-echoed persist bool: a
+    // declared persist key that getOption never answers breaks the
+    // read-back face (a client sets it at addUri/changeOption and
+    // cannot read what it set) — echo ⊆ declared alone does not catch
+    // that, so the new key is pinned declared ⊆ echo explicitly.
+    {
+        let echo = commands::http_persist_option_echo(&http_task::HttpPersistConfig::default());
+        assert_eq!(
+            echo.get("content-disposition-default-utf8")
+                .map(String::as_str),
+            Some("false"),
+            "the declared persist bool must echo its default (the aria2 per-download option view)"
+        );
+        let set = commands::http_persist_option_echo(&http_task::HttpPersistConfig {
+            content_disposition_default_utf8: true,
+            ..http_task::HttpPersistConfig::default()
+        });
+        assert_eq!(
+            set.get("content-disposition-default-utf8")
+                .map(String::as_str),
+            Some("true"),
+            "the set value round-trips through the echo face"
+        );
+    }
 }
 
 /// getOption echoes the accepted subset: every accepted key given at add
@@ -1529,6 +1553,10 @@ async fn get_option_result_domain_reads_back_http_row() {
                 options: BTreeMap::from([
                     ("dir".to_string(), dir.display().to_string()),
                     ("remote-time".to_string(), "true".to_string()),
+                    (
+                        "content-disposition-default-utf8".to_string(),
+                        "true".to_string(),
+                    ),
                 ]),
                 position: None,
             },
@@ -1569,6 +1597,11 @@ async fn get_option_result_domain_reads_back_http_row() {
                 m.get("remote-time"),
                 Some(&"true".to_string()),
                 "the addUri-given persisted bool echoes: {m:?}"
+            );
+            assert_eq!(
+                m.get("content-disposition-default-utf8"),
+                Some(&"true".to_string()),
+                "the addUri-given decode face echoes back through the row payload: {m:?}"
             );
             assert!(
                 !m.contains_key("checksum"),

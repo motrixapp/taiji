@@ -3841,7 +3841,10 @@ pub(super) fn torrent_result_option_echo(cfg: &PersistedTaskConfig) -> BTreeMap<
 /// getOption HTTP persist-family projection (row config_json ->
 /// option keys: the `http_task_options` key set plus the
 /// `http-max-per-host` addUri cap intent, as declared). No checksum
-/// = key omitted (same as the reference).
+/// = key omitted (same as the reference). The bool faces echo
+/// unconditionally (the reference's per-download option view answers
+/// its defined default — `false` for
+/// `--content-disposition-default-utf8`).
 pub(super) fn http_persist_option_echo(
     cfg: &http_task::HttpPersistConfig,
 ) -> BTreeMap<String, String> {
@@ -3854,6 +3857,10 @@ pub(super) fn http_persist_option_echo(
         m.insert("checksum".into(), c.clone());
     }
     m.insert("remote-time".into(), cfg.remote_time.to_string());
+    m.insert(
+        "content-disposition-default-utf8".into(),
+        cfg.content_disposition_default_utf8.to_string(),
+    );
     if let Some(cap) = cfg.host_cap {
         m.insert("http-max-per-host".into(), cap.to_string());
     }

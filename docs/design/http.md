@@ -1788,7 +1788,20 @@ The HTTP `SegmentTransport` implementations
   bound discipline (`body_stream_step` / `stream_cap`) the Range
   face has; its error shape keeps the `body overruns extent`
   Transport payload (no Range echo anchor exists, so any overrun
-  contradicts the probe declaration and is not tolerated).
+  contradicts the probe declaration and is not tolerated). The
+  response-head classification is the range transport's: 429/503
+  carrying `Retry-After` → the wait rides the error, everything else
+  keeps `client::status_error` (the wording is phase-neutral — a
+  download answer is not a probe answer). The consumer routes the
+  transient statuses (408/429/5xx, and the `RetryAfter` pair)
+  through the stream-restart path instead of failing on the first
+  response: the wait is the clamped `Retry-After` or the restart
+  backoff, counted in the existing restart budget, and a restart
+  begins at zero as always; every other 4xx (401/403/404/410, ...)
+  stays an immediate failure, and a proxied 502/504 keeps the
+  proxy's-own-silence wait. The degraded path therefore answers for
+  its source the way the ranged grid path does (upstream aria2
+  #2295/#1421/#1839/#1798/#1229/#1718, PR#2004).
 - The bound cuts both ways: a response that ends before the length
   the probe declared is a cut (`HttpError::Cut`, "response ended after
   N bytes, short of the M it stands for"), not a finished body. A

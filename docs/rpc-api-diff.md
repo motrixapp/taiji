@@ -1173,10 +1173,22 @@ differences all fall under the following entries:
   signals are different domains); without the header the default pace is unchanged.
   A probe-phase 429 still stops on the first occurrence (probing has no backoff
   loop). The AIMD 429-Throttled reduction multiplier coexists with the polite wait.
-  Anchors: `taiji-http::retry` (`parse_retry_after`/`clamp_retry_after`); e2e
-  anchored tests = `http_retry_after_is_honored_between_attempts` (the interval
+  The degraded single-connection path shares the tolerance: a 429/503 (and any
+  408/5xx) answered to the degraded stream restarts the stream (wait = the
+  clamped `Retry-After` or the restart backoff, bounded by the restart budget;
+  the restart begins at zero) instead of failing on the first response — every
+  other 4xx stays an immediate failure (upstream aria2 #2295/#1421/#1839/#1798/
+  #1229/#1718, PR#2004). Anchors: `taiji-http::retry`
+  (`parse_retry_after`/`clamp_retry_after`), `taiji-http::transport`
+  (`HttpBodyTransport::fetch` classification), `taiji-core::session::actor::
+  http_task` (`status_restartable`/`stream_restart`); e2e anchored tests =
+  `http_retry_after_is_honored_between_attempts` (the interval
   ≥900ms, replaced by the server value) +
-  `http_throttle_without_retry_after_keeps_default_pace`.
+  `http_throttle_without_retry_after_keeps_default_pace` +
+  `http_degraded_503_once_then_correct_completes` +
+  `http_degraded_429_waits_retry_after_then_completes` +
+  `http_degraded_403_fails_immediately` +
+  `http_degraded_persistent_503_fails_after_budget`.
 - **Content-Disposition naming (on by default; an aria2 behavior taiji had not
   implemented at all)**: the terminal response's `Content-Disposition` header names
   the download when no `--out` was given — precedence `--out` > header name > URL

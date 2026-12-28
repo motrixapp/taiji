@@ -914,10 +914,21 @@
   信号），且 `--retry-wait` 不覆盖服务器值（客户端退避参数与服务器
   协议信号是不同域）；无该头时默认节奏不变。探测期 429 仍在首次即停
   （探测没有退避环）。AIMD 的 429-Throttled 缩减乘子与礼貌等待并存。
-  锚点：`taiji-http::retry`（`parse_retry_after`/`clamp_retry_after`）；
-  e2e 锚定测试 = `http_retry_after_is_honored_between_attempts`（间隔
-  ≥900ms，被服务器值替换）+
-  `http_throttle_without_retry_after_keeps_default_pace`。
+  降级单连接路径共享同一容忍度：降级流收到 429/503（以及任意
+  408/5xx）时重启该流（等待 = 钳制后的 `Retry-After` 或重启退避，
+  受重启预算约束；重启从零开始）而非在首次回答即失败 —— 其余 4xx
+  仍立即失败（上游 aria2 #2295/#1421/#1839/#1798/#1229/#1718、
+  PR#2004）。锚点：`taiji-http::retry`
+  （`parse_retry_after`/`clamp_retry_after`）、`taiji-http::transport`
+  （`HttpBodyTransport::fetch` 分类）、
+  `taiji-core::session::actor::http_task`
+  （`status_restartable`/`stream_restart`）；e2e 锚定测试 =
+  `http_retry_after_is_honored_between_attempts`（间隔 ≥900ms，被
+  服务器值替换）+ `http_throttle_without_retry_after_keeps_default_pace`
+  + `http_degraded_503_once_then_correct_completes` +
+  `http_degraded_429_waits_retry_after_then_completes` +
+  `http_degraded_403_fails_immediately` +
+  `http_degraded_persistent_503_fails_after_budget`。
 - **Content-Disposition 命名（默认开启；aria2 有而 taiji 此前完全未实现
   的行为）**：无 `--out` 时，终响应的 `Content-Disposition` 头为下载命名
   —— 优先级 `--out` > 头名 > URL 名 > 回退（上游同法应用该头：

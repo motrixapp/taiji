@@ -548,17 +548,31 @@ fn outage_body(len: usize) -> Arc<Vec<u8>> {
     )
 }
 
-/// Poll until the condition holds, for up to thirty seconds (the wait
-/// after an outage is capped at the backoff ceiling; a download of the
-/// rest comes on top).
-async fn settle_until(mut f: impl AsyncFnMut() -> bool) {
-    for _ in 0..1500 {
+/// The settle window of the outage waits (the wait after an outage is
+/// capped at the backoff ceiling; a download of the rest comes on top).
+const SETTLE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Poll until the condition holds, within `budget` (a step whose work
+/// grows with the task's payload can ask for more than
+/// [`SETTLE_WINDOW`]).
+async fn settle_until_within(budget: Duration, mut f: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + budget;
+    loop {
         if f().await {
             return;
         }
+        assert!(
+            Instant::now() < deadline,
+            "condition not reached within {} seconds",
+            budget.as_secs()
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("condition not reached within thirty seconds");
+}
+
+/// Poll until the condition holds, for up to thirty seconds.
+async fn settle_until(f: impl AsyncFnMut() -> bool) {
+    settle_until_within(SETTLE_WINDOW, f).await;
 }
 
 async fn add_task(
@@ -685,7 +699,12 @@ async fn completed_length(handle: &SessionHandle, gid: &Gid) -> u64 {
 }
 
 async fn wait_published(path: &std::path::Path, len: usize) {
-    settle_until(async || {
+    wait_published_within(path, len, SETTLE_WINDOW).await;
+}
+
+/// The same wait within `budget` (a payload-sized wait).
+async fn wait_published_within(path: &std::path::Path, len: usize, budget: Duration) {
+    settle_until_within(budget, async || {
         std::fs::metadata(path)
             .map(|m| m.len() == len as u64)
             .unwrap_or(false)
@@ -716,6 +735,19 @@ async fn end_session(
 /// margin over that for a loaded machine, and is past the point at
 /// which the waits reach their ceiling.
 const OUTAGE: Duration = Duration::from_secs(3);
+/// The post-outage settle budget of the default-connection-count test,
+/// derived from its payload: the origins serve 32 KiB per 10 ms per
+/// connection, and with the machine idle the slower mode (static,
+/// three connections per source on two sources) transfers the
+/// 104 MiB in 9.7 s. The payload stays a round size above the premise
+/// floor rather than shrinking to it: the segment count is
+/// min(split, max(total / min_split_size, 1)), so five default
+/// segments stand from exactly 5 x 20 MiB. The CI runners that ran
+/// this step out of the default window were past thirty seconds,
+/// three measured transfers, on the way into the suite; ten measured
+/// transfers is the room this budget gives, and an engine that has
+/// genuinely stalled still runs into it.
+const DEFAULT_COUNT_SETTLE: Duration = Duration::from_secs(100);
 const MIB: u64 = 1024 * 1024;
 /// What a cutting origin sends of a data response before it closes.
 const CUT_AFTER: usize = 64 * 1024;
@@ -856,9 +888,12 @@ async fn http_task_waits_out_an_outage_with_the_default_connection_count() {
         );
         bring_up(&task.origins).await;
         let out = task.dir.join("f.bin");
-        wait_published(&out, task.body.len()).await;
+        // The rest of the 104 MiB transfer is the long step of this
+        // test, and on a loaded runner it outgrows the default window
+        // (see DEFAULT_COUNT_SETTLE).
+        wait_published_within(&out, task.body.len(), DEFAULT_COUNT_SETTLE).await;
         assert_file_is(&out, &task.body, &what);
-        settle_until(async || {
+        settle_until_within(DEFAULT_COUNT_SETTLE, async || {
             where_is(&task.handle, &task.gid).await == Some(StatusKind::Complete)
         })
         .await;

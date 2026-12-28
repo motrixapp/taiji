@@ -138,24 +138,25 @@ pub fn apply_env_proxies(config: &mut crate::client::ClientConfig, resolved: &En
 /// domain, validated at a second point because the dependency direction
 /// does not let the option face be shared): an http/https proxy URL.
 /// A socks form (the declared transport limitation) or any other
-/// scheme/malformed value is rejected so the caller can warn naming the
-/// variable instead of mis-dialing.
+/// scheme/malformed value is rejected with a scheme/shape-only reason —
+/// **never the value**: environment values carry credentials in their
+/// userinfo, and this reason is logged.
 pub(crate) fn validate_proxy_url(value: &str) -> Result<(), String> {
     let proxy = value.trim();
+    let lower = proxy.to_ascii_lowercase();
     let socks = ["socks5://", "socks5h://", "socks4://", "socks4a://"]
         .iter()
-        .any(|p| proxy.to_ascii_lowercase().starts_with(p));
+        .any(|p| lower.starts_with(p));
     if socks {
-        return Err(format!(
-            "{proxy:?} (socks proxies are not supported yet — the \
-             reqwest socks feature is not enabled; declared limitation)"
-        ));
+        return Err(
+            "socks proxies are not supported yet (the reqwest socks feature \
+             is not enabled; declared limitation)"
+                .to_string(),
+        );
     }
-    let scheme_ok = ["http://", "https://"]
-        .iter()
-        .any(|p| proxy.to_ascii_lowercase().starts_with(p));
+    let scheme_ok = lower.starts_with("http://") || lower.starts_with("https://");
     if !scheme_ok {
-        return Err(format!("{proxy:?} (want http|https proxy URL)"));
+        return Err("want http|https proxy URL".to_string());
     }
     Ok(())
 }
@@ -305,6 +306,26 @@ mod tests {
             "",
         ] {
             assert!(validate_proxy_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The rejection reason is scheme/shape only: environment values
+    /// carry credentials in their userinfo, and the reason is logged —
+    /// the value (userinfo included) must never reach it.
+    #[test]
+    fn the_rejection_reason_never_carries_the_value() {
+        for value in [
+            "socks5://user:secret@host:1080",
+            "SOCKS5://user:secret@host:1080",
+            "ftp://user:secret@host:21",
+            "host:8080",
+        ] {
+            let reason = validate_proxy_url(value)
+                .err()
+                .unwrap_or_else(|| panic!("{value} must be rejected"));
+            assert!(!reason.contains("secret"), "{reason}");
+            assert!(!reason.contains(value), "{reason}");
+            assert!(!reason.contains("host:1080"), "{reason}");
         }
     }
 }

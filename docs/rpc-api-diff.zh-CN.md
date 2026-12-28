@@ -223,7 +223,25 @@
   不接受；socks5（h）/socks4（a） 显式拒绝；代理认证经 URL userinfo
   （`--*-proxy-user/passwd` 族不接受）；无 FTP-over-HTTP 代理。两键的
   会话全局面是接受值 no-op 行（无全局代理默认值消费缝 —— 见上方
-  taiji 独有回显键条目）。
+  taiji 独有回显键条目）。保留槽位值 `direct` = 直连并禁用该次运行的
+  环境代理解析面（CLI `--no-proxy` 整值旁路发送它；aria2 无此值 ——
+  其 `--no-proxy` 是每主机列表，本侧不解析）。**环境代理解析**
+  （上游 aria2 #1719/#1830/#153）：选项面未设置的代理槽位在一步显式
+  解析中从环境取值 —— 专用槽取 `HTTPS_PROXY`/`https_proxy`，全局槽取
+  `ALL_PROXY`/`all_proxy`，排除列表取 `NO_PROXY`/`no_proxy`（aria2
+  `option_processing.cc` 仅在选项未设时读每个变量；与 aria2 不同，
+  本侧先查并接受大写拼写 —— hyper-util 匹配器同序，已作为
+  `proxy-env-resolution` 登记于偏差台账）。每个环境值都过选项面的
+  scheme 门：socks 或畸形值以命名变量的警告忽略 —— 绝不静默拨号
+  （修复前的面隐式继承 reqwest 匹配器，`ALL_PROXY=socks5://…` 会被当
+  HTTP CONNECT 目标拨出）。当没有任何槽位生效时，隐式环境匹配器被
+  显式关闭（`ClientBuilder::no_proxy`）：槽位未设 = 直连，绝不是
+  "隐式查环境"。锚点：`taiji_http::proxy_env`（`resolve`/
+  `apply_env_proxies`，注入式查找）、
+  `taiji-core::session::actor::http_task`
+  （`HttpTaskOpts::proxy_env_disabled`、`to_client_config` 折叠）、
+  `taiji_http::client::build_transport`（匹配器关闭收口、`NoProxy`
+  排除面）。
 - **`ca-certificate` 已接受（任务级 CA 面）**：PEM CA 文件路径；任务级
   根**替换**平台信任库（aria2 的 replace 语义，非追加），对 HTTPS/FTPS
   均生效；在 addUri 选项与 changeOption 下同键接受（增量语义：payload

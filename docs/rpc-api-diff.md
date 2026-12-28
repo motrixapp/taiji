@@ -266,7 +266,29 @@ Native magnet selection adds `taiji.getTorrentMetadata` and `taiji.confirmTorren
   rejected; proxy authentication via URL userinfo (the `--*-proxy-user/passwd`
   family not accepted); no FTP-over-HTTP proxying. The session-global face of
   both keys is an accepted-value no-op row (no global proxy-default consume
-  seam — see the taiji-only echo keys entries above).
+  seam — see the taiji-only echo keys entries above). The reserved slot value
+  `direct` = a direct connection with the environment-proxy face disabled for
+  that run (the CLI `--no-proxy` whole-value bypass sends it; aria2 has no
+  such value — its `--no-proxy` is a per-host list, unparsed here).
+  **Environment-proxy resolution** (upstream aria2 #1719/#1830/#153): a proxy
+  slot unset by the option face resolves from the environment in one explicit
+  step — `HTTPS_PROXY`/`https_proxy` for the dedicated slot, `ALL_PROXY`/
+  `all_proxy` for the global slot, `NO_PROXY`/`no_proxy` as the exclusion
+  list (aria2 `option_processing.cc` reads each variable only when the option
+  is unset; unlike aria2, the upper-case spelling is checked first and
+  accepted — hyper-util matcher parity, registered as
+  `proxy-env-resolution` in the deviations ledger). Every environment value
+  passes the option face's scheme gate: a socks or malformed value is ignored
+  with a warning naming the variable — never silently dialed (the pre-fix
+  face inherited the reqwest matcher implicitly, so `ALL_PROXY=socks5://…`
+  was dialed as an HTTP CONNECT target). When nothing applies, the implicit
+  environment matcher is switched off (`ClientBuilder::no_proxy`): an unset
+  slot means direct, never "consult the environment implicitly". Anchors:
+  `taiji_http::proxy_env` (`resolve`/`apply_env_proxies`, the injected
+  lookup), `taiji-core::session::actor::http_task`
+  (`HttpTaskOpts::proxy_env_disabled`, the `to_client_config` fold),
+  `taiji_http::client::build_transport` (the matcher-off close, the
+  `NoProxy` exclusion face).
 - **`ca-certificate` accepted (the task-level CA surface)**: a path to a PEM CA
   file; a task-level root **replaces** the platform trust store (aria2's replace
   semantics, not append), effective on both HTTPS/FTPS; accepted under the same key

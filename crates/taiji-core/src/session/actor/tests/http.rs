@@ -10949,3 +10949,103 @@ async fn http_stale_contradiction_does_not_decide_the_terminal() {
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Pause lands promptly while the probe sits in a throttle-ladder wait:
+/// a source answering `429` + `Retry-After: 1` keeps the probe ladder
+/// waiting ~1s per round (8+ scripted answers), and the task's cancel
+/// arm (the same select that carries the probe future) ends the wait at
+/// once — the Paused state arrives without finishing the ladder round.
+/// Pre-repair evidence: the wait face had no pin at all.
+#[tokio::test]
+async fn http_pause_is_prompt_during_a_probe_throttle_wait() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-pause");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    // Enough 429 rounds that finishing the ladder would take far longer
+    // than the pause window the assertion allows.
+    let script: Vec<(u16, Option<&str>)> = (0..8).map(|_| (429u16, Some("1"))).collect();
+    let origin = spawn_probe_script_origin(Arc::new(body.clone()), script).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    // The ladder is inside its first throttled wait (two probes asked).
+    wait_until(async || origin.probe_count() >= 2).await;
+    let paused_at = std::time::Instant::now();
+    assert_eq!(
+        call(
+            &handle,
+            SessionCommand::Pause {
+                gid: gid.to_string()
+            }
+        )
+        .await,
+        Ok(CommandReply::Gid(gid))
+    );
+    // A paused task is listed by tellWaiting, not tellStopped
+    // (`where_is` sweeps every list).
+    wait_until(async || where_is(&handle, &gid).await == Some(StatusKind::Paused)).await;
+    let pause_landed = paused_at.elapsed();
+    assert!(
+        pause_landed <= Duration::from_secs(3),
+        "the pause must land promptly inside the throttled wait (one round waits 1s), \
+         got {pause_landed:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shutdown is prompt while the degraded single-connection path sits in
+/// a clamped `Retry-After` restart wait: the restart wait goes through
+/// the task's token (the same face as every other wait), so a `429`
+/// with `Retry-After: 10` does not hold the session for its full 10s —
+/// the driver's cancel arm breaks the wait and the close-out lands.
+/// Pre-repair evidence: the wait face had no pin at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_shutdown_is_prompt_during_a_degraded_retry_after_wait() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-shutdown");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(429, Some("10"))]),
+    )
+    .await;
+
+    let gid_of_task = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let _ = gid_of_task;
+
+    // The 429 was answered and the restart is inside its 10s wait.
+    wait_until(async || origin.request_count() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    handle.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= Duration::from_secs(8),
+        "shutdown must not wait out the clamped Retry-After (10s), took {elapsed:?}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

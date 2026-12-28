@@ -57,8 +57,8 @@
 //! Upstream anchor mapping: docs/design/http.md
 
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    LAST_MODIFIED,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, LAST_MODIFIED,
 };
 use reqwest::{StatusCode, Url};
 
@@ -95,6 +95,12 @@ pub struct ProbeResult {
     /// Content-Type (the merge table's "type difference warns only"
     /// reconciliation face).
     pub content_type: Option<String>,
+    /// Raw `Content-Disposition` value bytes of the terminal response
+    /// (the first value when several are sent; None when absent). Raw
+    /// bytes on purpose: a quoted `filename` may carry non-UTF-8 bytes
+    /// that the ISO-8859-1 face must still decode
+    /// ([`crate::content_disposition::parse_filename`]).
+    pub content_disposition: Option<Vec<u8>>,
 }
 
 impl ProbeResult {
@@ -113,6 +119,9 @@ impl ProbeResult {
                 .is_some_and(|v| v.contains("bytes")),
             encoding: None,
             content_type: text(CONTENT_TYPE.as_str()),
+            content_disposition: headers
+                .get(CONTENT_DISPOSITION)
+                .map(|v| v.as_bytes().to_vec()),
         }
     }
 
@@ -832,6 +841,7 @@ mod tests {
             accept_ranges: true,
             encoding: None,
             content_type: Some("application/octet-stream".into()),
+            content_disposition: None,
         })
     }
 
@@ -845,6 +855,7 @@ mod tests {
             accept_ranges: false,
             encoding: None,
             content_type: Some("application/octet-stream".into()),
+            content_disposition: None,
         })
     }
 
@@ -858,6 +869,7 @@ mod tests {
             accept_ranges: true,
             encoding: None,
             content_type: None,
+            content_disposition: None,
         })
     }
 
@@ -871,6 +883,7 @@ mod tests {
             accept_ranges: false,
             encoding: None,
             content_type: None,
+            content_disposition: None,
         })
     }
 
@@ -884,6 +897,7 @@ mod tests {
             accept_ranges: false,
             encoding: Some("gzip".into()),
             content_type: None,
+            content_disposition: None,
         })
     }
 
@@ -1056,6 +1070,53 @@ mod tests {
                 .unwrap_or_else(|| panic!("416 must not classify")),
             HttpError::UnexpectedResponse { status: 416 }
         );
+    }
+
+    /// The probe record captures the raw `Content-Disposition` bytes of
+    /// the terminal response (first value when several are sent; None
+    /// when absent).
+    #[test]
+    fn probe_captures_content_disposition() {
+        let verdict = classify(followed(
+            200,
+            &[
+                ("content-disposition", "attachment; filename=\"x.bin\""),
+                ("content-length", "5"),
+            ],
+        ))
+        .unwrap_or_else(|e| panic!("200 must classify: {e}"));
+        match verdict {
+            ProbeVerdict::NoRangeWithLength(r) => {
+                assert_eq!(
+                    r.content_disposition.as_deref(),
+                    Some(&b"attachment; filename=\"x.bin\""[..])
+                );
+            }
+            other => panic!("expected no-range verdict, got {other:?}"),
+        }
+
+        // No header → None.
+        let verdict = classify(followed(200, &[("content-length", "5")]))
+            .unwrap_or_else(|e| panic!("200 must classify: {e}"));
+        let r = verdict.result();
+        assert_eq!(r.content_disposition, None);
+    }
+
+    /// Raw bytes survive the capture verbatim: a quoted latin-1 high
+    /// byte is kept for the ISO-8859-1 decode face (a lossy UTF-8 read
+    /// would destroy it).
+    #[test]
+    fn content_disposition_capture_keeps_raw_bytes() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let raw = &b"attachment; filename=\"caf\xE9.bin\""[..];
+        headers.insert(
+            reqwest::header::CONTENT_DISPOSITION,
+            reqwest::header::HeaderValue::from_bytes(raw)
+                .unwrap_or_else(|e| panic!("header value: {e}")),
+        );
+        let url = Url::parse("http://example.test/f").unwrap_or_else(|e| panic!("url: {e}"));
+        let result = ProbeResult::from_headers(&url, &headers);
+        assert_eq!(result.content_disposition.as_deref(), Some(raw));
     }
 
     /// The 206 `bytes 0-0/0` guard: total > end (end = 0 → total ≥ 1).

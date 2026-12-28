@@ -367,3 +367,14 @@ path = "fuzz_targets/mpd_parse.rs"
 test = false
 doc = false
 bench = false
+
+# the Content-Disposition file-name
+# parser (fully server-controlled header bytes; the totality invariant —
+# never panics, a present name is valid Unicode — is asserted through the
+# fuzz surface; the path-bearing seed corpus is committed).
+[[bin]]
+name = "content_disposition"
+path = "fuzz_targets/content_disposition.rs"
+test = false
+doc = false
+bench = false

@@ -19,6 +19,18 @@ taiji http <URL…> -d <dir> [-o filename] [--checksum sha-256=<hex>]
   sha-512): whole-file verification at completion; a mismatch = task failure
   (exit 1), the data stays on disk as `<file>.part` for inspection, and no
   corrupted final file is left behind.
+- **File naming**: `--out` wins; otherwise the server's `Content-Disposition`
+  header names the download (`filename`, or the RFC 8187 `filename*` form);
+  otherwise the name is derived from the URL. A server-chosen name containing
+  path separators or other illegal characters is flattened into a single safe
+  file name inside `-d <dir>` (it can never escape the directory), and the
+  `files[].path` reported to RPC always shows the actual on-disk name. The name
+  is decided once, when the task first starts — resuming (pause/unpause or
+  restart) never renames it, even if the server answers with a different header.
+  Quoted-string names are read as ISO-8859-1 by default;
+  `--content-disposition-default-utf8` (both the bare flag and the
+  `=true|=false` value forms) reads them as UTF-8 instead — the `filename*`
+  form carries its own charset either way.
 - Unfinished data goes to `<file>.part` (`--http-incomplete-suffix`
   configurable, persisted with the task at creation) and is atomically renamed
   on completion.

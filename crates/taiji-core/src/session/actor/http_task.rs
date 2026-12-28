@@ -69,6 +69,7 @@ use super::*;
 use taiji_http::aimd::AimdConfig;
 use taiji_http::batch::AbortCause;
 use taiji_http::client::{ClientConfig, HttpClient};
+use taiji_http::content_disposition::{FilenameCharset, parse_filename};
 use taiji_http::cookies::{CookieStore, NetscapeCookie};
 use taiji_http::coordinator;
 use taiji_http::degraded::DegradedJob;
@@ -79,7 +80,8 @@ use taiji_http::grid::BlockGrid;
 use taiji_http::limiter::{HttpLimiter, RateSampleReporter, ThrottledSink};
 use taiji_http::naming::{
     CreationPolicy, FALLBACK_NAME, IncompleteSuffix, OutputPaths, engine_name_budget, plan_output,
-    sanitize_generated_name_with_budget, sanitize_user_name_with_budget,
+    sanitize_generated_name_checked, sanitize_generated_name_with_budget,
+    sanitize_user_name_with_budget,
 };
 use taiji_http::network::{ByteTally, NetworkWait};
 use taiji_http::partfile::{FileAllocation, FileSink, HandlesClosed, PartFile, PartOpenPolicy};
@@ -431,6 +433,12 @@ pub(in crate::session) struct HttpPersistConfig {
     /// is set from the remote Last-Modified).
     #[serde(default)]
     pub remote_time: bool,
+    /// `--content-disposition-default-utf8` (persisted at creation: the
+    /// header-naming decode face is decided with the task — aria2's
+    /// per-download initial option; a session default change never
+    /// re-decodes an in-flight task's name rule).
+    #[serde(default)]
+    pub content_disposition_default_utf8: bool,
     /// Full option inventory from the migration importer (serialized option
     /// rows verbatim). Runtime items (header/UA/proxy/credentials) are rebuilt
     /// from session options by the resume face and never enter the runtime, but
@@ -556,6 +564,7 @@ impl Default for HttpPersistConfig {
             rename_pending: false,
             checksum: None,
             remote_time: false,
+            content_disposition_default_utf8: false,
             imported_options: None,
             imported_progress: false,
             origin_fork_key: None,
@@ -2231,6 +2240,17 @@ async fn drive_attempt(
         }
         MergedPlan::EmptyFile { .. } => run.uris.first().cloned().unwrap_or_default(),
     };
+    // The terminal response's raw Content-Disposition bytes (the header
+    // naming face; an EmptyFile merge has no probe record). The name is
+    // decided once, here — before any byte is written — so a resumed
+    // task (row.out already stored) never consults it again.
+    let authoritative_cd = match &plan {
+        MergedPlan::Segmented { authoritative, .. }
+        | MergedPlan::SingleConnection { authoritative, .. } => {
+            authoritative.content_disposition.clone()
+        }
+        MergedPlan::EmptyFile { .. } => None,
+    };
 
     // ---- Planning (naming/conflict resolution; blocking face on
     // spawn_blocking) ----
@@ -2270,11 +2290,11 @@ async fn drive_attempt(
         }
     };
     //
-    // Channel tiering: URL-derived names go through full sanitization
-    // (illegal chars/control chars/separators -> `_`, reserved names
-    // suffixed, trailing dots/spaces stripped, byte truncation preserving
-    // the extension — sanitization instead of pure rejection:
-    // URL names are the main source of dirty data and pure
+    // Channel tiering: URL/Content-Disposition-derived names go through
+    // full sanitization (illegal chars/control chars/separators -> `_`,
+    // reserved names suffixed, trailing dots/spaces stripped, byte
+    // truncation preserving the extension — sanitization instead of pure
+    // rejection: these names are the main source of dirty data and pure
     // rejection causes a real failure rate). User-explicit names (`out=`)
     // take the light channel (strip path components + length + reserved
     // names, no character replacement — the cross-product consensus; the
@@ -2289,12 +2309,48 @@ async fn drive_attempt(
     // final name of exactly 254 would make `<final>.part` = 259, over the
     // limit.
     let name_budget = engine_name_budget(&suffix);
-    let name = match run.out.as_deref() {
-        Some(user) if !user.trim().is_empty() => sanitize_user_name_with_budget(user, name_budget),
-        _ => sanitize_generated_name_with_budget(
-            &derive_name_from_url(&authoritative_url).unwrap_or_else(|| FALLBACK_NAME.to_string()),
-            name_budget,
-        ),
+    // The explicit-out tier also covers the task's already-stored name:
+    // a name a previous activation decided (mirrored on the row) is the
+    // task's name — the naming precedence below runs only when no name
+    // exists yet, so a resumed task keeps its stored name (aria2's
+    // determineFilename applies only while fe->getPath() is empty; a
+    // different header on the resumed response never renames it).
+    let stored_out = {
+        let m = crate::lock(&mirror);
+        (!m.out.trim().is_empty()).then(|| m.out.clone())
+    };
+    let user_out = run
+        .out
+        .as_deref()
+        .filter(|user| !user.trim().is_empty())
+        .map(str::to_owned)
+        .or(stored_out);
+    let name = match user_out.as_deref() {
+        Some(user) => sanitize_user_name_with_budget(user, name_budget),
+        None => {
+            // Naming precedence (aria2 HttpResponse::determineFilename +
+            // HttpResponseCommand.cc:264: the header name applies only
+            // when the download has no --out): --out > the
+            // Content-Disposition name > the URL name > the fallback.
+            // The header name rides the same full sanitization channel
+            // as the URL name (a server-chosen `..\\..\\x.bin` lands as
+            // a plain single component inside --dir); one that
+            // sanitizes to nothing falls through to the URL name.
+            let default_charset = if persisted_cfg.content_disposition_default_utf8 {
+                FilenameCharset::Utf8
+            } else {
+                FilenameCharset::Iso8859_1
+            };
+            let from_header = authoritative_cd
+                .as_deref()
+                .and_then(|raw| parse_filename(raw, default_charset))
+                .and_then(|raw| sanitize_generated_name_checked(&raw, name_budget));
+            let from_url = derive_name_from_url(&authoritative_url)
+                .map(|raw| sanitize_generated_name_with_budget(&raw, name_budget));
+            from_header
+                .or(from_url)
+                .unwrap_or_else(|| FALLBACK_NAME.to_string())
+        }
     };
     let final_path = run.dir.join(&name);
     let planned = {
@@ -5328,6 +5384,8 @@ async fn probe_ftp_source(
         accept_ranges: probe.resume_supported,
         encoding: None,
         content_type: None,
+        // FTP carries no Content-Disposition (an HTTP-only header).
+        content_disposition: None,
     };
     match probe.validator.total_len {
         None => Err(HttpError::Transport(
@@ -7162,12 +7220,13 @@ mod tests {
         );
     }
 
-    /// The import fold face (the three persistence keys): checksum/
-    /// remote-time/http-incomplete-suffix fold into [`HttpPersistConfig`]
-    /// via the persist driver — the verdict faces read the row payload, so
-    /// a value landing in cfg is the start of end-to-end consumption. TLS
-    /// trust keys (check-certificate/ca-certificate) do not fold (the
-    /// fail-closed stance).
+    /// The import fold face (the four persistence keys): checksum/
+    /// remote-time/http-incomplete-suffix/content-disposition-default-utf8
+    /// fold into [`HttpPersistConfig`] via the persist driver — the verdict
+    /// faces read the row payload, so a value landing in cfg is the start
+    /// of end-to-end consumption. TLS trust keys
+    /// (check-certificate/ca-certificate) do not fold (the fail-closed
+    /// stance).
     #[test]
     fn fold_imported_options_maps_persist_face_keys() {
         let digest = "ab".repeat(32);
@@ -7180,6 +7239,10 @@ mod tests {
                 (
                     "http-incomplete-suffix".to_string(),
                     ".crdownload".to_string(),
+                ),
+                (
+                    "content-disposition-default-utf8".to_string(),
+                    "true".to_string(),
                 ),
                 // TLS trust keys do not fold: carried on an imported row, they still never
                 // take effect (the new session's default verification — the tightening
@@ -7200,6 +7263,10 @@ mod tests {
         assert!(
             cfg.remote_time,
             "imported remote-time must fold into the persist face"
+        );
+        assert!(
+            cfg.content_disposition_default_utf8,
+            "the imported header-naming decode face must fold into the persist face"
         );
         assert_eq!(
             cfg.incomplete_suffix, ".crdownload",
@@ -7401,6 +7468,7 @@ mod tests {
             rename_pending: true,
             checksum: Some("sha-256=abcd".into()),
             remote_time: true,
+            content_disposition_default_utf8: true,
             imported_options: None,
             imported_progress: true,
             origin_fork_key: None,
@@ -7418,6 +7486,10 @@ mod tests {
         assert!(back.rename_pending);
         assert_eq!(back.checksum.as_deref(), Some("sha-256=abcd"));
         assert!(back.remote_time);
+        assert!(
+            back.content_disposition_default_utf8,
+            "the header-naming decode face round-trips faithfully"
+        );
         assert!(
             back.imported_progress,
             "the imported-bitmap flag round-trips faithfully"

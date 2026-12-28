@@ -637,6 +637,22 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
             Ok(())
         }),
     ),
+    // `--content-disposition-default-utf8` (default false = ISO-8859-1):
+    // the quoted-string decode face of a Content-Disposition plain
+    // `filename` (the extended `filename*` carries its own charset
+    // either way). aria2 gives it setInitialOption (a per-download
+    // initial option, OptionHandlerFactory.cc:1057-1060) — mirrored
+    // here as a persist-face row: the decode rule is decided with the
+    // task at creation.
+    OptionDecl::table_row(
+        "content-disposition-default-utf8",
+        OptionFace::http_persist().folding(),
+        HttpTaskApply::Persist(|c, v| {
+            c.content_disposition_default_utf8 =
+                parse_bool_strict(v, "--content-disposition-default-utf8")?;
+            Ok(())
+        }),
+    ),
     // ---- Runtime face (face.runtime: not persisted, rebuilt from the new
     // session options after restart; narrow exception: the concurrency
     // intent face split/cap replays with the row — see bootstrap_http) ----
@@ -3177,7 +3193,7 @@ mod option_table_governance {
     use crate::session::options::{HTTP_PERSIST_OPTION_NAMES, HTTP_RUNTIME_OPTION_NAMES};
 
     /// Table ↔ accepted-name mirror consistency: persist row names =
-    /// HTTP_PERSIST_OPTION_NAMES positionally (the table's first three
+    /// HTTP_PERSIST_OPTION_NAMES positionally (the table's first four
     /// rows are the persist face); runtime row names (including manual-arm
     /// rows — the paired credential keys are registered) = set equality
     /// with HTTP_RUNTIME_OPTION_NAMES; the two faces are disjoint (the
@@ -3220,11 +3236,12 @@ mod option_table_governance {
     /// Manual-arm and fold-bit registration completeness (the governance
     /// axis): rows with apply = None (executors in the explicit section)
     /// are exactly the four paired credential keys; the fold-bit key set =
-    /// twelve keys — the request-identity domain's nine keys (the four
+    /// thirteen keys — the request-identity domain's nine keys (the four
     /// credential keys + header/user-agent/all-proxy/https-proxy/referer,
-    /// the runtime face) + the persist face's three keys
-    /// (checksum/remote-time/http-incomplete-suffix — imported tasks
-    /// restore their end-to-end verification / mtime / suffix with the
+    /// the runtime face) + the persist face's four keys
+    /// (checksum/remote-time/http-incomplete-suffix/content-disposition-
+    /// default-utf8 — imported tasks restore their end-to-end
+    /// verification / mtime / suffix / header-decode rule with the
     /// row); cumulative ⊆ fold and exactly header (the multi-header "\n"
     /// join shape); fold keys ⊆ the runtime face ∪ the persist face
     /// (check-certificate/ca-certificate do not fold — the fail-closed
@@ -3254,6 +3271,7 @@ mod option_table_governance {
             [
                 "all-proxy",
                 "checksum",
+                "content-disposition-default-utf8",
                 "ftp-passwd",
                 "ftp-user",
                 "header",
@@ -3266,7 +3284,7 @@ mod option_table_governance {
                 "user-agent"
             ],
             "fold_imported_options key set = the declaration table's fold-bit projection \
-             (request-identity domain + the persist face's three keys)"
+             (request-identity domain + the persist face's four keys)"
         );
         let cumulative: Vec<&str> = HTTP_TASK_OPTION_TABLE
             .iter()

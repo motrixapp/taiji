@@ -893,12 +893,46 @@
   e2e 锚定测试 = `http_retry_after_is_honored_between_attempts`（间隔
   ≥900ms，被服务器值替换）+
   `http_throttle_without_retry_after_keeps_default_pace`。
+- **Content-Disposition 命名（默认开启；aria2 有而 taiji 此前完全未实现
+  的行为）**：无 `--out` 时，终响应的 `Content-Disposition` 头为下载命名
+  —— 优先级 `--out` > 头名 > URL 名 > 回退（上游同法应用该头：
+  `HttpResponse::determineFilename`、`HttpResponseCommand.cc:264`）。
+  解析器 = `taiji-http::content_disposition::parse_filename`（对原始头值
+  字节的纯总体函数；fuzz 目标 `content_disposition`）：带反斜杠转义的
+  引号串、未加引号 token、RFC 8187 `filename*` 扩展值（`utf-8`/
+  `iso-8859-1` charset；未知 charset 按参数缺席处理，RFC 6266 §4.3；
+  两参数同在时 `filename*` 胜出）；纯 `filename` 按字面取用（不做百分号
+  解码），其引号串字节缺省按 ISO-8859-1 读，任务携带
+  `--content-disposition-default-utf8=true` 时按 UTF-8 读（每下载面：
+  addUri 选项 / changeOption / CLI 旗标，并同其余 persist 族键一样由
+  `getOption` 回显；随任务行创建时持久化，复用保持其解码面；aria2 的
+  changeGlobalOption 位在 taiji 无对应面 —— 会话全局默认不被消费）。
+  头名字走与 URL 名相同的全量净化通道（带分隔符的头值落为 `--dir` 内的
+  单分量普通文件；净化后为空的名字回落 URL 名）。由哪个镜像裁定：合并
+  的 authoritative 记录 —— `Segmented` 计划取首个可分段源，否则
+  `SingleConnection` 取首个存活源（`taiji-http::probe::merge_probes`）
+  —— 应答不同名字的镜像不会在中途翻转任务名。`416 bytes */0` 空文件
+  合并没有探针记录，因此不带头名（与上游一致：`>= 300` 响应从不应用该
+  头，`HttpResponseCommand.cc:226-230`）；`200` 且 `Content-Length: 0`
+  则会使用头名。宽容
+  形态差与"净化替代拒绝"差已登记于 `docs/compat/aria2-v1-deviations.yaml`
+  （`cd-naming-tolerated-forms` / `cd-naming-sanitize-not-reject` /
+  `cd-ext-unknown-charset-absent`）。名字只在首次激活裁一次：复用的任务
+  保持已存名，即使恢复响应携带不同的头。锚点：`taiji-http::
+  content_disposition`、探针记录的 `content_disposition` 捕获
+  （`taiji-http::probe::ProbeResult`）、`taiji-core::session::actor::
+  http_task`（drive 命名点）。测试：解析器表
+  （`content_disposition::tests`）与管线钉子
+  （`http_header_name_is_used_when_no_out`/`http_out_option_wins_over_header_name`/
+  `http_malformed_header_falls_back_to_url_name`/
+  `http_path_bearing_header_lands_inside_dir`/`http_resumed_task_keeps_its_stored_name`/
+  `http_cd_default_utf8_option_flips_decode_face`）。
 - **文件名平台兼容（立场 2：引擎层净化 + 真名回报）**：URL/
   Content-Disposition 派生名上，the fork 只做百分号编码转义（仅 MinGW
   构建）与目录穿越检测；`--out` 完全绕过净化，保留名/尾点尾空格/长度/
   NFD 全无处理 —— 非法名在磁盘 API 处作为任务错误失败。taiji 在引擎层
   净化（激活期名称解析点），净化后/自动重命名后的名称即任务最终名：
-  - **URL 派生名的全通道**：非法字符 `< > : " | ? *` + 控制码（C0/DEL）
+  - **URL/Content-Disposition 派生名的全通道**：非法字符 `< > : " | ? *` + 控制码（C0/DEL）
     + 路径分隔符 → `_`；Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/
     LPT1-9，含带扩展的形式）在词干后补 `_` 以保留扩展名；尾点/尾空格
     剥离；保扩展名的字节截断（完整形态 `<final name><candidate marker .N><incomplete suffix>`

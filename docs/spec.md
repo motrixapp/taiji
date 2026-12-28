@@ -336,9 +336,12 @@ degraded sources demote rather than fail the task.
 ### 4.4 Finalization and checksums
 
 Checksum verification (six hash families) with a verify-before-rename
-ordering; collision-safe naming with a Windows reserved-name policy; the
-part-file lifecycle (create → write → close → rename) is atomic per file
-with a documented directory-fsync degradation contract.
+ordering; collision-safe naming with a Windows reserved-name policy; an
+output name is resolved once at activation from `--out`, else the
+response's `Content-Disposition`, else the URL's last segment, and a
+resume keeps the stored name; the part-file lifecycle (create → write →
+close → rename) is atomic per file with a documented directory-fsync
+degradation contract.
 
 ### 4.5 Authentication and cookies
 

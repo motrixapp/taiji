@@ -125,6 +125,23 @@ pub struct HttpArgs {
         default_missing_value = "true"
     )]
     pub remote_time: Option<bool>,
+    /// Header-name decode face (aria2-compatible name
+    /// `--content-disposition-default-utf8`; default false = ISO-8859-1):
+    /// how the quoted-string bytes of a `Content-Disposition` plain
+    /// `filename` are read when the download has no `--out` — the
+    /// extended `filename*` carries its own charset either way (aria2's
+    /// rule). Persisted with the task at creation, so a resume keeps the
+    /// decode rule the task was created with. Both the bare flag and the
+    /// `=true|=false` value forms are accepted (aria2's two bool-option
+    /// forms).
+    #[arg(
+        long = "content-disposition-default-utf8",
+        action = clap::ArgAction::Set,
+        num_args(0..=1),
+        require_equals(true),
+        default_missing_value = "true"
+    )]
+    pub content_disposition_default_utf8: Option<bool>,
     /// Per-task connection hint (aria2-compatible name `--split`, domain
     /// 1-4096, out-of-domain rejects the task). Under dynamic scheduling
     /// (the default) it is the AIMD slow-start starting point (concurrency
@@ -893,6 +910,12 @@ impl HttpArgs {
         // form).
         if let Some(v) = self.remote_time {
             options.insert("remote-time".to_string(), v.to_string());
+        }
+        if let Some(v) = self.content_disposition_default_utf8 {
+            options.insert(
+                "content-disposition-default-utf8".to_string(),
+                v.to_string(),
+            );
         }
         if let Some(v) = self.timeout {
             options.insert("timeout".to_string(), v.to_string());

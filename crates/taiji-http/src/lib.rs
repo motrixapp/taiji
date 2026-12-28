@@ -29,6 +29,7 @@ pub mod checksum;
 pub mod client;
 pub mod coalesce;
 pub mod conn_timing;
+pub mod content_disposition;
 pub mod coordinator;
 pub mod degraded;
 pub mod finalize;

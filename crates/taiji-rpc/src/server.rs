@@ -802,6 +802,16 @@ async fn metrics_gate(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
+    // Same transport gates as /jsonrpc: the Origin rule (a cross-origin
+    // page can read /metrics output by simple GET only if same-origin —
+    // refused) and, in the anonymous form, the loopback Host rule (the
+    // DNS rebinding read face; see [`host_gate`]).
+    if let Some(resp) = origin_gate(&state, &headers) {
+        return resp;
+    }
+    if let Some(resp) = host_gate(&state, &headers) {
+        return resp;
+    }
     if listen_all_secret_only(&state) {
         if let Some(resp) = bearer_gate(&state, Some(addr.ip()), &headers).await {
             return resp;
@@ -819,6 +829,16 @@ async fn http_jsonrpc(State(state): State<Arc<AppState>>, req: Request) -> Respo
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    // Origin gate first (a cross-origin simple POST is refused like the
+    // WS upgrade face), then the anonymous-form Host gate (the DNS
+    // rebinding face); both are cheap header checks that precede the
+    // Basic gate, so a 403 here never consumes the unauthorized delay.
+    if let Some(resp) = origin_gate(&state, req.headers()) {
+        return resp;
+    }
+    if let Some(resp) = host_gate(&state, req.headers()) {
+        return resp;
+    }
     // Basic auth runs at the header layer, before the body is read (the
     // reference authenticates once headers are complete,
     // HttpServerCommand.cc — so 401 precedes the 413 over-limit face).
@@ -905,6 +925,97 @@ fn origin_authority(origin: &str) -> Option<&str> {
     (!authority.is_empty()).then_some(authority)
 }
 
+/// The anonymous credential face: neither `--rpc-secret` nor Basic
+/// credentials configured (`basic` unset entirely; user-only Basic keeps
+/// this predicate false — the deployment configured the Basic face, and
+/// authenticated forms are untouched). This is the form that binds
+/// loopback and exposes the anonymous read face the Host gate closes.
+fn anonymous_form(state: &AppState) -> bool {
+    state.secret.is_none() && state.basic.is_none()
+}
+
+/// Does a `Host` header value name the loopback listener? `localhost`
+/// (ASCII case-insensitive), an IPv4 loopback literal (127.0.0.0/8), or
+/// an IPv6 loopback literal (`[::1]`), each with an optional port (the
+/// port is not matched against the bound port — a browser addressing the
+/// loopback by any port is not the rebinding face, which sends the
+/// attacker's own hostname). Bracketless IPv6 is not legal in a Host
+/// header (RFC 7230 §5.4) and does not match.
+fn host_header_names_loopback(host: &str) -> bool {
+    let host = host.trim();
+    // Bracketed IPv6 literal (optionally `[...]:port`).
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let loopback = addr
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|a| a.is_loopback());
+        return loopback
+            && (after.is_empty()
+                || (after.starts_with(':') && after[1..].bytes().all(|b| b.is_ascii_digit())));
+    }
+    // reg-name / IPv4 literal, optionally `:port`.
+    let (name, port) = match host.rsplit_once(':') {
+        // A bare IPv6 without brackets contains colons but no valid port
+        // digits split — treat any non-digits tail as part of the name
+        // (never loopback below).
+        Some((n, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (n, Some(p)),
+        _ => (host, None),
+    };
+    let _ = port;
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|a| a.is_loopback())
+}
+
+/// The anonymous-form Host gate: a request whose `Host` header does not
+/// name the loopback listener is refused with 403 and a message naming
+/// the Host value and the two ways forward (reach the daemon by its
+/// loopback name, or set `--rpc-secret`). Closes the DNS-rebinding read
+/// face (`tellStatus`/`getOption`/`/metrics` read as same-origin by the
+/// browser because the page's own hostname resolves to 127.0.0.1). A
+/// missing `Host` header is allowed (in-process test requests; hyper
+/// itself rejects HTTP/1.1 without Host). Authenticated deployments are
+/// untouched.
+fn host_gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    if !anonymous_form(state) {
+        return None;
+    }
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok())?;
+    if host_header_names_loopback(host) {
+        return None;
+    }
+    let body = format!(
+        "request Host '{host}' does not name this daemon's loopback listener: the \
+         anonymous (no --rpc-secret) RPC surface answers only to a loopback Host \
+         (localhost, a 127.0.0.0/8 or ::1 literal, optional port). Reach the daemon \
+         by its loopback name, or set --rpc-secret (any Host is then served)."
+    );
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
+            body,
+        )
+            .into_response(),
+    )
+}
+
+/// The Origin gate shared with the WS upgrade face, applied to
+/// `POST /jsonrpc` and `GET /metrics`: a cross-origin `Origin` is
+/// refused with 403 (a page on another origin can send simple POSTs at
+/// the loopback daemon). No Origin header = non-browser client, allowed;
+/// `--rpc-allow-origin-all` allows all.
+fn origin_gate(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    if ws_origin_allowed(state, headers) {
+        None
+    } else {
+        Some(StatusCode::FORBIDDEN.into_response())
+    }
+}
+
 /// `GET /jsonrpc`: WebSocket upgrade. Upgrades pass the same
 /// Basic gate (the reference authenticates before the WS branch,
 /// HttpServerCommand.cc) and the Origin same-origin gate. Upgrading
@@ -930,6 +1041,12 @@ async fn ws_upgrade(
 ) -> Response {
     if !ws_origin_allowed(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    // The anonymous-form Host gate applies to the upgrade face too (a
+    // rebinding page's WS is same-origin from the browser's point of
+    // view; see [`host_gate`]).
+    if let Some(resp) = host_gate(&state, &headers) {
+        return resp;
     }
     if let Some(resp) = basic_gate(&state, Some(addr.ip()), &headers).await {
         return resp;
@@ -1937,6 +2054,228 @@ mod tests {
         let (_, head) =
             ws_handshake_raw(server.local_addr, "Origin: http://evil.example\r\n").await;
         assert!(head.starts_with("HTTP/1.1 101"), "opt-out: {head}");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_join).await;
+    }
+
+    /// Transport regression: the POST /jsonrpc Origin gate (the WS gate
+    /// applied to the POST face; aria2 issue #1752 residual) — a page on
+    /// another origin can send simple POSTs at the loopback daemon, so a
+    /// cross-origin `Origin` is refused with 403 like the upgrade face.
+    /// Same-origin passes; no Origin (non-browser) passes;
+    /// `--rpc-allow-origin-all` allows all.
+    #[tokio::test]
+    async fn http_jsonrpc_rejects_cross_origin_post_unless_same_origin_or_opt_out() {
+        let (session, actor_join) = taiji_core::session::SessionActor::spawn();
+        let shutdown = CancellationToken::new();
+        let server = serve(
+            RpcConfig {
+                port: 0,
+                ..Default::default()
+            },
+            Arc::new(session),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = server.local_addr;
+        let body = r#"{"id":1,"method":"getVersion"}"#;
+        let post = |host: &str, origin: Option<&str>| {
+            let origin = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            format!(
+                "POST /jsonrpc HTTP/1.1\r\nHost: {host}\r\n{origin}\
+                 Content-Type: text/plain\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        // Cross-origin Origin → 403 (the simple-POST drive face).
+        let (status, _, _) =
+            http_roundtrip(addr, &post(&addr.to_string(), Some("http://evil.example"))).await;
+        assert_eq!(status, 403, "cross-origin POST must be refused");
+        // Same-origin (Origin authority == Host) → served.
+        let (status, _, body_out) = http_roundtrip(
+            addr,
+            &post(&addr.to_string(), Some(&format!("http://{addr}"))),
+        )
+        .await;
+        assert_eq!(status, 200, "same-origin POST must be served");
+        assert!(body_out.contains("taiji/"), "getVersion: {body_out}");
+        // No Origin (curl/aria2 CLI and other non-browsers) → served.
+        let (status, _, _) = http_roundtrip(addr, &post(&addr.to_string(), None)).await;
+        assert_eq!(status, 200, "no Origin = non-browser, served");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_join).await;
+
+        // allow-origin-all: explicit allow-all (CORS-consistent opt-in).
+        let (session, actor_join) = taiji_core::session::SessionActor::spawn();
+        let shutdown = CancellationToken::new();
+        let server = serve(
+            RpcConfig {
+                port: 0,
+                allow_origin_all: true,
+                ..Default::default()
+            },
+            Arc::new(session),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+        let (status, _, _) = http_roundtrip(
+            server.local_addr,
+            &post(&server.local_addr.to_string(), Some("http://evil.example")),
+        )
+        .await;
+        assert_eq!(status, 200, "opt-out: cross-origin POST served");
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_join).await;
+    }
+
+    /// Transport regression: the anonymous-form Host gate (the DNS
+    /// rebinding read face; aria2 issue #1752 residual). When neither
+    /// --rpc-secret nor Basic credentials are configured — the form that
+    /// binds loopback — the Host header must name the loopback listener
+    /// (`localhost` ASCII case-insensitive, a 127.0.0.0/8 literal, or
+    /// the ::1 literal, each with an optional port); any other Host is
+    /// refused with 403 on POST, the WS upgrade and /metrics. A missing
+    /// Host (in-process requests; hyper itself rejects HTTP/1.1 without
+    /// Host) is allowed. Authenticated deployments are untouched.
+    #[tokio::test]
+    async fn anonymous_host_gate_refuses_foreign_host_and_serves_loopback() {
+        let (session, actor_join) = taiji_core::session::SessionActor::spawn();
+        let shutdown = CancellationToken::new();
+        let server = serve(
+            RpcConfig {
+                port: 0,
+                ..Default::default()
+            },
+            Arc::new(session),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = server.local_addr;
+        let body = r#"{"id":1,"method":"getVersion"}"#;
+        let post_with_host = |host: &str| {
+            format!(
+                "POST /jsonrpc HTTP/1.1\r\nHost: {host}\r\n\
+                 Content-Type: text/plain\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let get_metrics_with_host = |host: &str| {
+            format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+        };
+        // Minimal handshake with an explicit Host (the shared helper
+        // always stamps `Host: {addr}`, which would double the header).
+        async fn ws_head_with_host(addr: SocketAddr, host: &str) -> String {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut sock = tokio::net::TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("connect: {e}"));
+            let req = format!(
+                "GET /jsonrpc HTTP/1.1\r\nHost: {host}\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            sock.write_all(req.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("handshake write: {e}"));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let n = sock
+                    .read(&mut byte)
+                    .await
+                    .unwrap_or_else(|e| panic!("handshake read: {e}"));
+                if n == 0 {
+                    panic!("connection closed during handshake");
+                }
+                head.push(byte[0]);
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&head).into_owned()
+        }
+
+        // Foreign Host (the rebinding face) → 403 on POST / WS / metrics,
+        // with the remediation message naming the Host value.
+        let (status, _, body_out) =
+            http_roundtrip(addr, &post_with_host("attacker.example:6800")).await;
+        assert_eq!(status, 403, "foreign Host POST must be refused");
+        assert!(
+            body_out.contains("attacker.example:6800") && body_out.contains("--rpc-secret"),
+            "the 403 names the Host and the two ways forward: {body_out}"
+        );
+        let head = ws_head_with_host(addr, "attacker.example:6800").await;
+        assert!(head.starts_with("HTTP/1.1 403"), "foreign Host WS: {head}");
+        let (status, _, _) =
+            http_roundtrip(addr, &get_metrics_with_host("attacker.example:6800")).await;
+        assert_eq!(status, 403, "foreign Host /metrics must be refused");
+
+        // Loopback names are served (optional port, case-insensitive
+        // localhost, the 127/8 and ::1 literals).
+        for host in [
+            "localhost:6800",
+            "LOCALHOST:6800",
+            "127.0.0.1:6800",
+            "127.9.9.9",
+            "[::1]:6800",
+        ] {
+            let (status, _, body_out) = http_roundtrip(addr, &post_with_host(host)).await;
+            assert_eq!(
+                status, 200,
+                "loopback Host {host} POST must be served: {body_out}"
+            );
+            assert!(body_out.contains("taiji/"), "{host}: {body_out}");
+        }
+
+        // A missing Host header is allowed (in-process/test requests).
+        let no_host = format!(
+            "POST /jsonrpc HTTP/1.1\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, _, _) = http_roundtrip(addr, &no_host).await;
+        assert_eq!(status, 200, "missing Host (non-HTTP/1.1 client) is allowed");
+
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), actor_join).await;
+
+        // Authenticated form (a set secret): a foreign Host is served —
+        // the gate closes the anonymous read face only.
+        let (session, actor_join) = taiji_core::session::SessionActor::spawn();
+        let shutdown = CancellationToken::new();
+        let server = serve(
+            RpcConfig {
+                port: 0,
+                secret: Some("host-gate-secret".to_string()),
+                ..Default::default()
+            },
+            Arc::new(session),
+            shutdown.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = server.local_addr;
+        // The token-carrying shape (a set secret makes `token:` required
+        // for every method — the foreign Host is not the thing being
+        // refused here).
+        let authed_body = r#"{"id":1,"method":"getVersion","params":["token:host-gate-secret"]}"#;
+        let authed_post = format!(
+            "POST /jsonrpc HTTP/1.1\r\nHost: attacker.example:6800\r\n\
+             Content-Type: text/plain\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{authed_body}",
+            authed_body.len()
+        );
+        let (status, _, body_out) = http_roundtrip(addr, &authed_post).await;
+        assert_eq!(status, 200, "authenticated form serves a foreign Host");
+        assert!(body_out.contains("taiji/"), "{body_out}");
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), actor_join).await;
     }

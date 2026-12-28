@@ -1693,8 +1693,12 @@ async fn batch_group_range_ignored_requeues_and_completes() {
     const TOTAL: u64 = 512 * 1024;
     let dir = temp_dir("http-batch-b2-200");
     let body: Vec<u8> = (0..TOTAL as usize).map(|i| (i % 199) as u8).collect();
-    let origin =
-        spawn_drift_origin(Arc::new(body.clone()), DriftMode::Once, DriftAnomaly::PlainOk).await;
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Once,
+        DriftAnomaly::PlainOk,
+    )
+    .await;
     let (handle, join) = SessionActor::spawn();
 
     let gid = gid_of(
@@ -1737,8 +1741,7 @@ async fn batch_group_range_ignored_requeues_and_completes() {
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
     assert_eq!(
-        entry.completed_length,
-        TOTAL,
+        entry.completed_length, TOTAL,
         "the task completes despite the one-off download-phase 200"
     );
     let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
@@ -1937,12 +1940,14 @@ async fn spawn_extent0_drifting_origin(body: Arc<Vec<u8>>) -> FlakyOrigin {
 }
 
 /// Positive case 1 (fail-exit teardown of the worker pool): when the grid
-/// path's fatal_b2 exit (RangeIgnored terminates in one shot) fires, the
-/// other 15 workers are still slow-transferring — pre-fix, fail returned
-/// directly and detached workers kept claiming extents and firing requests
-/// (bandwidth drained on after the task was already error); post-fix the
-/// unified teardown (abort + join + `.part` close) completes before the
-/// error row, so from the moment Error is observable the origin sees zero
+/// path's fatal exit fires (RangeIgnored exhausting the single-source
+/// failure budget — the source-level stance retries extent 0 against the
+/// delayed-200 origin ~5 rounds before the terminal), the other workers
+/// are still slow-transferring — pre-fix, fail returned directly and
+/// detached workers kept claiming extents and firing requests (bandwidth
+/// drained on after the task was already error); post-fix the unified
+/// teardown (abort + join + `.part` close) completes before the error
+/// row, so from the moment Error is observable the origin sees zero
 /// follow-up data requests (a precise 1.5s window equality assertion —
 /// teardown is join semantics, not probabilistic). The final name never
 /// appears (failure semantics).
@@ -1974,7 +1979,11 @@ async fn grid_fail_teardown_stops_detached_workers_zero_requests() {
     );
 
     let mut stopped: Vec<TorrentStatusView> = Vec::new();
-    wait_until(async || {
+    // The single-source budget exhaustion takes tens of seconds under
+    // a 16-worker static grid (the extent-0 retries interleave with the
+    // other workers' slow transfers), so this anchor polls its own wide
+    // window instead of the 5s default.
+    for _ in 0..120 {
         stopped = status_list(
             &call(
                 &handle,
@@ -1986,19 +1995,27 @@ async fn grid_fail_teardown_stops_detached_workers_zero_requests() {
             )
             .await,
         );
-        stopped
+        if stopped
             .iter()
             .any(|v| v.gid == gid && v.status == StatusKind::Error)
-    })
-    .await;
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let entry = stopped
         .iter()
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.status,
+        StatusKind::Error,
+        "the single always-lying source ends the task at the budget's end"
+    );
     let msg = entry.error_message.as_deref().unwrap_or_default();
     assert!(
         msg.contains("taiji.http.range_ignored"),
-        "fatal_b2 exit trigger face: {msg:?}"
+        "fatal exit trigger face: {msg:?}"
     );
     assert!(
         origin.data_request_count() >= 2,
@@ -2671,8 +2688,7 @@ async fn batch_group_bad_range_echo_requeues_and_completes() {
         .find(|v| v.gid == gid)
         .unwrap_or_else(|| panic!("entry"));
     assert_eq!(
-        entry.completed_length,
-        TOTAL,
+        entry.completed_length, TOTAL,
         "the task completes despite the one-off echo mismatch"
     );
     let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));

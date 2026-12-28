@@ -1035,7 +1035,11 @@ impl DriftOrigin {
     }
 }
 
-async fn spawn_drift_origin(body: Arc<Vec<u8>>, mode: DriftMode, anomaly: DriftAnomaly) -> DriftOrigin {
+async fn spawn_drift_origin(
+    body: Arc<Vec<u8>>,
+    mode: DriftMode,
+    anomaly: DriftAnomaly,
+) -> DriftOrigin {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1155,8 +1159,12 @@ async fn http_bad_echo_once_then_correct_completes() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-b2-echo-once");
     let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin =
-        spawn_drift_origin(Arc::new(body.clone()), DriftMode::Once, DriftAnomaly::EchoOff).await;
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Once,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
 
     let gid = gid_of(
         &call(
@@ -1361,8 +1369,12 @@ async fn http_range_ignored_once_then_correct_completes() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-b2-200-once");
     let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin =
-        spawn_drift_origin(Arc::new(body.clone()), DriftMode::Once, DriftAnomaly::PlainOk).await;
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Once,
+        DriftAnomaly::PlainOk,
+    )
+    .await;
 
     let gid = gid_of(
         &call(
@@ -1583,7 +1595,10 @@ impl DegradedOrigin {
     }
 
     fn request_count(&self) -> usize {
-        self.requests.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 }
 
@@ -1601,8 +1616,11 @@ async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> Degr
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let (body, requests, script) =
-                (Arc::clone(&body), Arc::clone(&requests_t), Arc::clone(&script));
+            let (body, requests, script) = (
+                Arc::clone(&body),
+                Arc::clone(&requests_t),
+                Arc::clone(&script),
+            );
             tokio::spawn(async move {
                 let mut buf: Vec<u8> = Vec::new();
                 {
@@ -1622,8 +1640,7 @@ async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> Degr
                         // Probe: 200 with no Content-Length (chunked /
                         // EOF-delimited verdict → the degraded path); the
                         // probe face reads the head and drops the stream.
-                        let resp =
-                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+                        let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
                         sock.write_all(resp.as_bytes()).await.ok();
                         sock.write_all(&body).await.ok();
                         let _ = sock.shutdown().await;
@@ -1636,7 +1653,11 @@ async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> Degr
                         // end, the full body with a connection close.
                         let step = {
                             let mut q = script.lock().unwrap_or_else(|p| p.into_inner());
-                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
                         };
                         match step {
                             Some((status, retry_after)) => {
@@ -1644,9 +1665,7 @@ async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> Degr
                                 if let Some(ra) = retry_after {
                                     resp.push_str(&format!("Retry-After: {ra}\r\n"));
                                 }
-                                resp.push_str(
-                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                                );
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
                                 sock.write_all(resp.as_bytes()).await.ok();
                                 let _ = sock.shutdown().await;
                             }
@@ -1721,8 +1740,7 @@ async fn spawn_degraded_origin_persistent_503(body: Arc<Vec<u8>>) -> DegradedOri
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(std::time::Instant::now());
-                    let resp =
-                        "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let resp = "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     sock.write_all(resp.as_bytes()).await.ok();
                     let _ = sock.shutdown().await;
                 }
@@ -1744,11 +1762,8 @@ async fn http_degraded_503_once_then_correct_completes() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-degraded-503");
     let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin = spawn_degraded_origin(
-        Arc::new(body.clone()),
-        degraded_script(vec![(503, None)]),
-    )
-    .await;
+    let origin =
+        spawn_degraded_origin(Arc::new(body.clone()), degraded_script(vec![(503, None)])).await;
 
     let gid = gid_of(
         &call(
@@ -1871,11 +1886,8 @@ async fn http_degraded_403_fails_immediately() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-degraded-403");
     let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin = spawn_degraded_origin(
-        Arc::new(body.clone()),
-        degraded_script(vec![(403, None)]),
-    )
-    .await;
+    let origin =
+        spawn_degraded_origin(Arc::new(body.clone()), degraded_script(vec![(403, None)])).await;
 
     let gid = gid_of(
         &call(
@@ -10299,7 +10311,11 @@ async fn spawn_probe_script_origin(
                             .push(std::time::Instant::now());
                         let step = {
                             let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
-                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
                         };
                         match step {
                             Some((status, retry_after)) => {
@@ -10307,17 +10323,14 @@ async fn spawn_probe_script_origin(
                                 if let Some(ra) = retry_after {
                                     resp.push_str(&format!("Retry-After: {ra}\r\n"));
                                 }
-                                resp.push_str(
-                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                                );
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
                                 sock.write_all(resp.as_bytes()).await.ok();
                                 let _ = sock.shutdown().await;
                                 return;
                             }
                             None => {
-                                let mut resp = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n"
-                                );
+                                let mut resp =
+                                    format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n");
                                 resp.push_str("Connection: close\r\n\r\n");
                                 sock.write_all(resp.as_bytes()).await.ok();
                                 sock.write_all(&body).await.ok();
@@ -10335,7 +10348,11 @@ async fn spawn_probe_script_origin(
                         // a correct segmentable 206.
                         let step = {
                             let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
-                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
                         };
                         match step {
                             Some((status, retry_after)) => {
@@ -10343,9 +10360,7 @@ async fn spawn_probe_script_origin(
                                 if let Some(ra) = retry_after {
                                     resp.push_str(&format!("Retry-After: {ra}\r\n"));
                                 }
-                                resp.push_str(
-                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                                );
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
                                 sock.write_all(resp.as_bytes()).await.ok();
                                 let _ = sock.shutdown().await;
                                 return;
@@ -10393,8 +10408,7 @@ async fn http_probe_429_once_then_good_completes() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-probe-429");
     let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin =
-        spawn_probe_script_origin(Arc::new(body.clone()), vec![(429, Some("1"))]).await;
+    let origin = spawn_probe_script_origin(Arc::new(body.clone()), vec![(429, Some("1"))]).await;
 
     let gid = gid_of(
         &call(
@@ -10434,11 +10448,7 @@ async fn http_probe_429_once_then_good_completes() {
     assert_eq!(entry.completed_length, body.len() as u64);
     let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
     assert_eq!(got, body);
-    assert_eq!(
-        origin.probe_count(),
-        2,
-        "one 429 probe, one good probe"
-    );
+    assert_eq!(origin.probe_count(), 2, "one 429 probe, one good probe");
 
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
@@ -10604,9 +10614,11 @@ async fn http_forced_deflate_fails_without_a_completed_file() {
     let (handle, join) = SessionActor::spawn();
     let dir = temp_dir("http-forced-deflate");
     let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-    let origin =
-        spawn_force_encoded_origin(Arc::new(body.clone()), Some(("Content-Encoding", "deflate")))
-            .await;
+    let origin = spawn_force_encoded_origin(
+        Arc::new(body.clone()),
+        Some(("Content-Encoding", "deflate")),
+    )
+    .await;
 
     let gid = gid_of(
         &call(
@@ -10703,8 +10715,11 @@ async fn spawn_range_allergic_origin(body: Arc<Vec<u8>>) -> RangeAllergicOrigin 
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let (body, ranged_hits, plain_hits) =
-                (Arc::clone(&body), Arc::clone(&ranged_t), Arc::clone(&plain_t));
+            let (body, ranged_hits, plain_hits) = (
+                Arc::clone(&body),
+                Arc::clone(&ranged_t),
+                Arc::clone(&plain_t),
+            );
             tokio::spawn(async move {
                 let mut buf: Vec<u8> = Vec::new();
                 // One request per connection: the answer closes it.
@@ -10740,9 +10755,7 @@ async fn spawn_range_allergic_origin(body: Arc<Vec<u8>>) -> RangeAllergicOrigin 
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .push(std::time::Instant::now());
-                    let mut resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n"
-                    );
+                    let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n");
                     resp.push_str("Connection: close\r\n\r\n");
                     sock.write_all(resp.as_bytes()).await.ok();
                     sock.write_all(&body).await.ok();
@@ -10819,7 +10832,11 @@ async fn http_range_allergic_probe_falls_back_to_plain_get() {
     // Two plain GETs: the probe's no-range fallback plus the degraded
     // single-connection download itself (the no-range verdict downloads
     // plain).
-    assert_eq!(origin.plain_count(), 2, "fallback probe + degraded download");
+    assert_eq!(
+        origin.plain_count(),
+        2,
+        "fallback probe + degraded download"
+    );
 
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;

@@ -519,6 +519,37 @@ impl SegmentTransport for HttpBodyTransport {
                 self.head.store(true, Ordering::Release);
                 let status = followed.response.status();
                 if !status.is_success() {
+                    // Classification aligned with the range transport
+                    // (the ranged grid path retries 5xx and honors
+                    // `Retry-After` — the degraded single stream
+                    // answers for the same source and gets the same
+                    // tolerance): 429/503 carrying a parseable
+                    // `Retry-After` → the wait rides the error (the
+                    // consumer clamps it); everything else keeps the
+                    // status error (the routing face decides
+                    // retryable-vs-final by the status — 408/429/5xx
+                    // retry, the rest of the 4xx family is the
+                    // source's answer). Through a proxy, a 502/504 is
+                    // the proxy's own silence
+                    // ([`HttpClient::status_error`] → Unreachable) and
+                    // keeps the network-wait path.
+                    if matches!(
+                        status.as_u16(),
+                        HTTP_TOO_MANY_REQUESTS | HTTP_SERVICE_UNAVAILABLE
+                    ) && let Some(after_secs) = followed
+                        .response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()))
+                    {
+                        let e = HttpError::RetryAfter {
+                            status: status.as_u16(),
+                            after_secs,
+                        };
+                        note_http_error(&e);
+                        return Err(e);
+                    }
                     let e = self
                         .client
                         .status_error(followed.final_url.as_str(), status.as_u16());

@@ -1554,6 +1554,443 @@ async fn http_always_range_ignored_single_source_fails_after_budget() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Degraded-path origin: the probe (`Range: bytes=0-0`) is answered
+/// `200 OK` with **no Content-Length** (the unknown-length verdict →
+/// the degraded single-connection EOF-delimited path). Plain GETs are
+/// answered by a small script: a queue of (status, retry_after) pairs
+/// consumed in order, then a final `200` + full body + connection
+/// close. Every request head's arrival is timestamped.
+/// The data-GET script carrier: a FIFO of (status, Retry-After) steps.
+type DegradedScript = Arc<std::sync::Mutex<Vec<(u16, Option<String>)>>>;
+
+struct DegradedOrigin {
+    addr: std::net::SocketAddr,
+    requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl DegradedOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn request_times(&self) -> Vec<std::time::Instant> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: DegradedScript) -> DegradedOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_t = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, requests, script) =
+                (Arc::clone(&body), Arc::clone(&requests_t), Arc::clone(&script));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let lower = head.to_ascii_lowercase();
+                    if lower.contains("range: bytes=0-0") {
+                        // Probe: 200 with no Content-Length (chunked /
+                        // EOF-delimited verdict → the degraded path); the
+                        // probe face reads the head and drops the stream.
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body).await.ok();
+                        let _ = sock.shutdown().await;
+                    } else {
+                        requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        // Data GET: consume the script (FIFO); past its
+                        // end, the full body with a connection close.
+                        let step = {
+                            let mut q = script.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() { None } else { Some(q.remove(0)) }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str(
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                            }
+                            None => {
+                                let mut resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n",
+                                    body.len()
+                                );
+                                resp.push_str("Connection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body).await.ok();
+                                let _ = sock.shutdown().await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    DegradedOrigin { addr, requests }
+}
+
+fn degraded_script(steps: Vec<(u16, Option<&str>)>) -> DegradedScript {
+    Arc::new(std::sync::Mutex::new(
+        steps
+            .into_iter()
+            .map(|(s, ra)| (s, ra.map(str::to_string)))
+            .collect(),
+    ))
+}
+
+/// A degraded-path origin that answers every data GET with `503` (the
+/// persistent-throttle shape; the probe verdict is the same
+/// unknown-length 200 as [`spawn_degraded_origin`]).
+async fn spawn_degraded_origin_persistent_503(body: Arc<Vec<u8>>) -> DegradedOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_t = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, requests) = (Arc::clone(&body), Arc::clone(&requests_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    if head.to_ascii_lowercase().contains("range: bytes=0-0") {
+                        let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    requests
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(std::time::Instant::now());
+                    let resp =
+                        "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    DegradedOrigin { addr, requests }
+}
+
+/// The degraded single-connection path tolerates a transient status the
+/// ranged grid path already retries: the probe is answered 200 without a
+/// length (unknown → the degraded EOF-delimited stream), the first data
+/// GET gets `503`, later answers are correct — the stream is restarted
+/// instead of failing the task (upstream aria2 #2295/#1421/#1839/#1798/
+/// #1229/#1718, PR#2004). Fails on the first-occurrence fatal: the task
+/// dies with `taiji.http.unexpected_response` on the first 503.
+#[tokio::test]
+async fn http_degraded_503_once_then_correct_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-503");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(503, None)]),
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(
+        origin.request_count(),
+        2,
+        "one 503, then the restarted stream's 200"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `429` carrying `Retry-After` is honored on the degraded path too:
+/// the restart waits the clamped server value (here 1s) before the next
+/// stream, then the task completes.
+#[tokio::test]
+async fn http_degraded_429_waits_retry_after_then_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-429");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(429, Some("1"))]),
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    let times = origin.request_times();
+    assert_eq!(times.len(), 2, "one 429, then the restarted stream");
+    let gap = times[1].duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(900),
+        "the restart waited the clamped Retry-After (>= 900ms), got {gap:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `403` is an answered, deterministic refusal: the degraded path
+/// fails immediately (no stream restarts, no budget burn).
+#[tokio::test]
+async fn http_degraded_403_fails_immediately() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-403");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(403, None)]),
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("unexpected_response") || msg.contains("403"),
+        "a 403 fails with its status family: {msg:?}"
+    );
+    assert_eq!(
+        origin.request_count(),
+        1,
+        "a 403 is not retried on the degraded path"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A source that answers `503` to every stream attempt fails the task
+/// when the restart budget runs out — with the status family error (the
+/// phase-correct message names a response, not a probe).
+#[tokio::test]
+async fn http_degraded_persistent_503_fails_after_budget() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-503-persist");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin_persistent_503(Arc::new(body.clone())).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("unexpected_response") && msg.contains("503"),
+        "the budget exhaustion carries the status family and the phase-correct message: {msg:?}"
+    );
+    assert!(
+        !msg.contains("probe"),
+        "the download-phase message must not call the response a probe: {msg:?}"
+    );
+    assert!(
+        origin.request_count() >= 2,
+        "the 503 streams are restarted under the budget before exhaustion: {}",
+        origin.request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Adds a two-source task on `mode` with `split` workers per source,
 /// both sources passing the probe and then failing every data-plane
 /// request, and waits for its terminal state. Returns the status view

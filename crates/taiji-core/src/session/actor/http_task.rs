@@ -2643,7 +2643,7 @@ async fn drive_degraded(
             .await
             .map(|m| m.len() > 0)
             .unwrap_or(false);
-        match stream_restart(net, error, received, &mut restarts) {
+        match stream_restart(net, error, received, &mut restarts, &run.opts.retry) {
             Ok(wait) => {
                 info!(target: "taiji::core::http", gid = %gid_hex,
                     "stream ended early; restarting from zero");
@@ -2747,7 +2747,11 @@ async fn degraded_stream(
     net: &NetworkWait,
 ) -> Result<(u64, HandlesClosed), HttpDriveError> {
     let ended = |e: HttpError| {
-        if stream_was_cut(net, &e) {
+        if stream_was_cut(net, &e) || status_restartable(&e) {
+            // A cut and an answered transient status are both the
+            // restartable face ([`stream_restart`] tells them apart:
+            // the status restart waits the clamped Retry-After or the
+            // restart backoff, counted in the budget).
             HttpDriveError::Ended(StreamStop::Lost(e))
         } else {
             drive_failure(e)
@@ -2897,15 +2901,58 @@ impl StreamRestarts {
     }
 }
 
+/// Whether a single-connection stream failed with an answered, transient
+/// status the ranged grid path already retries (429/503 carrying
+/// `Retry-After` → [`HttpError::RetryAfter`]; other 408/429/5xx → the
+/// status error): the degraded path honors the same tolerance instead of
+/// failing on the first response (upstream aria2 #2295/#1421/#1839/#1798/
+/// #1229/#1718, PR#2004 — the grid path retries 5xx and honors
+/// `Retry-After`). Every other 4xx (401/403/404/410, ...) is a
+/// deterministic answer and stays an immediate failure; through a proxy,
+/// a 502/504 is the proxy's own silence ([`HttpError::Unreachable`]) and
+/// keeps the network-wait path.
+fn status_restartable(e: &HttpError) -> bool {
+    match e {
+        HttpError::RetryAfter { .. } => true,
+        HttpError::UnexpectedResponse { status } => matches!(*status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
 /// What follows a single-connection stream that ended early with no
 /// verdict from the source: how long to wait before starting it again,
-/// or the error the task fails with.
+/// or the error the task fails with. An answered transient status (see
+/// [`status_restartable`]) restarts too: the wait is the clamped
+/// `Retry-After` or the restart backoff, counted in the restart budget —
+/// a source that keeps answering 503 ends the task at the budget's end.
 fn stream_restart(
     net: &NetworkWait,
     error: HttpError,
     received: bool,
     restarts: &mut StreamRestarts,
+    retry_policy: &taiji_http::retry::RetryPolicy,
 ) -> Result<Duration, HttpError> {
+    let status_wait = match &error {
+        HttpError::RetryAfter { after_secs, .. } => Some(taiji_http::retry::clamp_retry_after(
+            *after_secs,
+            retry_policy,
+        )),
+        _ if status_restartable(&error) => Some(Duration::from_millis(200)),
+        _ => None,
+    };
+    if let Some(wait) = status_wait {
+        // The source answered (a status, not silence): the stretch
+        // without an answer ends, and the restart is counted.
+        net.note_answer();
+        if !restarts.cut() {
+            return Err(HttpError::Unreachable(format!(
+                "{error}; the stream was answered with a transient status {} times, each \
+                 restarted",
+                restarts.cut
+            )));
+        }
+        return Ok(taiji_http::retry::fuzz_delay(wait));
+    }
     if received || matches!(error, HttpError::Cut(_)) {
         // The stream had an answer - its head, at least: the stretch
         // without one starts over, and the restart is counted - unless
@@ -3005,7 +3052,10 @@ async fn download_eof_stream(
             ))));
         }
         r = fetch => r.map_err(|e| {
-            if stream_was_cut(net, &e) {
+            if stream_was_cut(net, &e) || status_restartable(&e) {
+                // Same restartable face as the DegradedJob path (the
+                // caller's [`stream_restart`] waits the clamped
+                // Retry-After or the restart backoff for a status).
                 HttpDriveError::Ended(StreamStop::Lost(e))
             } else {
                 drive_failure(e)
@@ -8780,6 +8830,7 @@ mod tests {
     #[test]
     fn stream_restart_follows_the_task_wait_or_the_restart_budget() {
         let net = NetworkWait::new(Duration::from_secs(600), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         // No answer: the first wait of the ladder, and no restart
         // counted.
@@ -8788,6 +8839,7 @@ mod tests {
             HttpError::Unreachable("connection refused".into()),
             false,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
         assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8801,6 +8853,7 @@ mod tests {
             HttpError::Cut("end of file before message length reached".into()),
             false,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
         assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8816,6 +8869,7 @@ mod tests {
                 HttpError::Cut("connection reset".into()),
                 true,
                 &mut restarts,
+                &retry_policy,
             )
             .unwrap_or_else(|gave_up| panic!("{gave_up}"));
             assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8827,6 +8881,7 @@ mod tests {
             HttpError::Cut("connection reset".into()),
             true,
             &mut restarts,
+            &retry_policy,
         )
         .err()
         .unwrap_or_else(|| panic!("a stream cut this often is not an outage"));
@@ -8843,26 +8898,27 @@ mod tests {
     #[test]
     fn a_cut_followed_by_silence_is_given_back() {
         let net = NetworkWait::new(Duration::from_secs(600), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         let cut = HttpError::Cut("connection reset".into());
         let silent = HttpError::Unreachable("connection refused".into());
         // An outage: cut, then no answer.
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts, &retry_policy);
         assert_eq!(
             restarts.counted, 0,
             "the outage's cut is not the source's doing"
         );
         assert_eq!(restarts.cut, 1);
         // The silence goes on: nothing left to give back.
-        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 0);
         // Two cuts with the network answering in between, then silence:
         // only the last cut is given back.
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 2);
-        let _ = stream_restart(&net, silent, false, &mut restarts);
+        let _ = stream_restart(&net, silent, false, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 1, "the first cut was answered after all");
         assert_eq!(restarts.cut, 3);
         // The silence goes on after that too: the first cut stays counted.
@@ -8871,6 +8927,7 @@ mod tests {
             HttpError::Unreachable("connection refused".into()),
             false,
             &mut restarts,
+            &retry_policy,
         );
         assert_eq!(restarts.counted, 1);
     }
@@ -8915,12 +8972,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_that_is_only_cut_gives_up_after_the_patience() {
         let net = NetworkWait::new(Duration::from_millis(300), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         let cut = HttpError::Cut("connection reset".into());
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        assert!(stream_restart(&net, cut.clone(), true, &mut restarts).is_ok());
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        assert!(stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy).is_ok());
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let over = stream_restart(&net, cut, true, &mut restarts)
+        let over = stream_restart(&net, cut, true, &mut restarts, &retry_policy)
             .err()
             .unwrap_or_else(|| panic!("nothing arrived for the patience"));
         assert_eq!(
@@ -8935,6 +8993,7 @@ mod tests {
             HttpError::Cut("connection reset".into()),
             true,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
     }

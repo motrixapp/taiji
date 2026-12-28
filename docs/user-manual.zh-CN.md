@@ -18,6 +18,14 @@ taiji http <URL…> -d <dir> [-o 文件名] [--checksum sha-256=<hex>]
 - **`--checksum <algo>=<hex>`**（algo ∈ md5|sha-1|sha-224|sha-256|sha-384|
   sha-512）：完成时做整文件校验；不匹配 = 任务失败（退出码 1），数据以
   `<file>.part` 留在磁盘供检查，不会留下损坏的最终文件。
+- **文件命名**：`--out` 优先；否则由服务器响应的 `Content-Disposition` 头
+  命名（`filename`，或 RFC 8187 的 `filename*` 形态）；否则从 URL 派生。
+  服务器所择名里含路径分隔符或其他非法字符时，会被压平为 `-d <dir>` 内的
+  单个安全文件名（绝不逃出目录）；RPC 报告的 `files[].path` 始终是实际
+  磁盘名。名字只在任务首次启动时裁一次 —— 续传（暂停/恢复或重启）绝不
+  改名，即使服务器以不同的头应答。引号串名字缺省按 ISO-8859-1 读；
+  `--content-disposition-default-utf8`（裸旗标与 `=true|=false` 两种值形态
+  均可）改为按 UTF-8 读 —— `filename*` 形态自带 charset，不受该开关影响。
 - 未完成数据写入 `<file>.part`（`--http-incomplete-suffix` 可配置，创建
   任务时随任务持久化），完成后原子改名。
 - **并发守卫**：每个会话数据库同一时刻只允许一个 taiji 会话

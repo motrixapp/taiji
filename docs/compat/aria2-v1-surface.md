@@ -2,7 +2,7 @@
 
 This inventory freezes the v1 wire surface: every method, error code, event, and option name listed below is part of the frozen aria2-compatibility profile. New capabilities default to the `taiji.*` v2 surface and never widen v1 implicitly; anything that must enter v1 is first registered in [`docs/compat/aria2-v1-deviations.yaml`](aria2-v1-deviations.yaml) — no registration, no entry.
 
-**Total: 354 entries — methods 59, error codes 119, events 11, options 165.**
+**Total: 355 entries — methods 59, error codes 119, events 11, options 166.**
 
 ## Methods
 
@@ -418,6 +418,7 @@ Method face (not counted in the entry totals):
 | http-incomplete-suffix | 后缀字符串 | taiji 扩展 | aria2 恒 .aria2 命名 |
 | checksum | <scheme>=<hex> | 同名 | 完成时校验裁决 |
 | remote-time | bool | 同名 | |
+| content-disposition-default-utf8 | bool(默认 false) | 同名 | 头部命名的解码面(纯 filename 引号串字节:ISO-8859-1 缺省,UTF-8 当置;filename* 自带 charset);随任务行持久化,复用不改面 |
 
 **F. HTTP task runtime face (`HTTP_TASK_OPTION_TABLE` actor/mod.rs:589-1081; invalid value = `taiji.option.invalid` rejection) — task**
 

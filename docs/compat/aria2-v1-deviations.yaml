@@ -47,6 +47,9 @@
 #   (echo-taiji-only-budget,38 键预算);扩 4 条既有条目 stanza 补全键清单
 #   (getglobaloption-echo-subset / media-option-family / four-pool-budgets /
 #   diff-whitelist-governance refs)。差分侧 WHITELIST id 同步改名为台账 id。
+#   2026-12-28 扩条(Content-Disposition 命名落地):known-deviation +3
+#   (cd-naming-tolerated-forms / cd-naming-sanitize-not-reject / cd-ext-unknown-charset-absent),
+#   条目数、分组与五字段结构不变。
 #   2026-11-10 复核修订:where 收敛单段格式(extension-events,原双锚点逗号缩写);
 #   修正 5 处 refs 悬空路径(taiji/src/… ×4、taiji/tests/… ×1,实际位于
 #   taiji/crates/taiji/… 下,已逐处对行核实引文);known-deviation 组加注 2 条对齐锚
@@ -260,6 +263,54 @@
     addTorrent 非法 base64 的处理差:fork 解码宽松(去空白后仍失败才报错),taiji 用严格标准字母表+补位校验,非法输入报 "torrent data is not valid base64."。
   refs: >-
     docs/rpc-api-diff.md §5:649-652("addTorrent invalid base64");taiji 侧严格解码器 crates/taiji-rpc/src/base64.rs( fuzz 目标 rpc_base64);差分实测锚 aria2_compat_live_diff.rs(add-torrent-base64 declared() 行)
+
+- id: cd-naming-tolerated-forms
+  kind: known-deviation
+  where: "taiji/crates/taiji-http/src/content_disposition.rs:238-260"
+  what: >-
+    Content-Disposition 解析的宽容形态差(纯解析器 crates/taiji-http/src/content_disposition.rs::parse_filename,
+    总体函数:任意字节串不 panic):容忍尾随 `;`(CloudFront 实测;上游 PR#2153 提议容忍但未合并)、
+    空参数段(`;;`)、无 `=` 的参数段、未加引号值内的 LWS 与非 token 字节、未加引号空值按参数缺席处理
+    ——aria2 master(util.cc parse_content_disposition 终态 switch)对以上任一形态整体解析失败并回落 URL 名;
+    taiji 只让不可解析/空名的头整体回落,其余形态照常取出文件名。未加引号 token 本身两侧均接受
+    (aria2 CD_TOKEN 是合法终态;"master 拒绝未加引号 token" 的前提不成立)。
+  refs: >-
+    aria2-1.37.0 util.cc:1227(parse_content_disposition)与 :1556-1568(终态 switch:default → -1);
+    上游 PR#2153(尾随 `;` 容忍,未合并);pin 测试 content_disposition::tests::trailing_semicolon_and_parameter_padding
+    / truncated_garbage_fails_the_parse / non_disposition_values_fail_the_parse;fuzz 目标 content_disposition
+
+- id: cd-naming-sanitize-not-reject
+  kind: known-deviation
+  where: "taiji/crates/taiji-core/src/session/actor/http_task.rs:2318-2356"
+  what: >-
+    服务器所择名的处置差:aria2 的 getContentDispositionFilename 用 detectDirTraversal + 分隔符检查
+    直接拒绝含路径分隔符/穿越形态/控制符的名字并回落 URL 名;Taiji 将头名字送入与 URL 名相同的全量
+    清洗通道(`< > : " | ? *`/控制符/分隔符 → `_`、保留名加缀、尾点尾空格剥除、按预算截断),
+    带路径的头值(如 filename="/etc/passwd")落为 --dir 内的单分量普通文件;清洗后为空的名字回落
+    URL 名(非回退名)。命名优先级 --out > 头名 > URL 名 > 回退,仅在首次激活裁一次:
+    复用的任务保持已存名(恢复响应带不同头亦不改名,aria2 determineFilename 仅在 fe->getPath()
+    为空时适用,同向)。
+  refs: >-
+    aria2-1.37.0 util.cc:1568-1600(getContentDispositionFilename 的 reject 面)与 util.cc:2162
+    (detectDirTraversal);HttpResponseCommand.cc:264(createSafePath 应用点,仅无 --out 时);
+    taiji 侧 taiji_http::naming::sanitize_generated_name_checked(全量通道的 None 面)+
+    http_task.rs 驱动命名点;pin 测试 http_path_bearing_header_lands_inside_dir /
+    http_resumed_task_keeps_its_stored_name(taiji-core session::actor::tests::http)
+
+- id: cd-ext-unknown-charset-absent
+  kind: known-deviation
+  where: "taiji/crates/taiji-http/src/content_disposition.rs:174-226"
+  what: >-
+    filename* 扩展值未知 charset 的处置差(RFC 6266 §4.3 方向):charset 既非 utf-8 也非
+    iso-8859-1 时,taiji 将该参数视为缺席(纯 filename 若在场则生效;仅 ext 时整体回落 URL 名),
+    且 ext 值 UTF-8 序列非法即整体解析失败(aria2 的 DFA 拒绝门同向);aria2 master 对未知
+    charset 仍把原始解码字节当作名字使用(util.cc getContentDispositionFilename 的 else 分支
+    assign 原始字节)。两侧的 charset 判别均为大小写不敏感的 iso-8859-1/utf-8 字面比较。
+  refs: >-
+    aria2-1.37.0 util.cc:1490-1530(CD_CHARSET 的 CD_ENC_UNKNOWN 分支)与 :1580-1592
+    (charset 非空且非 iso-8859-1 → 原始字节直接采用);RFC 6266 §4.3(编码未知 → 忽略该参数);
+    pin 测试 content_disposition::tests::unknown_charset_ext_falls_back_to_plain_filename /
+    truncated_garbage_fails_the_parse(utf-8 非法 pct)
 
 # ------------------------------------------------------------------------------
 # kind: taiji-extension(28 条,2026-11-14 起:27 + Phase C 接线新增

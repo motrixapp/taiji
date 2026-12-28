@@ -1146,6 +1146,37 @@ differences all fall under the following entries:
   anchored tests = `http_retry_after_is_honored_between_attempts` (the interval
   ≥900ms, replaced by the server value) +
   `http_throttle_without_retry_after_keeps_default_pace`.
+- **Content-Disposition naming (on by default; an aria2 behavior taiji had not
+  implemented at all)**: the terminal response's `Content-Disposition` header names
+  the download when no `--out` was given — precedence `--out` > header name > URL
+  name > fallback (upstream applies the header the same way: `HttpResponse::
+  determineFilename`, `HttpResponseCommand.cc:264`). Parser =
+  `taiji-http::content_disposition::parse_filename` (pure + total over the raw
+  header value bytes; fuzz target `content_disposition`): quoted strings with
+  backslash escapes, unquoted tokens, and RFC 8187 `filename*` ext-values
+  (`utf-8`/`iso-8859-1` charsets; an unknown charset treats the parameter as
+  absent per RFC 6266 §4.3; `filename*` wins when both parameters are present); a
+  plain `filename` is taken literally (no percent-decoding) and its quoted bytes
+  read ISO-8859-1 unless the task carries `--content-disposition-default-utf8=true`
+  (the per-download face: addUri options / changeOption / the CLI flag; persisted
+  with the row at creation, so a resume keeps its decode rule; aria2's
+  changeGlobalOption bit has no taiji face — the session-global default is not
+  consumed). The header name rides the same full sanitization channel as URL
+  names (a separator-bearing value lands as a single component inside `--dir`; a
+  name that sanitizes to nothing falls back to the URL name). The tolerance
+  differences and the sanitize-vs-reject difference are registered in
+  `docs/compat/aria2-v1-deviations.yaml` (`cd-naming-tolerated-forms` /
+  `cd-naming-sanitize-not-reject` / `cd-ext-unknown-charset-absent`). The name is
+  decided once, at first activation: a resumed task keeps its stored name even
+  when the resumed response carries a different header. Anchors:
+  `taiji-http::content_disposition`, the probe record's `content_disposition`
+  capture (`taiji-http::probe::ProbeResult`), `taiji-core::session::actor::
+  http_task` (the drive naming point). Tests: the parser table
+  (`content_disposition::tests`) and the pipeline pins
+  (`http_header_name_is_used_when_no_out`/`http_out_option_wins_over_header_name`/
+  `http_malformed_header_falls_back_to_url_name`/
+  `http_path_bearing_header_lands_inside_dir`/`http_resumed_task_keeps_its_stored_name`/
+  `http_cd_default_utf8_option_flips_decode_face`).
 - **Filename platform compatibility (Stance 2: engine-layer sanitization + real-name
   report-back)**: for URL/Content-Disposition-derived names the fork only applies
   percent-encode escaping (MinGW builds only) and directory-traversal detection;
@@ -1154,7 +1185,7 @@ differences all fall under the following entries:
   API as task errors. taiji sanitizes at the engine layer (the activation-time name
   resolution point), and the post-sanitization/auto-rename name is the task's final
   name:
-  - **The full channel for URL-derived names**: illegal characters `< > : " | ? *` +
+  - **The full channel for URL/Content-Disposition-derived names**: illegal characters `< > : " | ? *` +
     control codes (C0/DEL) + path separators → `_`; Windows reserved device names
     (CON/PRN/AUX/NUL/COM1-9/LPT1-9, including with extensions) get `_` appended to
     the stem to preserve the extension; trailing dots/spaces stripped; byte

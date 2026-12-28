@@ -298,8 +298,10 @@ extent 网格分配器发放租约；block 是持久化单元；薄区整块下�
 ### 4.4 收尾与校验和
 
 校验和验证（六个哈希族）遵循先验证后重命名顺序；带 Windows 保留名策略
-的防碰撞命名；part 文件生命周期（create → write → close → rename）逐
-文件原子，并有成文的目录 fsync 降级契约。
+的防碰撞命名；输出名在激活期一次性裁定为 `--out`，否则响应的
+Content-Disposition，否则 URL 末段，续传保持已存名；part 文件生命周期
+（create → write → close → rename）逐文件原子，并有成文的目录 fsync
+降级契约。
 
 ### 4.5 认证与 cookie
 

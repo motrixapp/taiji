@@ -1388,3 +1388,63 @@ async fn literal_host_bypasses_resolver() {
         "a literal-path failure is not the DNS face: {err:?}"
     );
 }
+
+/// A dead first address does not fail the source (upstream aria2
+/// #2158): the resolver's list is [::1, 127.0.0.1] with the mock's
+/// port — nothing listens on ::1, so the first attempt is refused and
+/// the walk falls through to the mock server; the full transfer
+/// succeeds (the HTTP and tracker faces walk the full
+/// Happy-Eyeballs-ordered list the same way). Before the walk, the FTP
+/// face pinned the first resolved address and the source failed.
+#[tokio::test]
+async fn a_dead_first_address_falls_through_to_the_next() {
+    let (host, port, mock) = spawn_mock(plain_file_server(false)).await;
+    let uri = format!("ftp://addr-list.test:{port}/f.bin");
+
+    /// A stub whose list face carries the whole transport-ordered list.
+    struct TwoAddrList(Vec<std::net::IpAddr>);
+    impl taiji_io::dns::HostResolver for TwoAddrList {
+        fn resolve(&self, _host: String) -> taiji_io::dns::ResolverFuture {
+            let first = self
+                .0
+                .first()
+                .copied()
+                .ok_or_else(|| "empty stub list".to_string());
+            Box::pin(std::future::ready(first))
+        }
+        fn resolve_list_classified(
+            &self,
+            _host: String,
+        ) -> taiji_io::dns::ClassifiedListFuture {
+            let list = self.0.clone();
+            Box::pin(std::future::ready(Ok(list)))
+        }
+    }
+
+    let mock_ip: std::net::IpAddr = host.parse().unwrap_or_else(|e| panic!("host: {e}"));
+    let t = FtpTransport::for_uri(client_config(FtpTlsMode::None, true), &uri)
+        .unwrap_or_else(|e| panic!("for_uri: {e}"))
+        .with_dns(Arc::new(taiji_io::dns::SharedDns::with_resolver(Arc::new(
+            TwoAddrList(vec![
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                mock_ip,
+            ]),
+        ))));
+
+    let probe = t
+        .probe(&RequestCtx::default())
+        .await
+        .unwrap_or_else(|e| panic!("probe (the walk must reach the mock): {e}"));
+    assert_eq!(probe.validator.total_len, Some(200 * 1024));
+
+    let sink = CaptureSink::default();
+    let seg = Extent {
+        start: 0,
+        len: 200 * 1024,
+    };
+    t.fetch(&seg, &RequestCtx::default(), &sink)
+        .await
+        .unwrap_or_else(|e| panic!("fetch: {e}"));
+    assert_eq!(sink.assembled(200 * 1024), body(7, 200 * 1024));
+    assert!(mock.contains_command("USER anonymous"));
+}

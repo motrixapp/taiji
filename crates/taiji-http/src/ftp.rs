@@ -62,6 +62,14 @@ pub const IMPLICIT_FTPS_PORT: u16 = 990;
 /// Idle-pool cap: idle connections beyond this are dropped.
 pub const MAX_IDLE_POOL: usize = 8;
 
+/// The first resolved address's head start (the Happy-Eyeballs-style
+/// stagger of [`FtpTransport::connect_first_reachable`]): the first
+/// address is tried alone for this long before the rest join, so a dead
+/// first edge costs the walk a bounded slice of `--connect-timeout`
+/// instead of all of it. Loopback-refused addresses fail far sooner
+/// (RST), so the head start only bounds the black-hole shape.
+const FTP_FIRST_ADDR_HEAD_START: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Data-channel stream type (one associated type for plaintext and TLS
 /// sessions; whether suppaftp wraps the data channel in TLS is decided
 /// by the session's `tls_ctx`, transparent to the read side).
@@ -726,29 +734,17 @@ impl FtpTransport {
             FtpTlsMode::Implicit if self.url.port == DEFAULT_FTP_PORT => IMPLICIT_FTPS_PORT,
             _ => self.url.port,
         };
-        let addr = self.resolve(port).await?;
+        let (mut stream, addr) = self.connect_first_reachable(port).await?;
         tracing::debug!(target: "taiji::http::ftp", host = %self.url.host, port,
-            tls = ?self.cfg.tls, "ftp dial");
+            tls = ?self.cfg.tls, addr = %addr, "ftp dial");
+        stream.set_mode(if addr.is_ipv6() {
+            Mode::ExtendedPassive
+        } else {
+            Mode::Passive
+        });
+        let mut stream = self.with_data_connect(stream, addr);
         match self.cfg.tls {
             FtpTlsMode::Implicit => {
-                let connector = self.tls_connector()?;
-                let mut stream = tokio::time::timeout(
-                    self.cfg.connect_timeout,
-                    AsyncRustlsFtpStream::connect_secure_implicit(
-                        addr,
-                        connector,
-                        self.url.host.as_str(),
-                    ),
-                )
-                .await
-                .map_err(|_| HttpError::Ftp("connect timed out".into()))?
-                .map_err(map_ftp_error)?;
-                stream.set_mode(if addr.is_ipv6() {
-                    Mode::ExtendedPassive
-                } else {
-                    Mode::Passive
-                });
-                let mut stream = self.with_data_connect(stream, addr);
                 // RFC 4217: an implicit-TLS session's data channel
                 // defaults to Clear — only after PBSZ 0 + PROT P does
                 // suppaftp wrap the data connection in TLS per tls_ctx.
@@ -766,21 +762,6 @@ impl FtpTransport {
                 Ok(stream)
             }
             mode => {
-                // One T = AsyncRustlsStream: the plaintext phase holds a
-                // Tcp data channel; after the upgrade an Ssl one (with
-                // automatic PROT P wrapping of data connections).
-                let mut plain =
-                    AsyncRustlsFtpStream::connect_timeout(addr, self.cfg.connect_timeout)
-                        .await
-                        .map_err(map_ftp_error)?;
-                // PASV has no IPv6 semantics: a resolved v6 address
-                // forces EPSV (RFC 2428).
-                plain.set_mode(if addr.is_ipv6() {
-                    Mode::ExtendedPassive
-                } else {
-                    Mode::Passive
-                });
-                let mut plain = self.with_data_connect(plain, addr);
                 if mode == FtpTlsMode::Explicit {
                     // FEAT gate: upgrade only when AUTH TLS is
                     // advertised. A FEAT failure itself counts as no TLS
@@ -788,7 +769,7 @@ impl FtpTransport {
                     // negotiation); the downgrade warns explicitly,
                     // never silently.
                     let advertised =
-                        timed(self.cfg.read_idle_timeout, auth_tls_advertised(&mut plain))
+                        timed(self.cfg.read_idle_timeout, auth_tls_advertised(&mut stream))
                             .await
                             .unwrap_or(Ok(false))
                             .unwrap_or(false);
@@ -799,9 +780,9 @@ impl FtpTransport {
                         // into_secure consumes the session by value
                         // (AUTH TLS -> TLS handshake -> PBSZ 0 -> PROT P
                         // -> the secured session).
-                        plain = timed(
+                        stream = timed(
                             self.cfg.read_idle_timeout,
-                            plain.into_secure(connector, self.url.host.as_str()),
+                            stream.into_secure(connector, self.url.host.as_str()),
                         )
                         .await?
                         .map_err(map_ftp_error)?;
@@ -810,23 +791,91 @@ impl FtpTransport {
                             "ftp server does not advertise AUTH TLS; control and data channels continue in plaintext (--ftp-ssl=auth is upgrade-on-advertisement, not mandatory)");
                     }
                 }
-                Ok(plain)
+                Ok(stream)
             }
         }
+    }
+
+    /// Walk the resolved address list in transport order and return the
+    /// first connected control stream with its address (the family
+    /// decides the PASV/EPSV choice). The first address gets a short
+    /// head start ([`FTP_FIRST_ADDR_HEAD_START`]) and the rest share the
+    /// remaining `--connect-timeout`; the connect error is reported
+    /// only when every address failed (upstream aria2 #2158: a dead
+    /// first edge — an unroutable v6 or a dead v4 — must not fail the
+    /// source while the later addresses answer; the HTTP and tracker
+    /// faces walk the full Happy-Eyeballs-ordered list the same way).
+    async fn connect_first_reachable(&self, port: u16) -> Result<(AsyncRustlsFtpStream, SocketAddr)> {
+        let addrs = self.resolve(port).await?;
+        let started = std::time::Instant::now();
+        let mut last_err: Option<HttpError> = None;
+        for (i, addr) in addrs.iter().enumerate() {
+            let Some(remaining) = self.cfg.connect_timeout.checked_sub(started.elapsed()) else {
+                break;
+            };
+            let budget = if i == 0 {
+                remaining.min(FTP_FIRST_ADDR_HEAD_START)
+            } else {
+                remaining
+            };
+            if budget.is_zero() {
+                break;
+            }
+            let attempt = async {
+                match self.cfg.tls {
+                    FtpTlsMode::Implicit => {
+                        let connector = self.tls_connector()?;
+                        AsyncRustlsFtpStream::connect_secure_implicit(
+                            *addr,
+                            connector,
+                            self.url.host.as_str(),
+                        )
+                        .await
+                        .map_err(map_ftp_error)
+                    }
+                    _ => {
+                        // One T = AsyncRustlsStream: the plaintext phase
+                        // holds a Tcp data channel; after the upgrade an
+                        // Ssl one (with automatic PROT P wrapping of
+                        // data connections). The TLS upgrade happens
+                        // after the walk (the FEAT gate needs the live
+                        // session).
+                        AsyncRustlsFtpStream::connect_timeout(*addr, budget)
+                            .await
+                            .map_err(map_ftp_error)
+                    }
+                }
+            };
+            match tokio::time::timeout(budget, attempt).await {
+                Ok(Ok(stream)) => return Ok((stream, *addr)),
+                Ok(Err(e)) => {
+                    tracing::debug!(target: "taiji::http::ftp", host = %self.url.host,
+                        addr = %addr, error = %e, "ftp connect attempt failed; trying the next address");
+                    last_err = Some(e);
+                }
+                Err(_) => {
+                    tracing::debug!(target: "taiji::http::ftp", host = %self.url.host,
+                        addr = %addr, budget_ms = budget.as_millis() as u64,
+                        "ftp connect attempt timed out; trying the next address");
+                    last_err = Some(HttpError::Ftp("connect timed out".into()));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| HttpError::Ftp("connect timed out".into())))
     }
 
     /// Resolve the control-connection peer via the shared resolver
     /// [`SharedDns::resolve_for_transport`] (the only bridge — IP
     /// literal passthrough, the TTL cache, and the 30s resolve timeout
-    /// all live in the resolver stack); take the first address (its
-    /// family decides the PASV/EPSV choice). Resolution and dial share
-    /// `--connect-timeout` (a hung resolve = a failed connection, never
-    /// an unbounded wait — the outer wrapper's semantics; two layers:
-    /// the inner 30s backstop usually fires first). DNS failures are
-    /// typed as [`HttpError::FtpDns`] (carrying `ResolveError`
-    /// unchanged; the `taiji.http.ftp` string code / numeric code 21
-    /// face is unchanged).
-    async fn resolve(&self, port: u16) -> Result<SocketAddr> {
+    /// all live in the resolver stack); the full transport-ordered list
+    /// feeds [`Self::connect_first_reachable`]. Resolution and dial
+    /// share `--connect-timeout` (a hung resolve = a failed connection,
+    /// never an unbounded wait — the outer wrapper's semantics; two
+    /// layers: the inner 30s backstop usually fires first). DNS
+    /// failures are typed as [`HttpError::FtpDns`] (carrying
+    /// `ResolveError` unchanged; the `taiji.http.ftp` string code /
+    /// numeric code 21 face is unchanged).
+    async fn resolve(&self, port: u16) -> Result<Vec<SocketAddr>> {
         let addrs = tokio::time::timeout(
             self.cfg.connect_timeout,
             self.dns.resolve_for_transport(&self.url.host, port),
@@ -845,15 +894,16 @@ impl FtpTransport {
             crate::error::note_http_error(&e);
             e
         })?;
-        addrs.into_iter().next().ok_or_else(|| {
+        if addrs.is_empty() {
             // Defensive arm: the bridge's Ok path is non-empty by
             // construction (a literal yields one entry; a resolver
             // returning an empty list is Err) — this guards against
             // future implementation drift.
             let e = HttpError::FtpDns(ResolveError::Failed("no address resolved".into()));
             crate::error::note_http_error(&e);
-            e
-        })
+            return Err(e);
+        }
+        Ok(addrs)
     }
 
     /// Install the data-connection establishment policy (the PASV/EPSV

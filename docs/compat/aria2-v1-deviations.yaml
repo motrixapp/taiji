@@ -39,6 +39,8 @@
 #
 # 【统计快照】2026-11-10 创建,共 46 条;2026-11-14 Phase C 台账接线扩至 56 条:
 #   known-deviation 24 · taiji-extension 28 · fold 2 · test-gating 2
+#   2026-12-28 增 1 条 known-deviation(metalink-url-bittorrent-type,
+#   url type=bittorrent 从 HTTP 镜像集剔除),共 63 条
 #   2026-11-14 扩条(Phase C 差分测试改为按本台账 id 豁免):新增 9 条
 #   known-deviation(method-face-missing / echo-shared-value-faces /
 #   getoption-echo-face / http-option-invalid-tightening /
@@ -61,7 +63,8 @@
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# kind: known-deviation(25 条,2026-12-28 起:24 + MSE 元数据阶段 1)
+# kind: known-deviation(29 条,2026-12-28 起:24 + MSE 元数据阶段 1
+#   + Content-Disposition 命名 3 + metalink-url-bittorrent-type 1)
 #   —— taiji 与 aria2 之间的已声明行为分歧
 #   组内口径注(2026-11-10 复核):其中 2 条(seed-check-sticky-latch、
 #   peer-status-am-choking-live-bool)为对齐锚(alignment pin)——行为与 aria2 一致、
@@ -333,6 +336,14 @@
     (charset 非空且非 iso-8859-1 → 原始字节直接采用);RFC 6266 §4.3(编码未知 → 忽略该参数);
     pin 测试 content_disposition::tests::unknown_charset_ext_falls_back_to_plain_filename /
     truncated_garbage_fails_the_parse(utf-8 非法 pct)
+
+- id: metalink-url-bittorrent-type
+  kind: known-deviation
+  where: "taiji/crates/taiji-rpc/src/metalink.rs:186-215"
+  what: >-
+    metalink `<url type="bittorrent">`(v3 写法的 torrent 引用)的处置差:fork 把 TYPE_BITTORRENT 资源路由到 torrent 路径(MetalinkParserController.cc:210,247 提交为 metaurl、MetalinkEntry.cc:116、Metalink2RequestGroup.cc:104);taiji 的 HTTP 镜像面没有 torrent 路由缝,故从镜像集中剔除该 URL 并警告提示改用 <metaurl mediatype="torrent">,仅剩该形态 URL 的条目走既有空镜像路径(不产出任务)。不剔除会把 .torrent 字节当载荷本体下载(条目无 <hash> 时落盘错文件);两种拼写("bittorrent"/"torrent",MetalinkParserController.cc:208)按参考侧精确匹配。
+  refs: >-
+    taiji-metalink/src/model.rs(Url::url_type 逐字保留)、taiji-metalink/src/parser.rs(url@type 解析);测试 taiji-rpc/src/metalink.rs bittorrent_typed_url_is_not_downloaded_as_payload(仅 typed URL 零任务;与普通镜像并存只产普通镜像)、taiji-metalink/src/parser.rs url_type_attribute_is_kept;docs/rpc-api-diff.md §6(展开语义条)
 
 # ------------------------------------------------------------------------------
 # kind: taiji-extension(28 条,2026-11-14 起:27 + Phase C 接线新增

@@ -741,12 +741,20 @@ differences all fall under the following entries:
   value domain; a single checksum prefers the strongest sha-256, the others take
   the first in document order; out-of-domain types such as sha3-* are retained in
   parsing but produce nothing); `<pieces>`/`<signature>` are retained in parsing
-  and not consumed by the download surface; the `url@type` attribute is not
-  consumed; `<metaurl>` (BT) is converted directly inside the engine, a non-torrent
-  mediatype is skipped with a warning, and a metaurl task failure does not affect
-  the same entry's HTTP source tasks; the return value = a plain GID string array
-  (the aria2 shape); valid entries with zero usable = an empty-array receipt (not
-  an error).
+  and not consumed by the download surface; `url@type` is kept in the model, and
+  a `type="bittorrent"`/`type="torrent"` URL (the reference maps both to
+  TYPE_BITTORRENT, `MetalinkParserController.cc:208`) is dropped from the HTTP
+  mirror set with a warning pointing at `<metaurl mediatype="torrent">` — the
+  reference routes such resources to the torrent path
+  (`MetalinkParserController.cc:210,247`, `MetalinkEntry.cc:116`,
+  `Metalink2RequestGroup.cc:104`); taiji's HTTP mirror face has no torrent
+  routing seam, so a v4 document referencing its torrent the Metalink v3 way no
+  longer downloads the `.torrent` bytes as the payload itself (registered as
+  `metalink-url-bittorrent-type` in the deviations ledger); `<metaurl>` (BT) is
+  converted directly inside the engine, a non-torrent mediatype is skipped with a
+  warning, and a metaurl task failure does not affect the same entry's HTTP
+  source tasks; the return value = a plain GID string array (the aria2 shape);
+  valid entries with zero usable = an empty-array receipt (not an error).
 - **Later entries with the same (dir,out) are skipped** (+ a warning; the first-seen
   entry holds exclusive ownership): after entry names flatten to basenames,
   same-named entries under the same `dir` would concurrently double-write one part

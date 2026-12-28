@@ -582,7 +582,16 @@
   折入六哈希（md5/sha-1/sha-224/sha-256/sha-384/sha-512 —— 与
   `--checksum` 值域同域；单一校验和优先取最强 sha-256，其余按文档序取
   首；sha3-* 等越域类型解析保留但不产出）；`<pieces>`/`<signature>`
-  解析保留、下载面不消费；`url@type` 属性不消费；`<metaurl>`（BT）在
+  解析保留、下载面不消费；`url@type` 属性模型保留，其中
+  `type="bittorrent"`/`type="torrent"`（参考侧两者均映射为
+  TYPE_BITTORRENT，`MetalinkParserController.cc:208`）的 URL 从 HTTP
+  镜像集中剔除并警告，提示改用 `<metaurl mediatype="torrent">` ——
+  参考侧把这类资源路由到 torrent 路径
+  （`MetalinkParserController.cc:210,247`、`MetalinkEntry.cc:116`、
+  `Metalink2RequestGroup.cc:104`）；taiji 的 HTTP 镜像面没有 torrent
+  路由缝，因此按 Metalink v3 写法引用 torrent 的 v4 文档不再把
+  `.torrent` 字节当作载荷本体下载（偏差台账
+  `metalink-url-bittorrent-type`）；`<metaurl>`（BT）在
   引擎内直接转换，非 torrent mediatype 跳过并警告，metaurl 任务失败不
   影响同条目的 HTTP 源任务；返回值 = 纯 GID 字符串数组（aria2 形态）；
   合法条目零可用 = 空数组回执（不是错误）。

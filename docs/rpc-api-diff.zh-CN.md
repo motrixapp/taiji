@@ -227,21 +227,29 @@
   环境代理解析面（CLI `--no-proxy` 整值旁路发送它；aria2 无此值 ——
   其 `--no-proxy` 是每主机列表，本侧不解析）。**环境代理解析**
   （上游 aria2 #1719/#1830/#153）：选项面未设置的代理槽位在一步显式
-  解析中从环境取值 —— 专用槽取 `HTTPS_PROXY`/`https_proxy`，全局槽取
-  `ALL_PROXY`/`all_proxy`，排除列表取 `NO_PROXY`/`no_proxy`（aria2
-  `option_processing.cc` 仅在选项未设时读每个变量；与 aria2 不同，
-  本侧先查并接受大写拼写 —— hyper-util 匹配器同序，已作为
-  `proxy-env-resolution` 登记于偏差台账）。每个环境值都过选项面的
-  scheme 门：socks 或畸形值以命名变量的警告忽略 —— 绝不静默拨号
-  （修复前的面隐式继承 reqwest 匹配器，`ALL_PROXY=socks5://…` 会被当
+  解析中从环境取值 —— HTTPS 专用槽取 `HTTPS_PROXY`/`https_proxy`，明文
+  HTTP 专用槽取 `HTTP_PROXY`/`http_proxy`（环境独有槽：选项面无 http
+  专用槽；明文目标按 aria2 的按 scheme 偏好先取 scheme 专名再落
+  `all_proxy`），全局槽取 `ALL_PROXY`/`all_proxy`，排除列表取
+  `NO_PROXY`/`no_proxy`（aria2 `option_processing.cc` 仅在选项未设时读
+  每个变量；与 aria2 不同，本侧先查并接受大写拼写 —— hyper-util 匹配器
+  同序，已作为 `proxy-env-resolution` 登记于偏差台账）。每个环境值都过
+  选项面的 scheme 门：socks 或畸形值以命名变量的警告忽略 —— 绝不静默
+  拨号，且警告只含 scheme/形态绝不含值（环境值的 userinfo 携带凭据；
+  修复前的面隐式继承 reqwest 匹配器，`ALL_PROXY=socks5://…` 会被当
   HTTP CONNECT 目标拨出）。当没有任何槽位生效时，隐式环境匹配器被
   显式关闭（`ClientBuilder::no_proxy`）：槽位未设 = 直连，绝不是
-  "隐式查环境"。锚点：`taiji_http::proxy_env`（`resolve`/
-  `apply_env_proxies`，注入式查找）、
+  "隐式查环境"。折叠在客户端装配单点运行（`build_with_dns`）：每一个
+  taiji-http 传输 —— 任务、BT webseed、media —— 解析同一显式面；BT
+  tracker announce 客户端自建裸 `reqwest::Client`（分层上不能用
+  taiji-http），announce 保持 reqwest 的隐式匹配器，同一台账行声明。
+  旁路置位时 `getOption` 回显 `all-proxy=direct`，控制器可据此区分
+  显式直连与未设。锚点：`taiji_http::proxy_env`（`resolve`/
+  `resolve_effective`/`apply_env_proxies`，注入式查找）、
+  `taiji_http::client::build_with_dns`（折叠、槽注册序
+  https > http > all、`NoProxy::from_string` 面）、
   `taiji-core::session::actor::http_task`
-  （`HttpTaskOpts::proxy_env_disabled`、`to_client_config` 折叠）、
-  `taiji_http::client::build_transport`（匹配器关闭收口、`NoProxy`
-  排除面）。
+  （`HttpTaskOpts::proxy_env_disabled` 投影）。
 - **`ca-certificate` 已接受（任务级 CA 面）**：PEM CA 文件路径；任务级
   根**替换**平台信任库（aria2 的 replace 语义，非追加），对 HTTPS/FTPS
   均生效；在 addUri 选项与 changeOption 下同键接受（增量语义：payload
@@ -868,7 +876,11 @@
   降级/移除账本。一个带坏边缘的负载均衡器因此不再杀死多镜像下载
   （上游 aria2 #1344/#1954、PR#2222：失败该连接/URI 并换下一个）。当
   预算或源集耗尽时，任务以规范码 `taiji.http.range_ignored` 与声明的
-  诊断消息失败 —— 一个持续回答 200 的单源仍会以此终绐任务。**不静默
+  诊断消息失败 —— 一个持续回答 200 的单源仍会以此终绐任务。该保证以
+  终绐任务的那一次打击为界：规范码只在最后一次预算错误（单源）或全部
+  移除打击（多源）都属于该矛盾时落地 —— 源站先说谎后改判（同源回
+  404）会以另一族的码耗尽预算，混合台账会作废已记录的矛盾（稳定的
+  no_source 收口）。**不静默
   从零重启**的声明规则不变：不降级单连接、不做丢弃位图进度的整文件
   重下。语义来源交叉验证 Android Download Manager 的 `executeDownload`
   "Expected partial, but received OK" → STATUS_CANNOT_RESUME。与
@@ -894,8 +906,10 @@
   `validate_range_echo` 每一出口：错位/缺席/不可解析）时，与
   range_ignored 同属码 8 族的确定性协议矛盾，取同一**源级**立场：该
   响应无一字节落盘，区间被弃置重发，回答在账本记一次协议失败；任务
-  只在预算或源集耗尽时以规范 `taiji.http.bad_range` 码与消息失败
-  （412 内容重启通道不受影响 —— 回显失配是协议矛盾，不是内容漂移）。
+  只在预算或源集耗尽**落在矛盾上**时以规范 `taiji.http.bad_range` 码与
+  消息失败（最后一次错误，或全部移除打击均属码 8 族；其后的不同失败以
+  自己的族终绐任务 —— 边界见上方 B2 要点）。412 内容重启通道不受影响
+  —— 回显失配是协议矛盾，不是内容漂移。
   e2e 锚定测试 = `http_bad_echo_once_then_correct_completes` +
   `http_bad_echo_mirror_removed_good_mirror_completes` +
   `http_always_bad_echo_single_source_fails_bad_range_after_budget` +

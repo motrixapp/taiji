@@ -1214,29 +1214,44 @@ nothing about it is implicit any more:
 - Precedence per slot = the option face first (`--https-proxy` dedicated
   slot, `--all-proxy` global slot), else the environment variable aria2
   reads for that slot (`option_processing.cc`): `HTTPS_PROXY`/`https_proxy`,
+  `HTTP_PROXY`/`http_proxy` (the plain-HTTP scheme's own variable —
+  environment-only: the option face has no http-specific slot),
   `ALL_PROXY`/`all_proxy`, with the upper-case spelling checked first (the
   hyper-util matcher's order — a shell that exports both keeps behaving the
   same; aria2 reads only the lower-case names, a registered deviation). The
-  fold happens at the task's client-config projection (`HttpTaskOpts::
-  to_client_config`), so the resolved values are part of the shared-client
-  bucket key like any explicit value.
+  fold happens at client assembly (`build_with_dns`, the one place every
+  taiji-http `ClientConfig` becomes a client), so the task path, the BT
+  webseed fetches and the media clients all resolve the same explicit,
+  validated face, and the resolved values are part of the shared-client
+  bucket key like any explicit value. The http-scheme variable registers
+  as its own slot after the https slot and before the global slot: a
+  plain-HTTP target prefers the scheme-specific variable over
+  `all_proxy` (aria2's per-scheme preference), and an https target never
+  matches it — with only `http_proxy` set, https goes direct (aria2 same
+  semantics).
 - Every environment value goes through the option face's scheme gate
   (http/https only): a socks form or a malformed value is ignored with a
-  warning naming the variable — never a silent mis-dial. This closes the
-  pre-fix defect where reqwest's implicit matcher honored
+  warning naming the variable — never a silent mis-dial, and the warning
+  carries the scheme/shape only, never the value (environment values
+  embed credentials in their userinfo). This closes the pre-fix defect
+  where reqwest's implicit matcher honored
   `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` without any option
   precedence and dialed a `socks5://` value as an HTTP CONNECT target (the
   reqwest socks feature is off; upstream aria2 #1719/#1830/#153).
-- `no_proxy` rides reqwest's `NoProxy`: `NO_PROXY`/`no_proxy` is attached
-  to every registered proxy (host exemption on both slots). taiji compiles
-  reqwest without the macOS/Windows system-configuration proxy feature
+- `no_proxy` rides reqwest's `NoProxy`, built with `NoProxy::from_string`
+  from the resolved `NO_PROXY`/`no_proxy` (the same injected seam as the
+  slots — no second real-environment read) and attached to every
+  registered proxy (host exemption on all slots). taiji compiles reqwest
+  without the macOS/Windows system-configuration proxy feature
   (`default-features = false`), so there is no system-proxy source to
   preserve — the only inheritance source is the environment.
-- When neither slot applies, the builder calls `ClientBuilder::no_proxy`:
+- When no slot applies, the builder calls `ClientBuilder::no_proxy`:
   the implicit matcher is off, an unset slot means direct — never "consult
   the environment implicitly". Registering any proxy would disable the
   matcher anyway (reqwest's own rule), so the explicit close only makes the
-  no-proxy case behave like the proxied ones.
+  no-proxy case behave like the proxied ones. The echo face reports
+  `all-proxy=direct` when the bypass is set, so a controller can tell
+  explicit-direct from unset.
 - The lookup is injected (`proxy_env::ProxyEnv`): `std::env::var` is unsafe
   in edition 2024 and racy across parallel tests, so the resolver never
   touches the process environment itself; the production adapter is
@@ -1244,6 +1259,11 @@ nothing about it is implicit any more:
   disable the environment face entirely (the reserved `all-proxy=direct`
   value, sent by the CLI `--no-proxy` whole-value bypass): unset slots mean
   direct for that run.
+- Remaining implicit face: the BT tracker announce client
+  (`taiji-bt/src/tracker/http.rs`) builds a raw `reqwest::Client` and
+  cannot use taiji-http (layering), so announces keep reqwest's implicit
+  environment matcher — declared in the deviations ledger
+  (`proxy-env-resolution`).
 
 ### Authentication boundary
 

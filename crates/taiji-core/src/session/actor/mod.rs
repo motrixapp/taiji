@@ -776,8 +776,9 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
     // onto the baseline). The fold face = a cumulative key (import
     // manifests join into a single value in serialized order). A
     // `User-Agent` line here yields to the `user-agent` option when both
-    // are set (one User-Agent per request; the option wins, the line is
-    // dropped — upstream aria2 #2272).
+    // are set; with the option unset the FIRST case-insensitive line wins
+    // and later duplicates are dropped (one User-Agent per request;
+    // upstream aria2 #2272).
     OptionDecl::table_row(
         "header",
         OptionFace::http_runtime().folding().accumulating(),

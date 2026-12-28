@@ -270,25 +270,38 @@ Native magnet selection adds `taiji.getTorrentMetadata` and `taiji.confirmTorren
   `direct` = a direct connection with the environment-proxy face disabled for
   that run (the CLI `--no-proxy` whole-value bypass sends it; aria2 has no
   such value — its `--no-proxy` is a per-host list, unparsed here).
+  The reserved slot value `direct` echoes verbatim on `getOption`
+  (`all-proxy=direct`) when the bypass is set, so a controller can tell
+  explicit-direct from unset.
   **Environment-proxy resolution** (upstream aria2 #1719/#1830/#153): a proxy
   slot unset by the option face resolves from the environment in one explicit
-  step — `HTTPS_PROXY`/`https_proxy` for the dedicated slot, `ALL_PROXY`/
-  `all_proxy` for the global slot, `NO_PROXY`/`no_proxy` as the exclusion
-  list (aria2 `option_processing.cc` reads each variable only when the option
-  is unset; unlike aria2, the upper-case spelling is checked first and
-  accepted — hyper-util matcher parity, registered as
-  `proxy-env-resolution` in the deviations ledger). Every environment value
-  passes the option face's scheme gate: a socks or malformed value is ignored
-  with a warning naming the variable — never silently dialed (the pre-fix
-  face inherited the reqwest matcher implicitly, so `ALL_PROXY=socks5://…`
-  was dialed as an HTTP CONNECT target). When nothing applies, the implicit
-  environment matcher is switched off (`ClientBuilder::no_proxy`): an unset
-  slot means direct, never "consult the environment implicitly". Anchors:
-  `taiji_http::proxy_env` (`resolve`/`apply_env_proxies`, the injected
-  lookup), `taiji-core::session::actor::http_task`
-  (`HttpTaskOpts::proxy_env_disabled`, the `to_client_config` fold),
-  `taiji_http::client::build_transport` (the matcher-off close, the
-  `NoProxy` exclusion face).
+  step — `HTTPS_PROXY`/`https_proxy` for the dedicated slot,
+  `HTTP_PROXY`/`http_proxy` for the plain-HTTP scheme (an environment-only
+  slot: the option face has no http-specific slot; a plain-HTTP target
+  prefers the scheme-specific variable over `all_proxy`, aria2's per-scheme
+  preference), `ALL_PROXY`/`all_proxy` for the global slot, `NO_PROXY`/
+  `no_proxy` as the exclusion list (aria2 `option_processing.cc` reads each
+  variable only when the option is unset; unlike aria2, the upper-case
+  spelling is checked first and accepted — hyper-util matcher parity,
+  registered as `proxy-env-resolution` in the deviations ledger). Every
+  environment value passes the option face's scheme gate: a socks or
+  malformed value is ignored with a warning naming the variable — never
+  silently dialed, and the warning carries the scheme/shape only, never the
+  value (environment values embed credentials in their userinfo; the
+  pre-fix face inherited the reqwest matcher implicitly, so
+  `ALL_PROXY=socks5://…` was dialed as an HTTP CONNECT target). When nothing
+  applies, the implicit environment matcher is switched off
+  (`ClientBuilder::no_proxy`): an unset slot means direct, never "consult
+  the environment implicitly". The fold runs at client assembly
+  (`build_with_dns`), so every taiji-http transport — task, BT webseed,
+  media — resolves the same face; the BT tracker announce client builds a
+  raw `reqwest::Client` (layering: it cannot use taiji-http) and keeps
+  reqwest's implicit matcher, declared in the same ledger row. Anchors:
+  `taiji_http::proxy_env` (`resolve`/`resolve_effective`/`apply_env_proxies`,
+  the injected lookup), `taiji_http::client::build_with_dns` (the fold, the
+  slot registration order https > http > all, the `NoProxy::from_string`
+  face), `taiji-core::session::actor::http_task`
+  (`HttpTaskOpts::proxy_env_disabled` projection).
 - **`ca-certificate` accepted (the task-level CA surface)**: a path to a PEM CA
   file; a task-level root **replaces** the platform trust store (aria2's replace
   semantics, not append), effective on both HTTPS/FTPS; accepted under the same key
@@ -1111,9 +1124,15 @@ differences all fall under the following entries:
   aria2 #1344/#1954, PR#2222: fail the connection/URI and move on). When the
   budget or the source set is exhausted, the task fails with the canonical code
   `taiji.http.range_ignored` and the declared diagnostic message — a single
-  source that keeps answering 200 still ends the task with it. The declared rule
-  that there is **no silent restart from zero** is unchanged: no downgrade to a
-  single connection, no full re-download that discards bitmap progress. The
+  source that keeps answering 200 still ends the task with it. The guarantee
+  is scoped to the strike that ends the task: the canonical code lands when
+  the last budget error (single source) or the removal strikes (multi source)
+  are the contradiction — a source that lies for a while and then fails
+  differently (a 404 from the same origin) exhausts the budget with the other
+  family's code, and a mixed ledger voids the recorded contradiction (the
+  stable `no_source` close-out). The declared rule that there is **no silent
+  restart from zero** is unchanged: no downgrade to a single connection, no
+  full re-download that discards bitmap progress. The
   semantic source cross-validates Android Download Manager's `executeDownload`
   "Expected partial, but received OK" → STATUS_CANNOT_RESUME. Same code slot as
   the **probe-phase** 200 (spec §4.2 decision-table rows 3/4: an origin honestly
@@ -1143,8 +1162,11 @@ differences all fall under the following entries:
   stance: no byte of that response reaches disk, the extent is abandoned and
   re-leased, the answer books a protocol failure in the ledger, and the task
   fails with the canonical `taiji.http.bad_range` code and message only when the
-  budget or the source set is exhausted (the 412 content-restart channel is
-  untouched — an echo mismatch is a protocol contradiction, not content drift).
+  budget or the source set is exhausted **on the contradiction** (the last
+  error, or all removal strikes, of the code-8 family; a later different
+  failure ends the task with its own family — the boundary stated at the B2
+  bullet above). The 412 content-restart channel is untouched — an echo
+  mismatch is a protocol contradiction, not content drift.
   e2e anchored tests = `http_bad_echo_once_then_correct_completes`,
   `http_bad_echo_mirror_removed_good_mirror_completes`,
   `http_always_bad_echo_single_source_fails_bad_range_after_budget`,

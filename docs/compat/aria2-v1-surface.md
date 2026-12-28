@@ -548,6 +548,7 @@ Method face (not counted in the entry totals):
 | ftp-proxy | 同名 | P2 项 |
 | ftp-proxy-user | 同名 | 同上 |
 | ftp-proxy-passwd | 同名 | 同上 |
+| file-allocation | 同名 | 分配固定:创建时按全长 set_len(prealloc 层零填充);prealloc/falloc/none 无效果,无 none 模式;原生分配控制面 = taiji.setDiskTier(仅作用于新分配) |
 
 **J. Unwired taiji names and CLI-only accepted names**
 

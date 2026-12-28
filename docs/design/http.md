@@ -592,6 +592,20 @@ Upstream anchor mapping:
   answer is not the end of the task: `probe_uri_waiting` books every
   attempt with the task's wait, and the task's driver probes again
   after a wait (`network.rs`).
+- No-range fallback (upstream aria2 #2051): a ranged probe answered
+  with a status a plain GET may not produce (`400`/`404`/`416`/`5xx`
+  out-of-table exits; not `401`/`403`/`407` — their own faces) is
+  retried ONCE without the `Range` header (`HttpClient::get_raw`,
+  raw probe plane), and the classification runs on that response's
+  no-range verdicts (`200` with Content-Length, `200` without). A
+  server that answered the ranged probe never sees the fallback: a
+  `416` whose `Content-Range` carried a verdict exits as BadRange or
+  the empty-file verdict, and throttle answers ride the bounded
+  throttle ladder. The probe throttling ladder itself (429/503 with a
+  clamped `Retry-After`, bare 408/429/5xx at the backoff floor,
+  bounded by `--max-tries`, the task re-probing while every source is
+  throttled) is upstream aria2 #2295/#1421 — a CDN that throttles the
+  first request of a batch must not fail every task of the batch.
 - Content-Range parsing covers the two RFC 7233 shapes; `bytes */*`
   and unparseable forms are outside the classification table.
 - The engine total-length cap (grid::MAX_TOTAL_LEN, 16 TiB) rejects

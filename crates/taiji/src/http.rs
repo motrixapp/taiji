@@ -3208,9 +3208,10 @@ mod tests {
     }
 
     /// Domain 2: the `--no-proxy` whole-value bypass — a non-empty value =
-    /// a payload with zero proxy keys (the dedicated slot and the all
-    /// slot bypassed together); the ambiguous-input validation still runs
-    /// (the bypass does not excuse bad input).
+    /// the reserved `all-proxy=direct` marker (the engine's explicit-
+    /// direct face: the dedicated slot stays out and the environment
+    /// proxy face is disabled for the run); the ambiguous-input
+    /// validation still runs (the bypass does not excuse bad input).
     #[test]
     fn d2_no_proxy_bypasses_all_slots() {
         let opts = opts_of(&[
@@ -3219,9 +3220,10 @@ mod tests {
             "--no-proxy=*",
         ])
         .unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            !opts.contains_key("all-proxy"),
-            "the bypass face = zero proxy keys"
+        assert_eq!(
+            opts.get("all-proxy").map(String::as_str),
+            Some("direct"),
+            "the bypass face = the explicit-direct marker"
         );
         assert!(!opts.contains_key("https-proxy"));
         // An empty string = the unset semantics (the aria2 blank face):

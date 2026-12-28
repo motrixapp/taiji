@@ -318,6 +318,13 @@ fn split_host_port(hostport: &str) -> Result<(String, Option<u16>)> {
         let (host, after) = rest
             .split_once(']')
             .ok_or_else(|| HttpError::Ftp("unterminated ipv6 literal in ftp uri".into()))?;
+        // The bracketed literal must parse as an IPv6 address: an
+        // invalid literal (`ftp://[7:7A:EC6f:::4:Cc6:dDe:75]/f`) used to
+        // pass through as a host string and fail later as a DNS error;
+        // the https:// form is rejected at Url::parse the same way
+        // (upstream aria2 #2119).
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| HttpError::Ftp(format!("invalid ipv6 literal {host:?} in ftp uri")))?;
         let port = match after.strip_prefix(':') {
             Some(p) => Some(p.parse::<u16>().map_err(|_| bad_port(p))?),
             None => None,
@@ -805,7 +812,10 @@ impl FtpTransport {
     /// first edge — an unroutable v6 or a dead v4 — must not fail the
     /// source while the later addresses answer; the HTTP and tracker
     /// faces walk the full Happy-Eyeballs-ordered list the same way).
-    async fn connect_first_reachable(&self, port: u16) -> Result<(AsyncRustlsFtpStream, SocketAddr)> {
+    async fn connect_first_reachable(
+        &self,
+        port: u16,
+    ) -> Result<(AsyncRustlsFtpStream, SocketAddr)> {
         let addrs = self.resolve(port).await?;
         let started = std::time::Instant::now();
         let mut last_err: Option<HttpError> = None;
@@ -1290,6 +1300,26 @@ mod tests {
         assert!(parse_ftp_url("ftp://h:notaport/f").is_err());
         assert!(parse_ftp_url("ftp://").is_err());
         assert!(parse_ftp_url("ftp://[::1/f").is_err());
+
+        // Bracketed literals that are not valid IPv6 addresses are
+        // rejected at parse time with an error naming the literal (the
+        // https:// form is rejected at Url::parse the same way;
+        // upstream aria2 #2119) — not left to fail later as a DNS
+        // error on a garbage host.
+        for bad_literal in [
+            "ftp://[7:7A:EC6f:::4:Cc6:dDe:75]/f",
+            "ftp://[2001:db8::1::2]/f",
+            "ftp://[2001:db8:0:0:0:0:0]/f",
+            "ftp://[xyz::1]/f",
+        ] {
+            let err = parse_ftp_url(bad_literal)
+                .err()
+                .unwrap_or_else(|| panic!("{bad_literal} must be rejected"));
+            assert!(
+                err.to_string().contains("invalid ipv6 literal"),
+                "{bad_literal}: {err}"
+            );
+        }
     }
 
     #[test]

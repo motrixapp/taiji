@@ -997,16 +997,21 @@ async fn http_plain_404_keeps_retryable_unexpected_response_path() {
 /// (the range-capable verdict holds). Data-plane Range requests are
 /// answered by `mode`: [`DriftMode::Once`] answers only the **first**
 /// data request with the anomaly and every later one correctly;
-/// [`DriftMode::Always`] answers every data request with the anomaly.
-/// The anomaly is a `206` whose Content-Range echo start is off by one
-/// (the `bad_range` shape) or a plain `200` with the full body (the
-/// `range_ignored` shape). Data-plane requests are counted.
+/// [`DriftMode::Always`] answers every data request with the anomaly;
+/// [`DriftMode::EchoOffThen404`] answers the first with the echo
+/// anomaly and every later one `404` (the mixed-cause shape: the
+/// recorded contradiction is not the removal cause). The anomaly is a
+/// `206` whose Content-Range echo start is off by one (the `bad_range`
+/// shape) or a plain `200` with the full body (the `range_ignored`
+/// shape). Data-plane requests are counted.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DriftMode {
     /// Anomaly on the first data request only.
     Once,
     /// Anomaly on every data request.
     Always,
+    /// Echo anomaly on the first data request, `404` afterwards.
+    EchoOffThen404,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1098,6 +1103,7 @@ async fn spawn_drift_origin(
                     let drift = match mode {
                         DriftMode::Once => count == 1,
                         DriftMode::Always => true,
+                        DriftMode::EchoOffThen404 => count == 1,
                     };
                     if drift {
                         match anomaly {
@@ -1124,6 +1130,22 @@ async fn spawn_drift_origin(
                                 sock.write_all(&body).await.ok();
                             }
                         }
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    // The mixed-cause mode: every data request after the
+                    // first is a deterministic 404 (the strike that
+                    // actually removes the source).
+                    if matches!(mode, DriftMode::EchoOffThen404) {
+                        sock.write_all(
+                            b"HTTP/1.1 404 Not Found
+                               Content-Length: 0
+Connection: close
+
+",
+                        )
+                        .await
+                        .ok();
                         let _ = sock.shutdown().await;
                         return;
                     }
@@ -10836,6 +10858,91 @@ async fn http_range_allergic_probe_falls_back_to_plain_get() {
         origin.plain_count(),
         2,
         "fallback probe + degraded download"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The recorded contradiction must not decide the terminal when the
+/// removals trace to another cause: mirror A books ONE drifted echo
+/// (the contradiction record) and then 404s for every data request,
+/// mirror B 404s throughout — both sources are removed by the ledger
+/// for the **404 strikes**, and the task's terminal is the stable
+/// no-source close-out, never the mislabeled `taiji.http.bad_range`
+/// (a strike of another kind voids the record; the record is consumed
+/// only at the terminal, so the verdict does not depend on tick
+/// timing).
+#[tokio::test]
+async fn http_stale_contradiction_does_not_decide_the_terminal() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-stale-record");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let a = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::EchoOffThen404,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
+    let b = spawn_drifting_origin(Arc::new(body.clone()), 404).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![a.url("f.bin"), b.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let code = entry
+        .error_engine
+        .as_ref()
+        .map(|e| e.code.as_str())
+        .unwrap_or("");
+    assert_eq!(
+        code, "taiji.http.no_source",
+        "the removals trace to the 404 strikes: the terminal is the stable no_source"
+    );
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        !msg.contains("bad_range"),
+        "the stale contradiction must not decide the terminal: {msg:?}"
+    );
+    // Both sources burned their budgets through the 404s (the drift
+    // strike and the ledger's removal threshold).
+    assert!(
+        a.data_request_count() >= 5 && b.data_request_count() >= 5,
+        "both mirrors were removed for the 404 strikes (a: {}, b: {})",
+        a.data_request_count(),
+        b.data_request_count()
     );
 
     handle.shutdown().await;

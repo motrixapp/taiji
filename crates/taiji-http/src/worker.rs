@@ -225,12 +225,16 @@ pub struct WorkerOpts {
     /// The first download-phase protocol contradiction (the code-8
     /// family: [`HttpError::RangeIgnored`] / [`HttpError::BadRange`])
     /// seen by any worker, as `(error, diagnostic message)`. These are
-    /// source-level failures now — the extent is abandoned and retried
+    /// source-level failures — the extent is abandoned and retried
     /// under the failure budget — so the record never ends the task; it
-    /// only names the cause when the task dies with every source gone
-    /// (the driver's all-sources-removed close-outs report it instead of
-    /// `taiji.http.no_source`). First writer wins (one diagnosis is
-    /// enough; the terminal face stays deterministic).
+    /// lives until the terminal and is consumed only by the driver's
+    /// all-sources-removed close-outs (which report it instead of
+    /// `taiji.http.no_source`). First writer wins; a booked strike of
+    /// another kind (an answered failure or a held cut — the bookings
+    /// that can remove a source) voids it, so the terminal code traces
+    /// to the removal cause ([`void_contradiction`]). First writer
+    /// wins (one diagnosis is enough; the terminal face stays
+    /// deterministic).
     pub contradiction: Arc<StdMutex<Option<ProtocolContradiction>>>,
 }
 
@@ -264,8 +268,11 @@ impl WorkerOpts {
         }
     }
 
-    /// Takes the recorded protocol contradiction, if any (the driver's
-    /// close-out face; consuming keeps the terminal verdict single-shot).
+    /// Takes the recorded protocol contradiction, if any. Called only
+    /// at the driver's terminal faces (the all-sources-removed
+    /// close-outs) — never on the wakes before it, so a record left by
+    /// an early strike survives until the task actually dies or is
+    /// voided by a later strike of another kind.
     pub fn take_contradiction(&self) -> Option<ProtocolContradiction> {
         crate::lock(&self.contradiction).take()
     }
@@ -292,7 +299,9 @@ fn contradiction_message(e: &HttpError, uri: &str) -> Option<String> {
 /// (first writer wins) and logs it once. The failure itself stays
 /// source-level: the extent is abandoned and retried under the failure
 /// budget — the record only names the cause if the task later dies with
-/// every source gone.
+/// every source gone **for contradiction strikes** (see
+/// [`void_contradiction`]: any booked strike of another kind voids the
+/// record, so the terminal code always traces to the removal cause).
 fn record_contradiction(
     slot: &Arc<StdMutex<Option<ProtocolContradiction>>>,
     e: &HttpError,
@@ -310,6 +319,22 @@ fn record_contradiction(
         "download-phase protocol contradiction booked against the source; \
          extent requeued under the failure budget");
     *guard = Some((e.clone(), message));
+}
+
+/// Voids a recorded contradiction. Called when a worker books a strike
+/// of another kind (the abandon of an answered failure or the held cut
+/// — the bookings that can remove a source): if the task still ends
+/// with every source gone, the removals do not trace to the
+/// contradiction, and the close-out must keep the bare `no_source`
+/// instead of mislabeling the terminal with the recorded code-8 error.
+/// An unanswered booking ([`crate::network`]) is excluded — it books
+/// nothing and never removes a source.
+fn void_contradiction(slot: &Arc<StdMutex<Option<ProtocolContradiction>>>) {
+    if crate::lock(slot).take().is_some() {
+        debug!(target: "taiji::http::worker",
+            "a strike of another kind voids the recorded contradiction; \
+             the terminal will carry its own cause");
+    }
 }
 
 /// Per-worker transport dispatch (frozen by merged-table
@@ -1259,6 +1284,12 @@ pub fn launch_worker(
                         // beat_cursor fetch_max).
                         if let Some(hb) = heartbeat.as_ref() {
                             hb.flush().await;
+                        }
+                        // A booked strike of another kind voids a recorded
+                        // contradiction (the terminal code must trace to
+                        // the removal cause — see [`void_contradiction`]).
+                        if !matches!(&e, HttpError::RangeIgnored | HttpError::BadRange) {
+                            void_contradiction(&contradiction);
                         }
                         match &e {
                             HttpError::RetryAfter { after_secs, .. } => {

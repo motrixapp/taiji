@@ -4132,13 +4132,6 @@ async fn drive_segmented(
         // which signal wins a same-tick race — exactly the channel the
         // driver would have consumed first before the merge.
         let fatal = crate::lock(&rig.fatal).take();
-        // A recorded code-8 contradiction (RangeIgnored / BadRange)
-        // names the cause when the task dies with every source gone:
-        // the sources were removed for contradicting the protocol, so
-        // the canonical code and the declared message surface instead
-        // of a bare no_source (the source-level retry stance's
-        // terminal face; the record never ends the task early).
-        let contradiction = worker_opts.take_contradiction();
         if let Some(fatal) = fatal {
             // The "fatal once = done, zero superfluous requests" promise is
             // honored here (detached workers would otherwise keep claiming
@@ -4182,8 +4175,12 @@ async fn drive_segmented(
                 Fatal::Restart => DriveStop::ContentRestart,
                 // Task-level negative close-out: a worker hit the
                 // all-sources-removed face (acquire -> `NoSource`). A
-                // recorded code-8 contradiction names the cause.
-                Fatal::NoSource => match contradiction {
+                // recorded code-8 contradiction names the cause — taken
+                // here (the terminal face), never on the wakes before
+                // it, and only after the workers' strike bookkeeping
+                // has voided it for any removal not traced to the
+                // contradiction (see `worker::void_contradiction`).
+                Fatal::NoSource => match worker_opts.take_contradiction() {
                     Some((error, message)) => {
                         fail(
                             run.persist.as_ref(),
@@ -4227,10 +4224,11 @@ async fn drive_segmented(
             // (never pretend it could complete). Although all workers have
             // exited, the `.part` occupancy handles are still released
             // synchronously via the unified teardown. A recorded code-8
-            // contradiction names the cause (the sources were removed for
-            // contradicting the protocol).
+            // contradiction names the cause (taken here, at the terminal;
+            // the workers' strike bookkeeping voids it when any removal
+            // traced to another failure kind).
             teardown_segmented!();
-            let (failure, message) = match contradiction {
+            let (failure, message) = match worker_opts.take_contradiction() {
                 Some((error, message)) => (EngineFailure::of_http_error(&error), message),
                 None => (
                     EngineFailure::bare("taiji.http.no_source"),

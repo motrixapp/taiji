@@ -5,7 +5,7 @@
 //! origin of >= 1 GiB; the data plane is the in-process mock origin).
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -921,10 +921,15 @@ fn sigterm_graceful_closeout_exit_and_resume() {
 }
 
 /// Connection-concurrency-observing mock (x16 fixture): same shape as
-/// `spawn_mock` plus a peak counter over simultaneously in-flight
-/// data requests (the 0-0 probe is not counted; per-chunk throttling
+/// `spawn_mock` plus a peak counter over the data connections open at
+/// the same moment (the 0-0 probe is not counted — the count is of
+/// data connections, not of control requests; per-chunk throttling
 /// per connection caps per-connection bandwidth — the shape in which
-/// AIMD gains scale with connection count). Returns
+/// AIMD gains scale with connection count). A connection enters the
+/// count at its first data request and leaves it when its close is
+/// observed — the handler's own read sees the peer hang up the moment
+/// it happens — so the count is the number of open data connections,
+/// not of responses still being written. Returns
 /// (url, peak, inflight); `inflight` lets the next run wait for the
 /// server-side count to drain after kill -9 so a killed process's
 /// leaked count cannot pollute the peak assertion.
@@ -944,98 +949,159 @@ fn spawn_mock_tracked(
             let inflight = Arc::clone(&inflight_t);
             let peak = Arc::clone(&peak_t);
             std::thread::spawn(move || {
-                let mut buf: Vec<u8> = Vec::new();
-                loop {
-                    let head = loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
-                            break String::from_utf8_lossy(&head).into_owned();
-                        }
-                        let mut chunk = [0u8; 4096];
-                        match sock.read(&mut chunk) {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                        }
-                    };
-                    let range = head
-                        .to_ascii_lowercase()
-                        .split("\r\n")
-                        .find_map(|l| l.strip_prefix("range: bytes="))
-                        .and_then(|v| {
-                            let (s, e) = v.trim().split_once('-')?;
-                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
-                        });
-                    match range {
-                        // Probe (bytes=0-0): 1-byte body, not counted in-flight.
-                        Some((0, 0)) => {
-                            let mut body = [0u8; 1];
-                            fill_pattern(&mut body, 0);
-                            let resp = format!(
-                                "HTTP/1.1 206 Partial Content\r\n\
-                                 Content-Range: bytes 0-0/{total}\r\n\
-                                 Accept-Ranges: bytes\r\n\
-                                 Content-Length: 1\r\n\
-                                 Connection: keep-alive\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).ok();
-                            sock.write_all(&body).ok();
-                        }
-                        Some((s, e)) => {
-                            // Count data requests as in-flight (concurrency observation).
-                            let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(cur, Ordering::SeqCst);
-                            let end = e.min(total.saturating_sub(1));
-                            let len = end.saturating_sub(s) + 1;
-                            let resp = format!(
-                                "HTTP/1.1 206 Partial Content\r\n\
-                                 Content-Range: bytes {s}-{end}/{total}\r\n\
-                                 Accept-Ranges: bytes\r\n\
-                                 Content-Length: {len}\r\n\
-                                 Connection: keep-alive\r\n\r\n"
-                            );
-                            if sock.write_all(resp.as_bytes()).is_err() {
-                                inflight.fetch_sub(1, Ordering::SeqCst);
-                                return;
-                            }
-                            let mut chunk = vec![0u8; 256 * 1024];
-                            let mut off = s;
-                            while off <= end {
-                                let n = (chunk.len() as u64).min(end - off + 1) as usize;
-                                fill_pattern(&mut chunk[..n], off);
-                                if sock.write_all(&chunk[..n]).is_err() {
-                                    break;
-                                }
-                                off += n as u64;
-                                if !chunk_sleep.is_zero() {
-                                    std::thread::sleep(chunk_sleep);
-                                }
-                            }
-                            inflight.fetch_sub(1, Ordering::SeqCst);
-                        }
-                        None => {
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\
-                                 Accept-Ranges: bytes\r\n\
-                                 Connection: keep-alive\r\n\r\n"
-                            );
-                            sock.write_all(resp.as_bytes()).ok();
-                            let mut chunk = vec![0u8; 256 * 1024];
-                            let mut off = 0u64;
-                            while off < total {
-                                let n = (chunk.len() as u64).min(total - off) as usize;
-                                fill_pattern(&mut chunk[..n], off);
-                                if sock.write_all(&chunk[..n]).is_err() {
-                                    break;
-                                }
-                                off += n as u64;
-                            }
-                        }
-                    }
+                let mut served_data = false;
+                serve_tracked(
+                    &mut sock,
+                    total,
+                    chunk_sleep,
+                    &inflight,
+                    &peak,
+                    &mut served_data,
+                );
+                // The count is released where the connection's close
+                // has been observed — the end of the connection, not
+                // the end of its last response.
+                if served_data {
+                    inflight.fetch_sub(1, Ordering::SeqCst);
                 }
             });
         }
     });
     (format!("http://127.0.0.1:{port}"), peak, inflight)
+}
+
+/// Serves one accepted connection until the peer closes it or a write
+/// fails, and sets `served_data` once a data request has been served
+/// on it.
+fn serve_tracked(
+    sock: &mut TcpStream,
+    total: u64,
+    chunk_sleep: Duration,
+    inflight: &AtomicUsize,
+    peak: &AtomicUsize,
+    served_data: &mut bool,
+) {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let head = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                break String::from_utf8_lossy(&head).into_owned();
+            }
+            let mut chunk = [0u8; 4096];
+            match sock.read(&mut chunk) {
+                // The close of the connection is observed here and in
+                // the throttle read of the data arm below; the caller
+                // releases the count on the way out.
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let range = head
+            .to_ascii_lowercase()
+            .split("\r\n")
+            .find_map(|l| l.strip_prefix("range: bytes="))
+            .and_then(|v| {
+                let (s, e) = v.trim().split_once('-')?;
+                Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+            });
+        match range {
+            // Probe (bytes=0-0): 1-byte body, not counted in-flight.
+            Some((0, 0)) => {
+                let mut body = [0u8; 1];
+                fill_pattern(&mut body, 0);
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes 0-0/{total}\r\n\
+                     Accept-Ranges: bytes\r\n\
+                     Content-Length: 1\r\n\
+                     Connection: keep-alive\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).ok();
+                sock.write_all(&body).ok();
+            }
+            Some((s, e)) => {
+                // One count per connection: taken at its first data
+                // request, held until the connection closes.
+                if !*served_data {
+                    *served_data = true;
+                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                }
+                let end = e.min(total.saturating_sub(1));
+                let len = end.saturating_sub(s) + 1;
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Range: bytes {s}-{end}/{total}\r\n\
+                     Accept-Ranges: bytes\r\n\
+                     Content-Length: {len}\r\n\
+                     Connection: keep-alive\r\n\r\n"
+                );
+                if sock.write_all(resp.as_bytes()).is_err() {
+                    return;
+                }
+                let mut chunk = vec![0u8; 256 * 1024];
+                let mut off = s;
+                while off <= end {
+                    let n = (chunk.len() as u64).min(end - off + 1) as usize;
+                    fill_pattern(&mut chunk[..n], off);
+                    if sock.write_all(&chunk[..n]).is_err() {
+                        return;
+                    }
+                    off += n as u64;
+                    // The throttle doubles as the close watch: the
+                    // read below blocks for the chunk period and
+                    // comes back at once when the peer has closed,
+                    // so a released connection leaves the count as
+                    // soon as its close lands — not on the next
+                    // failed write.
+                    if !chunk_sleep.is_zero() && peer_gone(sock, chunk_sleep) {
+                        return;
+                    }
+                }
+            }
+            None => {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\
+                     Accept-Ranges: bytes\r\n\
+                     Connection: keep-alive\r\n\r\n"
+                );
+                sock.write_all(resp.as_bytes()).ok();
+                let mut chunk = vec![0u8; 256 * 1024];
+                let mut off = 0u64;
+                while off < total {
+                    let n = (chunk.len() as u64).min(total - off) as usize;
+                    fill_pattern(&mut chunk[..n], off);
+                    if sock.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                    off += n as u64;
+                }
+            }
+        }
+    }
+}
+
+/// Blocks for `t` while watching the connection: `true` as soon as the
+/// peer has closed it (a read inside the window comes back with EOF or
+/// a reset), `false` once the window elapsed with the peer still there.
+fn peer_gone(sock: &TcpStream, t: Duration) -> bool {
+    let _ = sock.set_read_timeout(Some(t));
+    let mut probe = [0u8; 1];
+    let gone = match sock.peek(&mut probe) {
+        Ok(0) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            true
+        }
+        _ => false,
+    };
+    let _ = sock.set_read_timeout(None);
+    gone
 }
 
 /// `--http-scheduler=static` end to end (taiji extension option: the
@@ -1151,16 +1217,27 @@ fn max_connection_per_server_16_establishes_sixteen_connections() {
         "x16 download bytes must round-trip"
     );
     let seen = peak.load(Ordering::SeqCst);
-    // The wiring proof is that all 16 AIMD permits are reached (seen >= 16).
-    // A transient 17 exists on Linux hosts: a released permit re-dials
-    // while the server-side counter has not yet observed the previous
-    // connection's close (its handler decrements on the next failed
-    // write) — measurement lag, not a cap violation; the engine never
-    // holds more than 16 live streams. macOS serializes the handoff.
+    println!("x16: the server observed a peak of {seen} open data connections");
+    // The count is of open data connections — the 0-0 probes are
+    // control requests and are not counted — taken at a connection's
+    // first data request and released on the connection's own handler
+    // thread, where its read observes the close. The measurement this
+    // replaces released the count at the end of the response, or on
+    // the next failed write after a mid-response close: one to two
+    // chunk periods behind the real close, so a 17 was routine and 18
+    // (two of those lags overlapping) possible. Now a 17 can only be
+    // read when that handler thread sits descheduled between observing
+    // the close and releasing it for longer than the engine's
+    // replacement ramp takes — measured at 0.4-1.8 s per forced
+    // reconnect on this machine, and most reconnects are absorbed by a
+    // pooled connection without a new dial at all. 18, or a 17
+    // sustained across runs, is a cap violation or a leak.
     assert!(
         (16..=17).contains(&seen),
-        "server must observe 16 concurrent data connections (AIMD cap; +1 is \
-         the documented close-lag handoff transient), saw {seen}"
+        "server must observe 16 open data connections (the AIMD cap, all \
+         permits reached), 17 at most for the handoff transient (18, or \
+         a 17 sustained across runs, is a cap violation or a leak), saw \
+         {seen}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -3618,6 +3618,19 @@ mod tests {
         }
     }
 
+    /// A loopback address every connect to is refused on (the
+    /// connect-refused class). A bind-then-drop ephemeral port is not that:
+    /// the mock started right after can be handed the same port, and the
+    /// announce then reaches it instead of being refused. Port 1 has no
+    /// default service on any supported platform and lies outside every
+    /// dynamic port range, so it stays closed unless something binds it on
+    /// purpose (an unprivileged process cannot on macOS or Linux; Windows
+    /// has no privileged ports). Windows reports the refusal only after
+    /// about two seconds of SYN retries; the class is the same.
+    const CLOSED_LOOPBACK: std::net::SocketAddr = std::net::SocketAddr::V4(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+    );
+
     /// Failure classification (the mock form of a probe tier-0
     /// scenario): tier 0 = a closed local port (connect refused, reqwest
     /// classifies "connect") -> the AnnounceFailed reason carries the
@@ -3626,13 +3639,7 @@ mod tests {
     /// this locks the structured event surface.
     #[tokio::test]
     async fn announce_failure_classification_connect_refused() {
-        // Create a closed port: bind then immediately drop.
-        let closed = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap_or_else(|e| panic!("bind: {e}"));
-            l.local_addr().unwrap_or_else(|e| panic!("{e}"))
-        };
+        let closed = CLOSED_LOOPBACK;
         let good = MockTracker::start(move |_path| {
             let mut body = Vec::from(&b"d8:intervali60e5:peersle"[..]);
             body.push(b'e');

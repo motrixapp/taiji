@@ -2055,6 +2055,19 @@ mod dial_result_log_tests {
         );
     }
 
+    /// A loopback address every connect to is refused on (the
+    /// connect-refused class). A bind-then-drop ephemeral port is not
+    /// that: on a loaded machine another test's listener can own it by
+    /// dial time. Port 1 has no default service on any supported
+    /// platform and lies outside every dynamic port range, so it stays
+    /// closed unless something binds it on purpose (an unprivileged
+    /// process cannot on macOS or Linux; Windows has no privileged
+    /// ports). Windows reports the refusal only after about two seconds
+    /// of SYN retries; the class is the same.
+    const CLOSED_LOOPBACK: std::net::SocketAddr = std::net::SocketAddr::V4(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+    );
+
     /// Smoke test (the who-was-dialed-why-it-failed INFO line): an
     /// outbound dial to a closed local port logs one INFO line (addr +
     /// the attempts failure classes); a pure Tcp plan yields exactly
@@ -2069,12 +2082,7 @@ mod dial_result_log_tests {
             .with_writer(buf.clone())
             .finish()
             .set_default();
-        let closed = {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap_or_else(|e| panic!("{e}"));
-            l.local_addr().unwrap_or_else(|e| panic!("{e}"))
-        };
+        let closed = CLOSED_LOOPBACK;
         peer_connect(dial_job(closed)).await;
         let text = String::from_utf8(buf.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
             .unwrap_or_else(|e| panic!("{e}"));

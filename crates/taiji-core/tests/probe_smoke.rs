@@ -125,6 +125,19 @@ async fn start_mock_tracker() -> (String, tokio::task::JoinHandle<()>) {
     (format!("http://{addr}/announce"), task)
 }
 
+/// A loopback address every connect to is refused on (the
+/// connect-refused shape). A bind-then-drop ephemeral port is not that:
+/// the mock started right after can be handed the same port, and the
+/// announce then reaches it instead of being refused. Port 1 has no
+/// default service on any supported platform and lies outside every
+/// dynamic port range, so it stays closed unless something binds it on
+/// purpose (an unprivileged process cannot on macOS or Linux; Windows
+/// has no privileged ports). Windows reports the refusal only after
+/// about two seconds of SYN retries; the class is the same.
+const CLOSED_LOOPBACK: std::net::SocketAddr = std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+);
+
 /// Probe-scenario smoke: tier 0's fast failure is visible and
 /// classifiable; tier 33's success line lands.
 #[tokio::test]
@@ -138,15 +151,10 @@ async fn probe_scenario_tier0_failure_is_diagnosable() {
         .finish()
         .set_default();
 
-    // tier 0: bind then immediately drop = a closed port (the
-    // deterministic connect-refused shape; equivalent to the probe's
-    // tier-0 HTTPS "sent and vanished" observation gap).
-    let tier0_closed = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("bind: {e}"));
-        l.local_addr().unwrap_or_else(|e| panic!("{e}"))
-    };
+    // tier 0: a closed port (the deterministic connect-refused shape;
+    // equivalent to the probe's tier-0 HTTPS "sent and vanished"
+    // observation gap).
+    let tier0_closed = CLOSED_LOOPBACK;
     let tier0_url = format!("http://{tier0_closed}/announce");
     // tier 33: local mock (the shape of the probe's HTTP tier succeeding
     // first).

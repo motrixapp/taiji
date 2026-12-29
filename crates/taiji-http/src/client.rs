@@ -3229,6 +3229,18 @@ mod tests {
         );
     }
 
+    /// A loopback port every connect to is refused on (the
+    /// connect-refused class). A bind-then-drop ephemeral port is not that:
+    /// on a loaded machine another test's listener can own it by dial
+    /// time, and the request then waits for an answer instead of being
+    /// refused. Port 1 has no default service on any supported platform
+    /// and lies outside every dynamic port range, so it stays closed
+    /// unless something binds it on purpose (an unprivileged process
+    /// cannot on macOS or Linux; Windows has no privileged ports).
+    /// Windows reports the refusal only after about two seconds of SYN
+    /// retries; the class is the same.
+    const CLOSED_LOOPBACK_PORT: u16 = 1;
+
     /// Classification seam wire proof (isolated registry injection): a
     /// request to a closed port -> classified refused + the
     /// `Unreachable` shape + failed requests stay out of the first_byte
@@ -3237,15 +3249,7 @@ mod tests {
     /// throughout.
     #[tokio::test]
     async fn seam_counts_refused_via_injected_registry() {
-        // Open then close: obtain a loopback port guaranteed to have no listener.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("bind: {e}"));
-        let port = listener
-            .local_addr()
-            .unwrap_or_else(|e| panic!("{e}"))
-            .port();
-        drop(listener);
+        let port = CLOSED_LOOPBACK_PORT;
 
         let registry = Arc::new(MetricsRegistry::new());
         let client = HttpClient::with_metrics(ClientConfig::default(), registry.clone())
@@ -3285,15 +3289,7 @@ mod tests {
     /// has no hostname.
     #[tokio::test]
     async fn conn_profile_counts_nothing_on_failed_literal_url() {
-        // Open then close: obtain a loopback port guaranteed to have no listener.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("bind: {e}"));
-        let port = listener
-            .local_addr()
-            .unwrap_or_else(|e| panic!("{e}"))
-            .port();
-        drop(listener);
+        let port = CLOSED_LOOPBACK_PORT;
 
         let registry = Arc::new(MetricsRegistry::new());
         let client = HttpClient::with_metrics(ClientConfig::default(), registry.clone())

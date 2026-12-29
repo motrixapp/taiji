@@ -582,7 +582,19 @@
   折入六哈希（md5/sha-1/sha-224/sha-256/sha-384/sha-512 —— 与
   `--checksum` 值域同域；单一校验和优先取最强 sha-256，其余按文档序取
   首；sha3-* 等越域类型解析保留但不产出）；`<pieces>`/`<signature>`
-  解析保留、下载面不消费；`url@type` 属性不消费；`<metaurl>`（BT）在
+  解析保留、下载面不消费；`url@type` 属性模型保留（taiji 扩展；参考侧在
+  v4 文档中从不读取它 —— V4 `<url>` 臂只消费 location/priority，
+  `MetalinkParserStateV4Impl.cc:151-184`，有效资源类型由 URI scheme 推导
+  （`MetalinkParserController.cc:184-193`）；属性→`TYPE_BITTORRENT` 映射
+  只在参考侧 Metalink v3 解析器可达（`MetalinkParserStateV3Impl.cc:375`
+  → `MetalinkParserController.cc:194-215`），而 taiji 在解析面即拒绝 v3
+  文档）。`type="bittorrent"`/`type="torrent"` 值（ASCII 去空白、ASCII
+  大小写不敏感）从 HTTP 镜像集中剔除并警告，提示改用 `<metaurl
+  mediatype="torrent">` —— 这是**相对 v4 参考侧的保护性差异，而非对齐**：
+  在 taiji 可展开的唯一文档类别里，参考侧按 scheme 推导类型并把这类 URL
+  当载荷镜像下载（与 taiji 修复前的错文件缺陷同形；偏差台账
+  `metalink-url-bittorrent-type`）。其余任何值（含缺失）与参考一致按
+  scheme 选取镜像；`<metaurl>`（BT）在
   引擎内直接转换，非 torrent mediatype 跳过并警告，metaurl 任务失败不
   影响同条目的 HTTP 源任务；返回值 = 纯 GID 字符串数组（aria2 形态）；
   合法条目零可用 = 空数组回执（不是错误）。
@@ -1034,6 +1046,31 @@ aria2 无对应守卫面；差异方向 = taiji 安全增强）。锚点：
   生态惯例是隧道方案：wireguard/tailscale/ssh 转发承载机密性与完整
   性），且无租户隔离（下一条）；明文假设 = 凭据可被在途观察者截获，
   须由隧道层吸收。
+- **Origin 门（fail-closed）**：`POST /jsonrpc`、WebSocket 升级与
+  `GET /metrics` 共用一条规则：`Origin` 头与 `Host` 头不同源即 403 拒绝；
+  无 `Origin` 头（非浏览器客户端）放行；`--rpc-allow-origin-all` 放行。
+  本门之前只有 WS 升级有该检查 —— 其他 origin 的页面向回环 daemon 直发
+  简单 POST 的驱动面是敞开的（aria2 #1752 残留；aria2 无任何 Origin
+  检查）。门在 Basic 门之前运行，403 不消耗未授权延迟。
+- **匿名形态 authority 门（fail-closed）**：未配置 `--rpc-secret` 且未配置
+  Basic 凭据时（即只绑回环的形态），`POST /jsonrpc`、WS 升级与 `/metrics`
+  只受理指向回环监听名的受检 authority —— `localhost`（ASCII 大小写不敏
+  感）、`127.0.0.0/8` 字面量、`::1` 字面量，均可带可选端口；受检
+  authority 取请求 URI 的 authority（HTTP/2 `:authority`，或 HTTP/1 绝对
+  形式 request-target —— RFC 9112 §3.2.2），否则取 `Host` 头（hyper 1.x
+  把 `:authority` 映射进请求 URI；h2 crate 从不把它呈现为 `Host` 头）。
+  其余 authority 一律 403，拒绝消息给出值与出路（用回环名访问 daemon，或
+  设置凭据：`--rpc-secret` 或 Basic `--rpc-user` + `--rpc-passwd`）。
+  传输完整性拒绝作用于所有面：重复 `Host` 头（RFC 7230 §5.4 —— hyper 不
+  强制，门不得按头的先后顺序裁决）与两种形式各指一处、互不一致的
+  authority。两种 authority 形态皆无的请求放行 —— 进程内调用，以及不带
+  `Host` 头的线上请求（hyper 不强制 RFC 9112 §3.2；浏览器必带其一，故
+  rebinding 读面保持关闭）；已配置凭据的部署不受回环臂影响。方向：taiji
+  安全增强，关闭 DNS rebinding 读面（自身
+  域名解析到 127.0.0.1 的页面，在浏览器看来是同源的，可读取
+  `tellStatus`/`getOption`/`/metrics`；aria2 无任何 Host 检查）。锚：
+  `taiji-rpc::server`（`origin_gate`/`host_gate`/`checked_authority`/
+  `host_header_names_loopback`）。
 - **多客户端语义**：单一会话共享一个队列 —— 多客户端以相同凭据连接
   时，看到并操作**同一**任务集/全局选项；无租户隔离，无每客户端队列
   （与 the fork 一致；the fork 同样是全局单会话）。

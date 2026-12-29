@@ -414,9 +414,20 @@ Declared differences:
   declarations (`<hash>` feeds `--checksum` only on the HTTP plan; BT
   integrity is decided by the fetched metadata's piece hashes —
   aria2's direct conversion likewise carries none).
-- `<pieces>` piece hashes, `<signature>`, and `url@type="bittorrent"`
-  resources are dropped (the model does not consume the type attribute
-  — superset behavior).
+- `<pieces>` piece hashes and `<signature>` are dropped (parsed, not
+  consumed by the download surface). `url@type` is kept in the model
+  (the reference never reads it in a v4 document — the V4 `<url>` arm
+  consumes only `location`/`priority`,
+  `MetalinkParserStateV4Impl.cc:151-184` — and derives the resource type
+  from the URI scheme, `MetalinkParserController.cc:184-193`; the
+  attribute→`TYPE_BITTORRENT` mapping is reachable only from its v3
+  parser, which taiji refuses at parse). A torrent-typed value
+  (`bittorrent`/`torrent`, ASCII-trimmed, ASCII-case-insensitive) is
+  dropped from the HTTP mirror set with a warning pointing at
+  `<metaurl mediatype="torrent">` — a protective difference, not parity:
+  the v4 reference downloads such a URL as a payload mirror (scheme
+  typing), and the mirror face has no torrent routing seam; without the
+  drop the `.torrent` bytes would be fetched as the payload itself.
 - `metaurl@name` is validated at parse but not consumed at expansion
   (aria2 uses it for in-torrent path selection; the direct BT
   conversion's naming comes from the metadata).

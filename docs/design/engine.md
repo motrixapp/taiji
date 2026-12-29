@@ -1278,6 +1278,16 @@ masking pass.
 - `EngineEnd::Detached` ports aria2 `RequestGroup.cc` `enableSeedOnly`:
   seed-only after completion does not hold a concurrency slot
   (`decreaseNumActive()` + `requestQueueCheck()`).
+- Serve-health fail-out (intentional deviation): aria2 keeps a seeding
+  task alive and answers every request with a BEP 3 reject forever;
+  this engine ends the task with `EngineEnd::Failed` ("seeding payload
+  file is missing: {path}") when a 60s seeding-tick window
+  (`serve_health`: `SERVE_HEALTH_WINDOW`) closed with only `NotFound`
+  serving reads and at least `SERVE_HEALTH_MIN_FAILURES` (4) of them —
+  the session reports `status=error` with the file name instead of a
+  seeder that serves nothing (aria2 issue #1394 residual; a single
+  transient error never trips, and a window with any served read —
+  including an unlinked file's cached handle — never does).
 - Intentional deviation: aria2's `DefaultBtProgressInfoFile.cc`
   persists and restores in-flight pieces (`addInFlightPiece` on load);
   this engine's bitmaps record only written (verify + write confirmed)

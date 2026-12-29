@@ -101,6 +101,7 @@ pub(super) fn check_resume_complete(
             layout,
             dest,
             piece_len,
+            state.serve_probe.as_ref(),
         );
         // Enter the seeding state (BEP21 upload_only broadcast + BEP16
         // super-seeding).
@@ -177,6 +178,7 @@ fn complete_download(
         layout,
         dest,
         piece_len,
+        state.serve_probe.as_ref(),
     );
     // Enter the seeding state (BEP21 upload_only broadcast +
     // BEP16 super-seeding bookkeeping mounted).

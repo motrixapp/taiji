@@ -1057,8 +1057,7 @@ static HTTP_TASK_OPTION_TABLE: &[OptionDecl<HttpTaskApply>] = &[
         "max-tries",
         OptionFace::http_runtime(),
         HttpTaskApply::Runtime(|o, v| {
-            let n = parse_u64_domain(v, "--max-tries", 0)?;
-            o.retry.max_tries = if n == 0 { u32::MAX } else { n as u32 };
+            o.retry.max_tries = parse_max_tries_value(v)?;
             Ok(())
         }),
     ),
@@ -1279,6 +1278,24 @@ fn parse_split_value(v: &str) -> Result<u32, SessionError> {
         )));
     }
     Ok(n as u32)
+}
+
+/// `--max-tries` value domain (0 = unlimited, else 1..=u32::MAX; above
+/// the storage bound rejected, not truncated — the same domain-gate rule
+/// as `--split`). Why no silent narrowing: the parsed u64 fed `n as u32`,
+/// so 4294967296 became 0 and the retry consumer
+/// (`taiji-http` retry.rs `attempt >= policy.max_tries.max(1)`) read it
+/// as a single attempt — the retries the user asked for silently
+/// disabled (aria2 issue #2389).
+fn parse_max_tries_value(v: &str) -> Result<u32, SessionError> {
+    let n = parse_u64_domain(v, "--max-tries", 0)?;
+    if n > u64::from(u32::MAX) {
+        return Err(SessionError::failed(format!(
+            "taiji.option.invalid: --max-tries {n:?} must be 0 (unlimited) or 1..={}",
+            u32::MAX
+        )));
+    }
+    Ok(if n == 0 { u32::MAX } else { n as u32 })
 }
 
 /// HTTP task per-task option face (the 0.2 group; the RPC addUri and the

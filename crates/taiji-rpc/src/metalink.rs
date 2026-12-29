@@ -184,10 +184,37 @@ pub fn expand_add_uri_plans(doc: &Metalink, mut base: BTreeMap<String, String>) 
         // dropUnsupportedResource). Priority-ascending stable pre-sort
         // (1 = best; equal priorities keep document order — same
         // direction as aria2's InOrderURISelector priority pick).
+        // `url type="bittorrent"` is dropped from the mirror set first
+        // (aria2 issue #1727, residual; rationale and reference anchors
+        // in the module test): the attribute is ASCII-trimmed and
+        // case-folded before comparing against `bittorrent`/`torrent`
+        // (in the v4 reference it is ignored entirely and the URL is
+        // downloaded per scheme, so every spelling is a payload mirror
+        // there — the drop is taiji's protective difference, declared in
+        // docs/rpc-api-diff.md §6 and the ledger). Every other value,
+        // including an absent one, stays a scheme-selected mirror.
+        let torrent_typed = |t: &str| {
+            let t = t.trim();
+            t.eq_ignore_ascii_case("bittorrent") || t.eq_ignore_ascii_case("torrent")
+        };
         let mut mirrors: Vec<(u32, usize, String)> = file
             .urls
             .iter()
             .enumerate()
+            .filter(|(_, u)| {
+                if u.url_type.as_deref().is_some_and(torrent_typed) {
+                    warn!(
+                        target: "taiji::rpc::metalink",
+                        file = %file.name,
+                        uri = %taiji_core::redact::escape_control_chars(&u.uri),
+                        "url type=bittorrent is a torrent reference, not a payload mirror; \
+                         dropped from the HTTP mirror set — use \
+                         <metaurl mediatype=\"torrent\"> for the torrent face"
+                    );
+                    return false;
+                }
+                true
+            })
             .map(|(i, u)| (u.priority, i, u.uri.clone()))
             .filter(|(_, _, uri)| is_http_family_uri(uri))
             .collect();
@@ -702,6 +729,81 @@ mod tests {
             </metalink>"#,
         );
         assert!(expand_add_uri_plans(&doc, base()).is_empty());
+    }
+
+    /// `<url type="bittorrent">` (aria2 issue #1727, residual): a v4
+    /// document can reference its torrent the Metalink v3 way. In the
+    /// only document class taiji expands (v4 — v3 is refused at parse)
+    /// the reference ignores `url@type` and downloads by URI scheme
+    /// (`MetalinkParserStateV4Impl.cc:151-184` reads only
+    /// location/priority; the type comes from the scheme,
+    /// `MetalinkParserController.cc:184-193`), so the reference itself
+    /// fetches the `.torrent` bytes as the payload — a wrong file on
+    /// disk when the entry carries no `<hash>`. taiji has no
+    /// torrent-routing seam on the HTTP mirror face, so a
+    /// torrent-typed reference is dropped from the mirror set with a
+    /// warning pointing at `<metaurl mediatype="torrent">` (declared:
+    /// docs/rpc-api-diff.md §6); an entry left with no usable mirror
+    /// follows the existing empty-mirror path. The comparison is
+    /// ASCII-trimmed and case-insensitive: the spellings occur in the
+    /// wild (`BitTorrent` is the v3 spec's own registry style), and a
+    /// padded/mixed-case variant must not fall through to the scheme
+    /// filter as a payload mirror.
+    #[test]
+    fn bittorrent_typed_url_is_not_downloaded_as_payload() {
+        // Only the bittorrent-typed URL, no hash: no HTTP task at all.
+        // Every torrent-typed spelling (exact, mixed case, padded) is
+        // dropped — none falls through to the scheme filter.
+        for ty in ["bittorrent", "BitTorrent", " bittorrent ", "TORRENT\t"] {
+            let doc = parse_ok(&format!(
+                r#"<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+              <file name="a.iso"><size>3</size>
+                <url priority="1" type="{ty}">https://t.test/a.iso.torrent</url>
+              </file>
+            </metalink>"#
+            ));
+            assert!(
+                expand_add_uri_plans(&doc, base()).is_empty(),
+                "type={ty:?} alone must not create an HTTP task"
+            );
+        }
+
+        // With an additional plain mirror the task carries only the
+        // plain mirror (the typed URL is dropped, not the entry).
+        let doc = parse_ok(
+            r#"<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+              <file name="a.iso"><size>3</size>
+                <url priority="1" type="bittorrent">https://t.test/a.iso.torrent</url>
+                <url priority="2">http://mirror.test/a.iso</url>
+              </file>
+            </metalink>"#,
+        );
+        let plans = expand_add_uri_plans(&doc, base());
+        assert_eq!(plans.len(), 1, "the entry itself still produces a task");
+        assert_eq!(
+            plans[0].uris,
+            vec!["http://mirror.test/a.iso"],
+            "only the plain mirror survives the type filter"
+        );
+
+        // A non-torrent `type` value (and an absent one) stays a
+        // scheme-selected mirror, exactly as the v4 reference treats
+        // every `<url>`.
+        let doc = parse_ok(
+            r#"<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+              <file name="a.iso"><size>3</size>
+                <url priority="1" type="http">http://typed.test/a.iso</url>
+                <url priority="2">http://plain.test/a.iso</url>
+              </file>
+            </metalink>"#,
+        );
+        let plans = expand_add_uri_plans(&doc, base());
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].uris,
+            vec!["http://typed.test/a.iso", "http://plain.test/a.iso"],
+            "a non-torrent type value stays a mirror"
+        );
     }
 
     /// Duplicate magnet identity (same btih, different dn spelling)

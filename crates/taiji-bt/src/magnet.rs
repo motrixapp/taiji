@@ -344,8 +344,10 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
-/// Base32 decode (RFC4648 alphabet A-Z2-7; for btih: exactly 32 chars ->
-/// 20 bytes, length checked before decoding).
+/// Base32 decode (RFC4648 alphabet A-Z2-7, letters accepted in both
+/// cases — the reference decoder `base32.h` `base32::decode` maps a-z
+/// the same as A-Z, and lowercase btih magnets occur in the wild; for
+/// btih: exactly 32 chars -> 20 bytes, length checked before decoding).
 fn base32_decode_20(s: &[u8]) -> Option<[u8; 20]> {
     if s.len() != 32 {
         return None;
@@ -357,6 +359,7 @@ fn base32_decode_20(s: &[u8]) -> Option<[u8; 20]> {
     for &c in s {
         let v = match c {
             b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32,
             b'2'..=b'7' => (c - b'2') as u32 + 26,
             _ => return None,
         };
@@ -611,6 +614,15 @@ mod tests {
                 0x59, 0xbb, 0x46, 0x71, 0x7d, 0x8c
             ]))
         );
+        // Lowercase base32 letters (aria2 issue #2156 shape): the
+        // reference decoder (`base32.h` `base32::decode`) accepts a-z
+        // as well, and lowercase 32-character btih magnets occur in
+        // the wild — the lowercase form parses to the same hash as
+        // the uppercase form.
+        let ml = parse(&format!("magnet:?xt=urn:btih:{}", b32.to_lowercase()))
+            .unwrap_or_else(|e| panic!("lowercase base32 form: {e}"));
+        assert_eq!(ml.btih, mb.btih, "lowercase base32 = uppercase base32");
+
         // Invalid base32 character ('1' is not in the alphabet) -> invalid.
         assert!(matches!(
             parse("magnet:?xt=urn:btih:1111111111111111111111111111111a"),
@@ -923,6 +935,12 @@ mod tests {
             let b = parse(&format!("magnet:?xt=urn:btih:{b32}"))
                 .unwrap_or_else(|e| panic!("base32 form: {e}"));
             prop_assert_eq!(a.btih, b.btih, "hex {} vs base32 {}", hexs, b32);
+            // Lowercase-letter form decodes identically (the reference
+            // decoder accepts a-z; see the conformance vector).
+            let b32l = b32.to_lowercase();
+            let c = parse(&format!("magnet:?xt=urn:btih:{b32l}"))
+                .unwrap_or_else(|e| panic!("lowercase base32 form: {e}"));
+            prop_assert_eq!(a.btih, c.btih, "hex {} vs lowercase base32 {}", hexs, b32l);
         }
     }
 

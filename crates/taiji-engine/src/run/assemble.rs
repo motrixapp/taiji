@@ -1177,6 +1177,8 @@ pub(super) async fn assemble_engine(
             superseed_rng,
             seeding_sources,
             seeding_hash_sources,
+            serve_probe: Some(crate::serve_health::ServeReadProbe::new()),
+            serve_health: crate::serve_health::ServeHealthWindow::new(clock.now()),
             selected_mask,
             piece_priority,
             required,

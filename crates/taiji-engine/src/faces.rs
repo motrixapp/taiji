@@ -164,6 +164,28 @@ impl SwarmView for FaceView {
 pub(super) struct FaceSource {
     pub(super) reader: TorrentReader,
     pub(super) goffs: Arc<Vec<u64>>,
+    /// Serve-health probe (deleted-payload fail-out; None = not
+    /// tracked — unit-test form). Mounted only on the seeding source:
+    /// the download-phase partial source is untouched.
+    pub(super) probe: Option<Arc<crate::serve_health::ServeReadProbe>>,
+}
+
+impl FaceSource {
+    /// Probe bookkeeping for one disk-touching read outcome: every
+    /// attempt counts, and a `NotFound` failure counts toward the
+    /// deleted-payload window (serve_health module docs). Addressing
+    /// misses never reach the disk and are not counted.
+    fn note_read(&self, result: &Result<usize, taiji_store::error::StoreError>) {
+        let Some(probe) = &self.probe else {
+            return;
+        };
+        probe.note_attempt();
+        if let Err(taiji_store::error::StoreError::FileIo { path, source }) = result
+            && source.kind() == std::io::ErrorKind::NotFound
+        {
+            probe.note_not_found(path);
+        }
+    }
 }
 
 impl PieceSource for FaceSource {
@@ -172,9 +194,9 @@ impl PieceSource for FaceSource {
             .goffs
             .get(index as usize)
             .ok_or_else(|| format!("wire index {index} outside face goff table"))?;
-        self.reader
-            .read_at(goff + u64::from(begin), buf)
-            .map_err(|e| e.to_string())
+        let out = self.reader.read_at(goff + u64::from(begin), buf);
+        self.note_read(&out);
+        out.map_err(|e| e.to_string())
     }
 
     /// Batched read: adjacent segments merge into one large
@@ -240,10 +262,32 @@ impl PieceSource for FaceSource {
             FACE_READ_COALESCE_MAX_RANGES,
             None,
         ) {
-            Ok(f) => f,
+            Ok(f) => {
+                // Each addressed request touched disk once (served).
+                if let Some(probe) = &self.probe {
+                    for _ in 0..specs.len() {
+                        probe.note_attempt();
+                    }
+                }
+                f
+            }
             Err(e) => {
                 // The whole batch errs (a missing file / unopenable
-                // = unservable).
+                // = unservable). Each addressed request touched disk;
+                // a NotFound batch failure feeds the deleted-payload
+                // window.
+                if let Some(probe) = &self.probe {
+                    for _ in 0..specs.len() {
+                        probe.note_attempt();
+                    }
+                    if let taiji_store::error::StoreError::FileIo { path, source } = &e
+                        && source.kind() == std::io::ErrorKind::NotFound
+                    {
+                        for _ in 0..specs.len() {
+                            probe.note_not_found(path);
+                        }
+                    }
+                }
                 let msg = e.to_string();
                 return (0..reqs.len())
                     .map(|i| match miss_index[i] {
@@ -1196,6 +1240,7 @@ pub(super) fn attach_seeding_sources(
     layout: &Layout,
     dest: &std::path::Path,
     piece_len: u32,
+    probe: Option<&Arc<crate::serve_health::ServeReadProbe>>,
 ) {
     for (fi, f) in faces.iter_mut().enumerate() {
         let src: Arc<dyn PieceSource> = Arc::new(FaceSource {
@@ -1209,6 +1254,7 @@ pub(super) fn attach_seeding_sources(
                 READER_MAX_OPEN_HANDLES,
             ),
             goffs: f.piece_goffs.clone(),
+            probe: probe.cloned(),
         });
         seeding_sources[fi] = Some(src.clone());
         for p in &f.peers {
@@ -1627,6 +1673,7 @@ mod read_batch_tests {
             // wiring).
             reader: TorrentReader::with_handle_pool(layout, tmp.0.clone(), 8),
             goffs,
+            probe: None,
         };
         (tmp, src)
     }

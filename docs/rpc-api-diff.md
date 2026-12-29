@@ -741,12 +741,28 @@ differences all fall under the following entries:
   value domain; a single checksum prefers the strongest sha-256, the others take
   the first in document order; out-of-domain types such as sha3-* are retained in
   parsing but produce nothing); `<pieces>`/`<signature>` are retained in parsing
-  and not consumed by the download surface; the `url@type` attribute is not
-  consumed; `<metaurl>` (BT) is converted directly inside the engine, a non-torrent
-  mediatype is skipped with a warning, and a metaurl task failure does not affect
-  the same entry's HTTP source tasks; the return value = a plain GID string array
-  (the aria2 shape); valid entries with zero usable = an empty-array receipt (not
-  an error).
+  and not consumed by the download surface; `url@type` is kept in the model
+  (taiji extension; the reference never reads it in a v4 document — the V4
+  `<url>` arm consumes only `location`/`priority`,
+  `MetalinkParserStateV4Impl.cc:151-184`, and the effective resource type is
+  derived from the URI scheme, `MetalinkParserController.cc:184-193`; the
+  attribute→`TYPE_BITTORRENT` mapping is reachable only from the reference's
+  Metalink v3 parser, `MetalinkParserStateV3Impl.cc:375` →
+  `MetalinkParserController.cc:194-215`, and taiji refuses v3 documents at
+  parse). A `type="bittorrent"`/`type="torrent"` value (ASCII-trimmed,
+  ASCII-case-insensitive) is dropped from the HTTP mirror set with a warning
+  pointing at `<metaurl mediatype="torrent">` — a **protective difference
+  from the v4 reference, not parity**: in the only document class taiji
+  expands, the reference derives the type from the scheme and downloads such
+  a URL as a payload mirror (the same wrong-file defect taiji's pre-fix code
+  had; registered as `metalink-url-bittorrent-type` in the deviations
+  ledger). Every other value (including an absent one) stays a
+  scheme-selected mirror exactly as the reference treats every `<url>`;
+  `<metaurl>` (BT) is converted directly inside the engine, a non-torrent
+  mediatype is skipped with a warning, and a metaurl task failure does not
+  affect the same entry's HTTP source tasks; the return value = a plain GID
+  string array (the aria2 shape); valid entries with zero usable = an
+  empty-array receipt (not an error).
 - **Later entries with the same (dir,out) are skipped** (+ a warning; the first-seen
   entry holds exclusive ownership): after entry names flatten to basenames,
   same-named entries under the same `dir` would concurrently double-write one part
@@ -1324,6 +1340,39 @@ surface; the difference direction = taiji security enhancements). Anchors:
   forward carry confidentiality and integrity), and there is no tenant isolation
   (next bullet); the plaintext assumption = credentials can be intercepted by
   on-path observers and must be absorbed by the tunnel layer.
+- **Origin gate (fail-closed)**: `POST /jsonrpc`, the WebSocket upgrade, and
+  `GET /metrics` share one rule: an `Origin` header that is not same-origin
+  with `Host` is refused with 403; no `Origin` header (non-browser client)
+  passes; `--rpc-allow-origin-all` passes. Before this gate only the WS
+  upgrade had the check — a page on another origin could drive simple POSTs
+  at the loopback daemon (aria2 issue #1752 residual; aria2 has no Origin
+  check anywhere). The gates precede the Basic gate, so a 403 never consumes
+  the unauthorized delay.
+- **Anonymous-form authority gate (fail-closed)**: when neither `--rpc-secret`
+  nor Basic credentials are configured (the form that binds loopback), `POST
+  /jsonrpc`, the WS upgrade, and `/metrics` answer only to a checked
+  authority naming the loopback listener — `localhost` (ASCII
+  case-insensitive), a `127.0.0.0/8` literal, or the `::1` literal, each
+  with an optional port; the checked authority is the request URI's
+  authority when the request names one (an HTTP/2 `:authority`, or an
+  absolute-form HTTP/1 request-target — RFC 9112 §3.2.2), else the `Host`
+  header (hyper 1.x maps `:authority` into the request URI; the h2 crate
+  never surfaces it as a `Host` header). Any other authority is refused
+  with 403 and a message naming the value and the ways forward (reach the
+  daemon by its loopback name, or set credentials: `--rpc-secret` or Basic
+  `--rpc-user` + `--rpc-passwd`). Transport-integrity refusals run on every
+  face: duplicate `Host` headers (RFC 7230 §5.4 — hyper does not enforce
+  it, and a gate must not be adjudicable by header order) and an authority
+  named twice in disagreeing forms. A request with neither authority form
+  is served: the in-process callers, and a wire request without a `Host`
+  header (hyper does not enforce RFC 9112 §3.2; a browser always sends one
+  form, so the rebinding face stays closed). Authenticated deployments are
+  untouched by the loopback arm. Direction: taiji security enhancement closing the
+  DNS-rebinding read face (a page whose own hostname resolves to 127.0.0.1
+  reads `tellStatus`/`getOption`/`/metrics` same-origin from the browser's
+  point of view; aria2 has no Host check). Anchor: `taiji-rpc::server`
+  (`origin_gate`/`host_gate`/`checked_authority`/
+  `host_header_names_loopback`).
 - **Multi-client semantics**: a single session shares one queue — when multiple
   clients connect with the same credentials they see and operate on the **same**
   task set / global options; no tenant isolation, no per-client queue (consistent

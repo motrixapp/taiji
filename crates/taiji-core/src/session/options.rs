@@ -1672,6 +1672,17 @@ pub const DECLARED_NON_ACCEPTED_OPTION_NAMES: &[(&str, &str)] = &[
         "metalink-base-uri",
         "not accepted: no consumer for the relative-URI resolution base in 0.2",
     ),
+    // Non-accepted allocation name (aria2 #1645): the modes have no
+    // effect to declare.
+    (
+        "file-allocation",
+        "not accepted: allocation is fixed — every payload file is created at its full layout \
+         length at task creation (set_len; zero-fill on the prealloc disk tier), so the modes \
+         prealloc/falloc/none would have no effect and there is no none mode to turn the \
+         reservation off (on filesystems without sparse files the full allocation cannot be \
+         avoided); the taiji-native allocation control is the disk-tier face \
+         (taiji.setDiskTier, prealloc/falloc applying to new allocations only)",
+    ),
     // DHT family non-accepted names (the max/proxy/dht/enable-family
     // adjudication: architectural difference declarations — not missed
     // wiring). Newly declared; the wording is intentionally English (a
@@ -4712,6 +4723,33 @@ mod tests {
                 "promised name {name:?} must hold exactly one stance (accepted={accepted} declined={declined} unwired={unwired})"
             );
         }
+    }
+
+    /// `--file-allocation` (aria2 issue #1645) holds exactly one stance:
+    /// the declared not-accepted one. The name was absent from every
+    /// surface (no option-table row, no surface-doc row, no ledger
+    /// entry) while aria2 accepts it — divergence by omission is a bug
+    /// (docs/spec.md: "divergence by omission is treated as a bug").
+    /// Allocation is fixed at task creation (each payload file is
+    /// created at its full layout length); no `none` mode exists, so
+    /// `prealloc`/`falloc`/`none` would have no effect — accepting the
+    /// key would masquerade.
+    #[test]
+    fn file_allocation_is_declared_not_accepted() {
+        assert!(
+            !option_name_declared("file-allocation"),
+            "file-allocation must not sit on an acceptance face"
+        );
+        assert!(
+            DECLARED_NON_ACCEPTED_OPTION_NAMES
+                .iter()
+                .any(|(n, _)| n == &"file-allocation"),
+            "file-allocation must be declared not-accepted"
+        );
+        assert!(
+            option_name_has_declaration("file-allocation"),
+            "the declaration face must cover the name"
+        );
     }
 
     /// `--load-cookies` migrated acceptance face, four checks: exactly

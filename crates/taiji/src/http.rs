@@ -3835,6 +3835,7 @@ mod tests {
             uri: uri.to_string(),
             location: location.map(str::to_string),
             priority,
+            url_type: None,
         };
         let en = MetalinkFile {
             name: "en.bin".into(),
@@ -4025,16 +4026,19 @@ mod tests {
                     uri: "http://lo.test/f".into(),
                     location: None,
                     priority: 7,
+                    url_type: None,
                 },
                 Url {
                     uri: "http://hi.test/f".into(),
                     location: None,
                     priority: 1,
+                    url_type: None,
                 },
                 Url {
                     uri: "http://mid.test/f".into(),
                     location: None,
                     priority: 4,
+                    url_type: None,
                 },
             ],
             ..Default::default()

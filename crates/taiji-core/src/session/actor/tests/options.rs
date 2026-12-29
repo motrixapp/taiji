@@ -1739,6 +1739,51 @@ fn split_value_domain_caps_at_upper_bound() {
     }
 }
 
+/// `--max-tries` value domain at the u32 storage bound: 0 keeps meaning
+/// unlimited and 1..=u32::MAX is accepted; a value above u32::MAX is
+/// rejected (`taiji.option.invalid`) instead of truncated via `as u32`.
+/// Why the bound: the parsed u64 fed `n as u32`, so 4294967296 became 0
+/// -- and the retry-policy consumer treats 0 as a single attempt, i.e.
+/// the value the user asked for silently disabled every retry (aria2
+/// issue #2389; the sibling `--split` already rejects out-of-domain
+/// values at the domain gate instead of narrowing).
+#[test]
+fn max_tries_value_rejects_above_u32_max() {
+    // In-domain acceptance: 0 = unlimited (u32::MAX slot), common values,
+    // exactly the bound.
+    for (v, want) in [
+        ("0", u32::MAX),
+        ("1", 1),
+        ("10", 10),
+        ("4294967295", u32::MAX),
+    ] {
+        match parse_max_tries_value(v) {
+            Ok(n) => assert_eq!(n, want, "--max-tries={v} accepted in-domain"),
+            Err(e) => panic!("--max-tries={v} an in-domain value must not be rejected: {e}"),
+        }
+    }
+    // Above the bound: rejected wholesale (no truncation). 4294967296 is
+    // the truncation face itself (as u32 -> 0), 4294967297 the next one.
+    for v in ["4294967296", "4294967297", "18446744073709551615"] {
+        match parse_max_tries_value(v) {
+            Err(SessionError::Failed { message }) => assert!(
+                message.starts_with("taiji.option.invalid"),
+                "--max-tries={v} rejection wording: {message}"
+            ),
+            other => panic!(
+                "--max-tries={v} above u32::MAX must be rejected (no truncation), got {other:?}"
+            ),
+        }
+    }
+    // Invalid text keeps the shared unsigned-integer face.
+    match parse_max_tries_value("abc") {
+        Err(SessionError::Failed { message }) => {
+            assert!(message.starts_with("taiji.option.invalid"), "{message}")
+        }
+        other => panic!("--max-tries=abc must be rejected, got {other:?}"),
+    }
+}
+
 /// changeOption's HTTP scheduling group at the session face: a legal
 /// increment on a paused task is Accepted; out-of-range values Err (the
 /// session-level negative close-out).
@@ -1797,6 +1842,78 @@ async fn http_change_option_sched_group_accepts_and_rejects() {
         .await,
         Ok(CommandReply::Accepted)
     );
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// changeOption's `--max-tries` at the session face: a value above the
+/// u32 storage bound is rejected (`taiji.option.invalid`), never
+/// accepted-and-truncated — the pre-change row narrowed the parsed u64
+/// with `as u32`, so 4294967296 was accepted as 0 and the retry policy
+/// then treated it as a single attempt (the user's retries silently
+/// disabled; aria2 issue #2389). A legal increment is Accepted.
+#[tokio::test]
+async fn http_change_option_max_tries_above_u32_max_is_rejected() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-max-tries-opt");
+    let body = Arc::new(vec![7u8; 64 * 1024]);
+    let origin = spawn_mock_origin(body, true, true, false).await;
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("tries.bin")],
+                options: std::collections::BTreeMap::from([
+                    ("dir".to_string(), dir.display().to_string()),
+                    ("pause".to_string(), "true".to_string()),
+                ]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    // The truncation shape itself: 4294967296 (u32::MAX + 1). Rejected
+    // with the option-invalid wording (pre-change this call was Accepted
+    // and the stored max_tries was 0 = a single attempt).
+    let result = call(
+        &handle,
+        SessionCommand::ChangeOption {
+            gid: gid.to_string(),
+            options: std::collections::BTreeMap::from([(
+                "max-tries".to_string(),
+                "4294967296".to_string(),
+            )]),
+        },
+    )
+    .await;
+    match &result {
+        Err(SessionError::Failed { message }) => {
+            assert!(
+                message.starts_with("taiji.option.invalid"),
+                "rejection wording: {message}"
+            );
+        }
+        other => panic!("max-tries above u32::MAX must be rejected, got {other:?}"),
+    }
+    // A legal increment (0 = unlimited; a common value) is Accepted.
+    for v in ["0", "5"] {
+        assert_eq!(
+            call(
+                &handle,
+                SessionCommand::ChangeOption {
+                    gid: gid.to_string(),
+                    options: std::collections::BTreeMap::from([(
+                        "max-tries".to_string(),
+                        v.to_string()
+                    )]),
+                },
+            )
+            .await,
+            Ok(CommandReply::Accepted),
+            "max-tries={v} is an in-domain increment"
+        );
+    }
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
     let _ = std::fs::remove_dir_all(&dir);

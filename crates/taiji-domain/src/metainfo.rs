@@ -103,6 +103,10 @@ pub enum MetainfoError {
         "piece budget exceeded: torrent declares {pieces} pieces, max {max} (piece-vector allocation cap)"
     )]
     PieceBudgetExceeded { pieces: u64, max: u64 },
+    #[error(
+        "metainfo declares no files (an info dict with an empty payload is not a downloadable task)"
+    )]
+    EmptyFileSet,
 }
 
 /// Hybrid dual-representation mismatch (reject on load).

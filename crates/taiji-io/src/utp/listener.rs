@@ -19,7 +19,10 @@
 //!   semantics: ignore / resend SYN-ACK while in SynRecv);
 //! - Outbound connections ([`UtpListenerHandle::connect`]) register into
 //!   the same route table, so inbound packets of a bidirectional
-//!   connection always reach the local driver.
+//!   connection always reach the local driver. The key is the demux key,
+//!   so an outbound connect redraws its receive id while a live route to
+//!   the same peer holds it, and a SYN whose key an outbound connect
+//!   took in the meantime is forwarded to that connection;
 //!
 //! Back-pressure: all channels bounded. Per-connection inbound mpsc(64)
 //! (frozen); full-queue drop + sampled logging (UDP best-effort,
@@ -41,9 +44,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::sync::PollSender;
 use tracing::{debug, warn};
 
-use super::conn::{CloseState, ConnSpec, Ctrl, Dereg, DriverChannels, Role};
+use super::conn::{CloseState, ConnSpec, Ctrl, Dereg, DriverChannels, Role, RouteRegistration};
 use super::packet::{self, PacketType};
-use super::{ConnKey, MAX_INBOUND_PAYLOAD, UtpConfig, UtpError};
+use super::{ConnKey, MAX_INBOUND_PAYLOAD, Route, RouteTable, UtpConfig, UtpError};
 use crate::udp_demux::{InboundPacket, OutboundPacket, UdpDemuxHandle};
 
 /// tracing target.
@@ -52,9 +55,12 @@ const LOG_TARGET: &str = "taiji::io::utp";
 /// Sampled-log interval.
 const SAMPLE_LOG_EVERY: u64 = 64;
 
-/// Connection route table (drivers remove their own entry on exit; the
-/// Mutex guards only short critical sections, never held across an await).
-type RouteTable = Arc<Mutex<HashMap<ConnKey, mpsc::Sender<InboundPacket>>>>;
+/// Receive-id draws an outbound connect makes before it is refused. A
+/// draw collides only with a live route to the same peer: at the default
+/// table cap (`max_connections` = 512, all to one peer) a draw is taken
+/// with probability 1/128, so eight draws all being taken has
+/// probability 2^-56.
+pub(super) const CONNECT_ID_DRAWS: u32 = 8;
 
 /// Listener task: consumes the demux utp channel and routes packets.
 struct Listener {
@@ -120,7 +126,7 @@ impl Listener {
                 return;
             }
             let syn_seq_nr = decoded.header.seq_nr;
-            self.accept_inbound(key, pkt, syn_seq_nr);
+            self.accept_inbound(key, pkt, syn_seq_nr, dropped_full);
             return;
         }
         let key: ConnKey = (pkt.from, decoded.header.connection_id);
@@ -145,8 +151,12 @@ impl Listener {
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                // The connection exited without deregistering: clean up opportunistically.
-                if let Ok(mut t) = self.table.lock() {
+                // The connection exited without deregistering: clean up
+                // opportunistically — only while the entry is still the
+                // closed connection's (a new one may hold the key by now).
+                if let Ok(mut t) = self.table.lock()
+                    && t.get(&key).is_some_and(|held| Arc::ptr_eq(held, &sender))
+                {
                     t.remove(&key);
                 }
             }
@@ -155,43 +165,52 @@ impl Listener {
 
     /// Create an inbound connection: register route -> spawn acceptor
     /// driver -> push to accept queue.
-    fn accept_inbound(&self, key: ConnKey, syn: InboundPacket, syn_seq_nr: u16) {
+    fn accept_inbound(
+        &self,
+        key: ConnKey,
+        syn: InboundPacket,
+        syn_seq_nr: u16,
+        dropped_full: &mut u64,
+    ) {
         let syn_conn_id = key.1.wrapping_sub(1);
-        // Route-table global cap (hardening): a full table drops the SYN —
-        // peer SYN retransmit backstops; forged SYNs must not pile up
-        // half-open connections and driver tasks indefinitely.
-        {
-            let t = match self.table.lock() {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-            if t.len() >= self.cfg.max_connections {
-                drop(t);
-                warn!(target: LOG_TARGET, from = %syn.from, cap = self.cfg.max_connections,
-                    "uTP route table full; SYN dropped");
-                return;
-            }
-        }
         let (in_tx, in_rx) = mpsc::channel(self.cfg.inbound_channel);
-        let (write_tx, write_rx) = mpsc::channel(self.cfg.write_queue_packets);
-        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
-        let (data_tx, data_rx) = mpsc::channel(self.cfg.data_queue_packets);
-        let (err_tx, err_rx) = watch::channel(CloseState::Open);
-        {
+        let route: Route = Arc::new(in_tx);
+        let dereg: Dereg = {
             let mut t = match self.table.lock() {
                 Ok(t) => t,
                 Err(_) => return,
             };
-            // Re-check atomically: outbound connects can fill the table between
-            // the pre-check and the insert.
+            // Route-table global cap (hardening): a full table drops the
+            // SYN — peer SYN retransmit backstops; forged SYNs must not
+            // pile up half-open connections and driver tasks indefinitely.
+            // Outbound connects fill the same table, so the check is made
+            // here, under the lock the insert takes.
             if t.len() >= self.cfg.max_connections {
                 drop(t);
                 warn!(target: LOG_TARGET, from = %syn.from, cap = self.cfg.max_connections,
                     "uTP route table full; SYN dropped");
                 return;
             }
-            t.insert(key, in_tx);
-        }
+            // An outbound connect took the key between the route pre-check
+            // and here (the table is shared). Its connection holds the key
+            // now, so the SYN is forwarded like any packet for that key:
+            // the BEP-29 collision case, which only a SynRecv acceptor
+            // answers (it resends its SYN-ACK); any other connection drops
+            // the SYN at its conn_id check, and the peer's own SYN
+            // retransmit budget backstops its attempt.
+            if t.contains_key(&key) {
+                drop(t);
+                self.forward(key, syn, dropped_full);
+                return;
+            }
+            let dereg = Some(RouteRegistration::new(&self.table, key, &route));
+            t.insert(key, route);
+            dereg
+        };
+        let (write_tx, write_rx) = mpsc::channel(self.cfg.write_queue_packets);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (data_tx, data_rx) = mpsc::channel(self.cfg.data_queue_packets);
+        let (err_tx, err_rx) = watch::channel(CloseState::Open);
         let stream = UtpStream {
             data_rx,
             read_leftover: None,
@@ -207,7 +226,6 @@ impl Listener {
             out: self.out.clone(),
             err: err_tx,
         };
-        let dereg: Dereg = Some((Arc::clone(&self.table), key));
         super::conn::spawn_driver(
             self.cfg.clone(),
             ConnSpec {
@@ -319,35 +337,69 @@ impl std::fmt::Debug for UtpConnectHalf {
 }
 
 impl UtpConnectHalf {
-    /// Start an outbound connection (the body moved verbatim from
-    /// [`UtpListenerHandle::connect`]; the handle version delegates here,
-    /// same implementation, zero behavior change).
+    /// Start an outbound connection ([`UtpListenerHandle::connect`]
+    /// delegates here).
     pub fn connect(&self, peer: SocketAddr) -> UtpStream {
+        self.connect_with(peer, rand::random)
+    }
+
+    /// [`Self::connect`] with the receive-id draw supplied by the caller
+    /// (`connect` draws at random, BEP-29 "connection setup": the
+    /// initiator picks `conn_id_recv`). `draw` runs while the route-table
+    /// lock is held: it must be cheap and must not panic.
+    pub(crate) fn connect_with(
+        &self,
+        peer: SocketAddr,
+        mut draw: impl FnMut() -> u16,
+    ) -> UtpStream {
         // Initiator initial values (BEP-29 "connection setup" diagram):
         // conn_id_recv = rand, send = recv+1, seq_nr = 1. The SYN carries
         // rcv_conn_id, so the route key = the ID the peer will send with =
         // recv (the peer's send = the conn_id in our SYN; its send ID = our
         // recv).
-        let conn_id_recv: u16 = rand::random();
-        let key: ConnKey = (peer, conn_id_recv);
         let (in_tx, in_rx) = mpsc::channel(self.cfg.inbound_channel);
+        let route: Route = Arc::new(in_tx);
+        let (err_tx, err_rx) = watch::channel(CloseState::Open);
         // Atomic table check + registration (hardening: the global cap;
         // outbound connections share it with inbound SYNs; a poisoned table
         // lock = routing unavailable, refuse likewise).
-        let (err_tx, err_rx) = match self.table.lock() {
-            Ok(mut t) => {
-                if t.len() >= self.cfg.max_connections {
-                    warn!(target: LOG_TARGET, to = %peer, cap = self.cfg.max_connections,
-                        "uTP route table full; outbound connect refused");
+        let (conn_id_recv, dereg): (u16, Dereg) = {
+            let mut t = match self.table.lock() {
+                Ok(t) => t,
+                Err(_) => {
+                    warn!(target: LOG_TARGET, to = %peer,
+                        "uTP route table poisoned; outbound connect refused");
                     return UtpStream::refused(self.cfg.data_queue_packets);
                 }
-                t.insert(key, in_tx);
-                watch::channel(CloseState::Open)
-            }
-            Err(_) => {
-                warn!(target: LOG_TARGET, to = %peer, "uTP route table poisoned; outbound connect refused");
+            };
+            if t.len() >= self.cfg.max_connections {
+                drop(t);
+                warn!(target: LOG_TARGET, to = %peer, cap = self.cfg.max_connections,
+                    "uTP route table full; outbound connect refused");
                 return UtpStream::refused(self.cfg.data_queue_packets);
             }
+            // The route key is the demux key, so a receive id that a live
+            // route to this peer already holds is redrawn — under the lock
+            // the insert takes, since two connects checked against the
+            // table separately could still land on one key, and the later
+            // registration would take the route away from the earlier
+            // connection.
+            let Some(conn_id_recv) = (0..CONNECT_ID_DRAWS)
+                .map(|_| draw())
+                .find(|id| !t.contains_key(&(peer, *id)))
+            else {
+                drop(t);
+                warn!(target: LOG_TARGET, to = %peer, draws = CONNECT_ID_DRAWS,
+                    "uTP connect drew a taken receive id every time; outbound connect refused");
+                return UtpStream::refused(self.cfg.data_queue_packets);
+            };
+            let dereg = Some(RouteRegistration::new(
+                &self.table,
+                (peer, conn_id_recv),
+                &route,
+            ));
+            t.insert((peer, conn_id_recv), route);
+            (conn_id_recv, dereg)
         };
         let (write_tx, write_rx) = mpsc::channel(self.cfg.write_queue_packets);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
@@ -360,7 +412,6 @@ impl UtpConnectHalf {
             out: self.out.clone(),
             err: err_tx,
         };
-        let dereg: Dereg = Some((Arc::clone(&self.table), key));
         super::conn::spawn_driver(
             self.cfg.clone(),
             ConnSpec {
@@ -420,10 +471,11 @@ impl UtpListenerHandle {
     /// The returned [`UtpStream`] blocks reads/writes until Connected while
     /// the handshake is pending (the read side gets an error if the
     /// handshake fails). When the route table is at the global cap
-    /// ([`UtpConfig::max_connections`], hardening), returns an
-    /// immediately-failed stream (reads/writes yield a `Closed` error; the
-    /// caller retries/degrades as for a failed connection; no route is
-    /// registered and no driver spawned).
+    /// ([`UtpConfig::max_connections`], hardening), or when every receive
+    /// id the connect draws is held by a live route to the peer, it
+    /// returns an immediately-failed stream (reads/writes yield a `Closed`
+    /// error; the caller retries/degrades as for a failed connection; no
+    /// route is registered and no driver spawned).
     pub fn connect(&self, peer: SocketAddr) -> UtpStream {
         self.connect_half().connect(peer)
     }
@@ -492,7 +544,8 @@ impl UtpStream {
     }
 
     /// Immediately-failed stream (outbound connect refusal: table full /
-    /// table lock unavailable; hardening). The terminal state is preset to
+    /// every receive id drawn held by a live route to the peer / table lock
+    /// unavailable; hardening). The terminal state is preset to
     /// `Abnormal(Closed)` — reads and writes error at once; no route-table
     /// entry, no driver task; the caller walks its existing retry/degrade
     /// path for a failed connection.

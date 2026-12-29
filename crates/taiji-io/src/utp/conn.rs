@@ -28,7 +28,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::mpsc;
@@ -38,7 +38,9 @@ use tracing::{debug, warn};
 
 use super::ledbat::{Ledbat, Rtt};
 use super::packet::{self, Header, PacketType};
-use super::{ConnKey, MAX_INBOUND_PAYLOAD, State, UtpConfig, UtpError, wrapping_diff_us};
+use super::{
+    ConnKey, MAX_INBOUND_PAYLOAD, Route, RouteTable, State, UtpConfig, UtpError, wrapping_diff_us,
+};
 use crate::udp_demux::{InboundPacket, OutboundPacket};
 
 /// tracing target.
@@ -177,13 +179,49 @@ pub(crate) struct ConnSpec {
     pub role: Role,
 }
 
+/// A connection's registration in the route table: what its teardown
+/// takes back. The weak reference names the entry this connection
+/// registered, so the entry is removed only while it is still this
+/// connection's — a later connection on the same key owns it by then. It
+/// is weak on purpose: a strong one would keep the inbound channel open
+/// after the route is gone, and the driver would never see the table
+/// teardown. The Mutex is held only in short critical sections, never
+/// across an await.
+pub(crate) struct RouteRegistration {
+    table: RouteTable,
+    key: ConnKey,
+    route: Weak<mpsc::Sender<InboundPacket>>,
+}
+
+impl RouteRegistration {
+    /// The registration of `route`, which the caller inserts under `key`
+    /// right after, under the table lock.
+    pub(crate) fn new(table: &RouteTable, key: ConnKey, route: &Route) -> Self {
+        Self {
+            table: Arc::clone(table),
+            key,
+            route: Arc::downgrade(route),
+        }
+    }
+
+    /// Remove the route. An entry that is no longer this connection's is
+    /// left alone, and so is the whole table when its lock is poisoned.
+    pub(crate) fn remove(&self) {
+        let Ok(mut t) = self.table.lock() else {
+            return;
+        };
+        let ours = t
+            .get(&self.key)
+            .is_some_and(|held| Weak::ptr_eq(&Arc::downgrade(held), &self.route));
+        if ours {
+            t.remove(&self.key);
+        }
+    }
+}
+
 /// Deregistration handle: removes this key from the listener routing
-/// table when the connection ends (the Mutex is held only in short
-/// critical sections, never across an await).
-pub(crate) type Dereg = Option<(
-    Arc<Mutex<std::collections::HashMap<ConnKey, mpsc::Sender<InboundPacket>>>>,
-    ConnKey,
-)>;
+/// table when the connection ends.
+pub(crate) type Dereg = Option<RouteRegistration>;
 
 /// Spawns the connection driver task.
 pub(crate) fn spawn_driver(
@@ -1281,10 +1319,8 @@ impl Driver {
             Some(e) => CloseState::Abnormal(e),
             None => CloseState::Graceful,
         });
-        if let Some((table, key)) = self.dereg.take()
-            && let Ok(mut t) = table.lock()
-        {
-            t.remove(&key);
+        if let Some(registration) = self.dereg.take() {
+            registration.remove();
         }
         debug!(target: LOG_TARGET, to = %self.addr, "uTP connection closed");
     }

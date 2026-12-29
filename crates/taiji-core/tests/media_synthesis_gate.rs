@@ -1037,6 +1037,11 @@ async fn proc_wait_does_not_cross_restart() {
         !reenqueued.is_empty(),
         "the restarted session re-enqueues at least one row (phase-memory recovery face)"
     );
+    // The three views are not updated together: the rows can read
+    // Complete in tellStopped while getGlobalStat still counts the
+    // finishing task as active. So the drained active count and the
+    // empty waiting list fold into the same wait, and the end state is
+    // asserted after it as before.
     wait_for(
         || async {
             let stopped = tell_stopped(&session2).await;
@@ -1044,9 +1049,11 @@ async fn proc_wait_does_not_cross_restart() {
                 stopped
                     .iter()
                     .any(|v| v.gid == *t && v.status == StatusKind::Complete)
-            })
+            }) && num_active(&session2).await == 0
+                && tell_waiting(&session2).await.is_empty()
         },
-        "⑩: restarted session terminates normally (re-enqueued tasks Complete)",
+        "⑩: restarted session terminates normally (re-enqueued tasks \
+         Complete, active count drained, waiting list empty)",
     )
     .await;
     let _ = &other;

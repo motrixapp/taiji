@@ -65,6 +65,7 @@ use reqwest::{StatusCode, Url};
 use crate::client::{Followed, HttpClient};
 use crate::error::HttpError;
 use crate::grid;
+use crate::retry::RetryPolicy;
 use crate::traits::{PlanSource, RequestCtx, ResumeValidator, TransportKind};
 
 /// Range shape of the probe request (single GET + `bytes=0-0`).
@@ -348,24 +349,72 @@ pub async fn probe_uri(
     policy.base_wait = policy.base_wait.max(std::time::Duration::from_millis(
         PROBE_RETRY_BACKOFF_FLOOR_MS,
     ));
-    let followed = crate::retry::retry_with(
-        &policy,
-        || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
-        crate::retry::transport_retryable,
-    )
-    .await?;
-    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
-    // the source (`HttpClient::status_error`).
-    if let Some(e) = client.proxy_gateway_error(
-        followed.final_url.as_str(),
-        followed.response.status().as_u16(),
-    ) {
-        return Err(e);
+    let mut throttle_rounds: u32 = 0;
+    loop {
+        let followed = crate::retry::retry_with(
+            &policy,
+            || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
+            crate::retry::transport_retryable,
+        )
+        .await?;
+        // Through a proxy, a 502 or 504 is the proxy's own failure to
+        // reach the source (`HttpClient::status_error`).
+        if let Some(e) = client.proxy_gateway_error(
+            followed.final_url.as_str(),
+            followed.response.status().as_u16(),
+        ) {
+            return Err(e);
+        }
+        // Read the response headers and close the stream: classify
+        // takes only the headers, the Response drops with it, the body
+        // is never read.
+        match classify(followed) {
+            Err(e) => match probe_throttle_backoff(&e, &policy) {
+                // A throttling answer is retried with its backoff
+                // (bounded by `--max-tries`) before the source is
+                // dropped — a CDN that throttles the first request of
+                // a batch must not fail every task of the batch on the
+                // spot (upstream aria2 #2295/#1421).
+                Some(backoff) if throttle_rounds + 1 < probe_throttle_round_cap(&policy) => {
+                    throttle_rounds += 1;
+                    tracing::debug!(
+                        target: "taiji::http::probe",
+                        uri = %redact_str(uri),
+                        round = throttle_rounds,
+                        wait_ms = backoff.as_millis() as u64,
+                        "probe throttled; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                }
+                _ => {
+                    // A server that rejects any Range header answers the
+                    // ranged probe with a status a plain GET may not
+                    // produce: retry the probe once without the header
+                    // and classify from that response (upstream aria2
+                    // #2051). A server that answered the ranged probe
+                    // never sees the fallback.
+                    if probe_range_fallback_eligible(&e) {
+                        tracing::debug!(
+                            target: "taiji::http::probe",
+                            uri = %redact_str(uri),
+                            code = e.code(),
+                            "ranged probe rejected; retrying once without the Range header"
+                        );
+                        let followed = client.get_raw(uri, ctx).await?;
+                        if let Some(e) = client.proxy_gateway_error(
+                            followed.final_url.as_str(),
+                            followed.response.status().as_u16(),
+                        ) {
+                            return Err(e);
+                        }
+                        return classify(followed);
+                    }
+                    return Err(e);
+                }
+            },
+            ok => return ok,
+        }
     }
-    // Read the response headers and close the stream: classify takes
-    // only the headers, the Response drops with it, the body is never
-    // read.
-    classify(followed)
 }
 
 /// [`probe_uri`] for a task that waits out an outage
@@ -383,28 +432,129 @@ pub async fn probe_uri_waiting(
     policy.base_wait = policy.base_wait.max(std::time::Duration::from_millis(
         PROBE_RETRY_BACKOFF_FLOOR_MS,
     ));
-    let followed = crate::retry::retry_with_wait(
-        taiji_io::metrics::registry_default().http(),
-        &policy,
-        wait,
-        || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
-    )
-    .await?;
-    // Through a proxy, a 502 or 504 is the proxy's own failure to reach
-    // the source: no answer, for the caller to wait out like any other.
-    if let Some(e) = client.proxy_gateway_error(
-        followed.final_url.as_str(),
-        followed.response.status().as_u16(),
-    ) {
-        return Err(e);
+    let mut throttle_rounds: u32 = 0;
+    loop {
+        let followed = crate::retry::retry_with_wait(
+            taiji_io::metrics::registry_default().http(),
+            &policy,
+            wait,
+            || client.get_range_raw(uri, ctx, PROBE_RANGE.0, PROBE_RANGE.1),
+        )
+        .await?;
+        // Through a proxy, a 502 or 504 is the proxy's own failure to
+        // reach the source: no answer, for the caller to wait out like
+        // any other.
+        if let Some(e) = client.proxy_gateway_error(
+            followed.final_url.as_str(),
+            followed.response.status().as_u16(),
+        ) {
+            return Err(e);
+        }
+        match classify(followed) {
+            Err(e) => match probe_throttle_backoff(&e, &policy) {
+                // The same bounded throttle ladder; the wait goes
+                // through the task's wait (an early network change
+                // wakes it).
+                Some(backoff) if throttle_rounds + 1 < probe_throttle_round_cap(&policy) => {
+                    throttle_rounds += 1;
+                    tracing::debug!(
+                        target: "taiji::http::probe",
+                        uri = %redact_str(uri),
+                        round = throttle_rounds,
+                        wait_ms = backoff.as_millis() as u64,
+                        "probe throttled; retrying"
+                    );
+                    wait.wait(backoff, None).await;
+                }
+                _ => {
+                    // The same no-range fallback (upstream aria2
+                    // #2051); a server that answered the ranged probe
+                    // never sees it.
+                    if probe_range_fallback_eligible(&e) {
+                        tracing::debug!(
+                            target: "taiji::http::probe",
+                            uri = %redact_str(uri),
+                            code = e.code(),
+                            "ranged probe rejected; retrying once without the Range header"
+                        );
+                        let followed = client.get_raw(uri, ctx).await?;
+                        if let Some(e) = client.proxy_gateway_error(
+                            followed.final_url.as_str(),
+                            followed.response.status().as_u16(),
+                        ) {
+                            return Err(e);
+                        }
+                        return classify(followed);
+                    }
+                    return Err(e);
+                }
+            },
+            ok => return ok,
+        }
     }
-    classify(followed)
+}
+
+/// Whether the ranged probe's error may be retried once without the
+/// `Range` header ([`HttpClient::get_raw`], upstream aria2 #2051): a
+/// status a plain GET may not produce — `400` (a rejected/malformed
+/// request), `404`, `416`, and the `5xx` family. Auth-family answers
+/// (`401`/`403`/`407`) are not eligible — they have their own faces and
+/// keep the deterministic drop. A `416` whose `Content-Range` carried a
+/// verdict (`bytes */N`) exits as [`HttpError::BadRange`] or the
+/// empty-file verdict — the server answered the ranged probe, so the
+/// fallback is never seen; throttle answers ride the bounded ladder
+/// ([`probe_throttle_backoff`]).
+pub fn probe_range_fallback_eligible(e: &HttpError) -> bool {
+    matches!(
+        e,
+        HttpError::UnexpectedResponse {
+            status: 400 | 404 | 416 | 500..=599
+        }
+    )
+}
+
+/// The probe face's throttle verdict and its backoff: `429`/`503`
+/// carrying a parseable `Retry-After` wait the clamped server value
+/// (the range transport's classification, probe face — the canonical
+/// code stays in the `taiji.http.unexpected_response` family); a bare
+/// `408`/`429`/`5xx` answers wait the probe's own backoff floor. Any
+/// other error is no throttle answer (`None`) — `4xx` outside the
+/// throttle family keeps its deterministic first-occurrence drop.
+pub fn probe_throttle_backoff(e: &HttpError, policy: &RetryPolicy) -> Option<std::time::Duration> {
+    match e {
+        HttpError::RetryAfter { after_secs, .. } => {
+            Some(crate::retry::clamp_retry_after(*after_secs, policy))
+        }
+        HttpError::UnexpectedResponse { status } if matches!(*status, 408 | 429 | 500..=599) => {
+            Some(std::time::Duration::from_millis(
+                PROBE_RETRY_BACKOFF_FLOOR_MS,
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Probe transient-failure backoff floor (milliseconds). Only raises
 /// the `base_wait` floor; attempt count/cap unchanged — an explicit
 /// `--retry-wait` > 50ms keeps its value.
 const PROBE_RETRY_BACKOFF_FLOOR_MS: u64 = 50;
+
+/// The probe throttle ladder's hard round cap. The ladder is bounded by
+/// `--max-tries`, and `--max-tries=0` means unlimited (`u32::MAX`) — an
+/// origin answering `429`/`503` with a clamped `Retry-After` would park
+/// the probe forever, so the ladder clamps to this many attempts
+/// regardless of the budget (`min(max_tries, PROBE_THROTTLE_MAX_
+/// ROUNDS)`; see [`probe_throttle_round_cap`]).
+const PROBE_THROTTLE_MAX_ROUNDS: u32 = 8;
+
+/// The effective throttle-ladder attempt cap for `policy`:
+/// `min(max_tries, [`PROBE_THROTTLE_MAX_ROUNDS`])`, at least 1 (a
+/// one-attempt budget runs no throttle retries). `--max-tries=0`
+/// (`u32::MAX`) therefore caps at the hard bound, and the worst-case
+/// request count against a throttling origin stays linear in it.
+pub fn probe_throttle_round_cap(policy: &RetryPolicy) -> u32 {
+    policy.max_tries.clamp(1, PROBE_THROTTLE_MAX_ROUNDS)
+}
 
 /// The classification table (all rows).
 ///
@@ -548,6 +698,28 @@ pub fn classify(followed: Followed) -> Result<ProbeVerdict, HttpError> {
             }
         }
         _ => {
+            // Throttling / transient unavailability (the range
+            // transport's classification, probe face): 429/503 carrying
+            // a parseable `Retry-After` → the wait rides the error
+            // ([`HttpError::RetryAfter`], the same
+            // `taiji.http.unexpected_response` code family) and the
+            // probe consumer retries with the clamped wait
+            // ([`probe_throttle_backoff`]) instead of dropping the
+            // source on the first throttling answer. A bare 429/503
+            // stays out-of-table; the retry ladder's backoff covers it.
+            if matches!(status.as_u16(), 429 | 503)
+                && let Some(after_secs) = headers
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| crate::retry::parse_retry_after(v, std::time::SystemTime::now()))
+            {
+                let e = HttpError::RetryAfter {
+                    status: status.as_u16(),
+                    after_secs,
+                };
+                crate::error::note_http_error(&e);
+                return Err(e);
+            }
             let e = HttpError::UnexpectedResponse {
                 status: status.as_u16(),
             };
@@ -816,6 +988,34 @@ fn redact_str(uri: &str) -> impl std::fmt::Display + '_ {
 
 #[cfg(test)]
 mod tests {
+    /// The throttle-ladder cap table: a normal budget passes through
+    /// (3 → 3, 5 → 5), `--max-tries=0` (`u32::MAX`) clamps at the hard
+    /// bound, and a one-attempt budget never runs the ladder.
+    #[test]
+    fn probe_throttle_round_cap_table() {
+        let cap_of = |max_tries| {
+            probe_throttle_round_cap(&RetryPolicy {
+                max_tries,
+                ..Default::default()
+            })
+        };
+        assert_eq!(cap_of(1), 1);
+        assert_eq!(cap_of(3), 3);
+        assert_eq!(cap_of(5), 5);
+        assert_eq!(cap_of(7), 7, "up to the hard bound the budget decides");
+        assert_eq!(cap_of(8), 8);
+        assert_eq!(
+            cap_of(9),
+            PROBE_THROTTLE_MAX_ROUNDS,
+            "beyond the hard bound the cap decides"
+        );
+        assert_eq!(
+            cap_of(u32::MAX),
+            PROBE_THROTTLE_MAX_ROUNDS,
+            "--max-tries=0 (unlimited) parks at the hard bound, never forever"
+        );
+    }
+
     use super::*;
     use crate::grid;
 

@@ -3908,6 +3908,12 @@ pub(super) fn http_runtime_option_echo(o: &http_task::HttpTaskOpts) -> BTreeMap<
     }
     if let Some(proxy) = &o.proxy {
         m.insert("all-proxy".into(), proxy.clone());
+    } else if o.proxy_env_disabled {
+        // The explicit-direct marker (the CLI `--no-proxy` bypass / a
+        // `direct` value): echoed so a controller can tell
+        // explicit-direct from unset — unset means the environment face
+        // resolves at client assembly, direct means it is off.
+        m.insert("all-proxy".into(), "direct".into());
     }
     m.insert(
         "check-certificate".into(),

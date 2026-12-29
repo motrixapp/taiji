@@ -223,7 +223,33 @@
   不接受；socks5（h）/socks4（a） 显式拒绝；代理认证经 URL userinfo
   （`--*-proxy-user/passwd` 族不接受）；无 FTP-over-HTTP 代理。两键的
   会话全局面是接受值 no-op 行（无全局代理默认值消费缝 —— 见上方
-  taiji 独有回显键条目）。
+  taiji 独有回显键条目）。保留槽位值 `direct` = 直连并禁用该次运行的
+  环境代理解析面（CLI `--no-proxy` 整值旁路发送它；aria2 无此值 ——
+  其 `--no-proxy` 是每主机列表，本侧不解析）。**环境代理解析**
+  （上游 aria2 #1719/#1830/#153）：选项面未设置的代理槽位在一步显式
+  解析中从环境取值 —— HTTPS 专用槽取 `HTTPS_PROXY`/`https_proxy`，明文
+  HTTP 专用槽取 `HTTP_PROXY`/`http_proxy`（环境独有槽：选项面无 http
+  专用槽；明文目标按 aria2 的按 scheme 偏好先取 scheme 专名再落
+  `all_proxy`），全局槽取 `ALL_PROXY`/`all_proxy`，排除列表取
+  `NO_PROXY`/`no_proxy`（aria2 `option_processing.cc` 仅在选项未设时读
+  每个变量；与 aria2 不同，本侧先查并接受大写拼写 —— hyper-util 匹配器
+  同序，已作为 `proxy-env-resolution` 登记于偏差台账）。每个环境值都过
+  选项面的 scheme 门：socks 或畸形值以命名变量的警告忽略 —— 绝不静默
+  拨号，且警告只含 scheme/形态绝不含值（环境值的 userinfo 携带凭据；
+  修复前的面隐式继承 reqwest 匹配器，`ALL_PROXY=socks5://…` 会被当
+  HTTP CONNECT 目标拨出）。当没有任何槽位生效时，隐式环境匹配器被
+  显式关闭（`ClientBuilder::no_proxy`）：槽位未设 = 直连，绝不是
+  "隐式查环境"。折叠在客户端装配单点运行（`build_with_dns`）：每一个
+  taiji-http 传输 —— 任务、BT webseed、media —— 解析同一显式面；BT
+  tracker announce 客户端自建裸 `reqwest::Client`（分层上不能用
+  taiji-http），announce 保持 reqwest 的隐式匹配器，同一台账行声明。
+  旁路置位时 `getOption` 回显 `all-proxy=direct`，控制器可据此区分
+  显式直连与未设。锚点：`taiji_http::proxy_env`（`resolve`/
+  `resolve_effective`/`apply_env_proxies`，注入式查找）、
+  `taiji_http::client::build_with_dns`（折叠、槽注册序
+  https > http > all、`NoProxy::from_string` 面）、
+  `taiji-core::session::actor::http_task`
+  （`HttpTaskOpts::proxy_env_disabled` 投影）。
 - **`ca-certificate` 已接受（任务级 CA 面）**：PEM CA 文件路径；任务级
   根**替换**平台信任库（aria2 的 replace 语义，非追加），对 HTTPS/FTPS
   均生效；在 addUri 选项与 changeOption 下同键接受（增量语义：payload
@@ -841,70 +867,112 @@
   生命周期/峰值/吞吐单调性/混合负载锚定测试 =
   `crates/taiji-core/src/session/actor/tests.rs`（五个 `batch_group_*`
   测试 + `mixed_load_*`）。
-- **下载期 Range 请求收到 200 时显式失败 `taiji.http.range_ignored`**
-  （B2；taiji 行为收紧；探测期语义不变）：**下载期**的分块/续传 Range
-  请求 —— 探测已确认区间支持（206 + `Content-Range`）之后 —— 收到
-  200 OK → 显式任务级失败（规范码 `taiji.http.range_ignored`），首次
-  即终绐，不烧区间（extent）重试预算；抓取在读响应体前拒绝（200 的
-  字节绝不落盘 —— 零错位覆写风险）。语义来源交叉验证 Android
-  Download Manager 的 `executeDownload` "Expected partial, but
-  received OK" → STATUS_CANNOT_RESUME。与**探测期** 200 同码位（规格
-  §4.2 决策表行 3/4：源站诚实不支持 Range → 单连接降级）但含义不同：
-  探测期 = 能力判定降级；下载期 = 与已确认能力的矛盾（能力漂移/说谎）
-  —— 不静默从零重启，不降级单连接（丢弃全部位图进度的整文件重下会
-  掩盖协议矛盾；没有 `--checksum` 兜底时，信任说谎服务器的完整 body
-  有数据正确性风险）。RPC 数字面定稿为 8（CANNOT_RESUME，与
-  `taiji.http.bad_range` 同槽 —— aria2 的 isRangeSatisfied 失败族）；
-  决定已落：`try_http_numeric_code` 增一臂 + 映射表文档行同步（数字面
-  e2e 锚定测试 = `range_ignored_numeric_surface_is_cannot_resume`，
-  并进入 `http_failure_numeric_end_to_end_production_chain` 全码生产链
-  清单）。锚点：`taiji-http::error`（`HttpError::RangeIgnored`）、
-  `taiji-core::session::actor::http_task`（`WorkerRig::fatal_engine`、
-  `HttpRangeTransport::fetch` 的 200 判定）；e2e 锚定测试 =
-  `http_probe_confirmed_then_200_fails_explicitly`（恰 1 次数据请求后
-  Error）+ `http_plain_404_keeps_retryable_unexpected_response_path`。
+- **下载期 Range 请求收到 200 时的源级失败与显式终态
+  `taiji.http.range_ignored`**（B2；taiji 行为收紧；探测期语义不变）：
+  **下载期**的分块/续传 Range 请求 —— 探测已确认区间支持（206 +
+  `Content-Range`）之后 —— 收到 200 OK 时，抓取在读响应体前拒绝（200
+  的字节绝不落盘 —— 零错位覆写风险），该回答按**源级**失败记账：区间
+  被弃置并重新发放，在既有失败预算下换新连接或换源重试，源走既有的
+  降级/移除账本。一个带坏边缘的负载均衡器因此不再杀死多镜像下载
+  （上游 aria2 #1344/#1954、PR#2222：失败该连接/URI 并换下一个）。当
+  预算或源集耗尽时，任务以规范码 `taiji.http.range_ignored` 与声明的
+  诊断消息失败 —— 一个持续回答 200 的单源仍会以此终绐任务。该保证以
+  终绐任务的那一次打击为界：规范码只在最后一次预算错误（单源）或全部
+  移除打击（多源）都属于该矛盾时落地 —— 源站先说谎后改判（同源回
+  404）会以另一族的码耗尽预算，混合台账会作废已记录的矛盾（稳定的
+  no_source 收口）。**不静默
+  从零重启**的声明规则不变：不降级单连接、不做丢弃位图进度的整文件
+  重下。语义来源交叉验证 Android Download Manager 的 `executeDownload`
+  "Expected partial, but received OK" → STATUS_CANNOT_RESUME。与
+  **探测期** 200 同码位（规格 §4.2 决策表行 3/4：源站诚实不支持
+  Range → 单连接降级）但含义不同：探测期 = 能力判定降级；下载期 =
+  与已确认能力的矛盾（能力漂移/说谎）。RPC 数字面定稿为 8
+  （CANNOT_RESUME，与 `taiji.http.bad_range` 同槽 —— aria2 的
+  isRangeSatisfied 失败族）；决定已落：`try_http_numeric_code` 增一臂
+  + 映射表文档行同步（数字面 e2e 锚定测试 =
+  `range_ignored_numeric_surface_is_cannot_resume`，并进入
+  `http_failure_numeric_end_to_end_production_chain` 全码生产链清单）。
+  锚点：`taiji-http::error`（`HttpError::RangeIgnored`）、
+  `taiji-http::worker`（`record_contradiction`、失败臂的账本记账、单
+  源预算耗尽面）、`HttpRangeTransport::fetch` 的 200 判定；e2e 锚定
+  测试 = `http_range_ignored_once_then_correct_completes` +
+  `http_range_ignored_mirror_removed_good_mirror_completes` +
+  `http_always_range_ignored_single_source_fails_after_budget` +
+  `batch_group_range_ignored_requeues_and_completes` +
+  `http_plain_404_keeps_retryable_unexpected_response_path`（不变的可
+  重试对照）。
   **206 回显失配同判（C2）**：**下载期**响应是 206 但其 `Content-Range`
   回显与请求区间不符（`taiji.http.bad_range` —— taiji-http 的
   `validate_range_echo` 每一出口：错位/缺席/不可解析）时，与
-  range_ignored 同属码 8 族的确定性协议矛盾：致命、首次即终绐、不烧
-  区间重试预算（修复前走普通失败臂，重试烧穿预算），且最终名称从不
-  出现；终绐失败**不**进 412 内容重启通道（回显失配是协议矛盾，不是
-  内容漂移）。e2e 锚定测试 =
-  `batch_group_bad_range_echo_fails_fast_single_request`（恰 1 次数据
-  请求后 Error，直达规范码）。**长度维放宽（abdm-1 决定）**：上一要点
-  的快速失败面收窄到**起始维** —— 206 回显的**起始与请求起始相符**
-  时，body 长度（Content-Length 或 chunked 终长）≠ 请求余量不再算
-  `bad_range`，按长度偏差容忍收口：过量投递（body 长于请求）读满所需
-  量即关流 —— 多余 body 丢弃、连接提前关闭（欠读连接不回池），本次按
-  请求量记成功；欠量投递（请求终点前 EOF）已读字节记部分进度，未满足
-  余量走既有区间重试（失败预算按每次抓取的写水位重置，与 B1 相容）。
-  起始失配/缺席/病态的 BadRange 快速失败与 200 → range_ignored 显式
-  失败（确定性矛盾族）保持原语义。交叉引用 Android Download Manager
-  `HttpPartDownloader.kt`（终点失配不致命；start/cursor 对齐则下载
-  继续）；aria2 的 `isRangeSatisfied` 要求精确闭区间回显（失配即
-  CANNOT_RESUME）—— 在 taiji 的收紧方向内，本放宽以 "起始 = 数据对齐
-  的唯一证据" 为界。探测期决策表（规格 §4.2）不受影响：探测
-  `bytes=0-0` 的终点偏差回显仍被探测层自己的表拒绝（`BadRange`）。
-  连接面影响（如实）：过量投递的提前关闭意味着该连接不回池 —— 过量
-  投递源站上的后续区间需要重建连接（恰好读满的连接照旧回池复用，
-  不变）；h2 形态下欠读流走 RST_STREAM，连接可复用性交由传输层。
-  e2e 锚定测试 = `p86_over_delivery_reads_needed_and_closes_early`
-  （Done + 恰 2 次请求 + 源站 filler 写入打不穿）+
-  `p86_short_delivery_completes_via_existing_retry`（经重试完成 Done）+
-  回归锚 `p86_start_mismatch_keeps_bad_range_fast_fail` /
-  `p86_plain_200_keeps_range_ignored_fast_fail`。
+  range_ignored 同属码 8 族的确定性协议矛盾，取同一**源级**立场：该
+  响应无一字节落盘，区间被弃置重发，回答在账本记一次协议失败；任务
+  只在预算或源集耗尽**落在矛盾上**时以规范 `taiji.http.bad_range` 码与
+  消息失败（最后一次错误，或全部移除打击均属码 8 族；其后的不同失败以
+  自己的族终绐任务 —— 边界见上方 B2 要点）。412 内容重启通道不受影响
+  —— 回显失配是协议矛盾，不是内容漂移。
+  e2e 锚定测试 = `http_bad_echo_once_then_correct_completes` +
+  `http_bad_echo_mirror_removed_good_mirror_completes` +
+  `http_always_bad_echo_single_source_fails_bad_range_after_budget` +
+  `batch_group_bad_range_echo_requeues_and_completes` +
+  `p86_start_mismatch_fails_bad_range_after_budget`（批次路径的预算
+  耗尽面）。**长度维放宽（abdm-1 决定）**：上一要点的快速失败面收窄
+  到**起始维** —— 206 回显的**起始与请求起始相符**时，body 长度
+  （Content-Length 或 chunked 终长）≠ 请求余量不再算 `bad_range`，按
+  长度偏差容忍收口：过量投递（body 长于请求）读满所需量即关流 ——
+  多余 body 丢弃、连接提前关闭（欠读连接不回池），本次按请求量记
+  成功；欠量投递（请求终点前 EOF）已读字节记部分进度，未满足余量走
+  既有区间重试（失败预算按每次抓取的写水位重置，与 B1 相容）。起始
+  失配/缺席/病态仍被拒绝（源级立场下在预算末端以规范码失败）。交叉
+  引用 Android Download Manager `HttpPartDownloader.kt`（终点失配不
+  致命；start/cursor 对齐则下载继续）；aria2 的 `isRangeSatisfied`
+  要求精确闭区间回显（失配即 CANNOT_RESUME）—— 在 taiji 的收紧方向
+  内，本放宽以 "起始 = 数据对齐的唯一证据" 为界。探测期决策表（规格
+  §4.2）不受影响：探测 `bytes=0-0` 的终点偏差回显仍被探测层自己的表
+  拒绝（`BadRange`）。连接面影响（如实）：过量投递的提前关闭意味着
+  该连接不回池 —— 过量投递源站上的后续区间需要重建连接（恰好读满的
+  连接照旧回池复用，不变）；h2 形态下欠读流走 RST_STREAM，连接可复
+  用性交由传输层。e2e 锚定测试 =
+  `p86_over_delivery_reads_needed_and_closes_early`（Done + 恰 2 次请
+  求 + 源站 filler 写入打不穿）+
+  `p86_short_delivery_completes_via_existing_retry`（经重试完成
+  Done）+ 回归锚 `p86_start_mismatch_fails_bad_range_after_budget` /
+  `p86_plain_200_fails_range_ignored_after_budget`（起始判定在源级立
+  场下不松动：规范码在预算末端落地）。
 - **429/503 `Retry-After` 受理 + 钳制**（B3；taiji 能力扩展；aria2 不读
   Retry-After，只施加固定指数退避）：429/503 的 `Retry-After` 响应头
   （秒与 HTTP-date 两种形式）进入区间退避环，钳制到 `[200ms, 30s]`
   （上限 = RetryPolicy.max_wait，规格 §4.1 退避封顶；防恶意服务器吊死
   我们）。语义：**服务器值优先**于默认退避节奏（节流等待 = 服务器协议
   信号），且 `--retry-wait` 不覆盖服务器值（客户端退避参数与服务器
-  协议信号是不同域）；无该头时默认节奏不变。探测期 429 仍在首次即停
-  （探测没有退避环）。AIMD 的 429-Throttled 缩减乘子与礼貌等待并存。
-  锚点：`taiji-http::retry`（`parse_retry_after`/`clamp_retry_after`）；
-  e2e 锚定测试 = `http_retry_after_is_honored_between_attempts`（间隔
-  ≥900ms，被服务器值替换）+
-  `http_throttle_without_retry_after_keeps_default_pace`。
+  协议信号是不同域）；无该头时默认节奏不变。探测被答 `429`/`503`
+  （以及裸 `408`/`5xx`）时按其退避重试 —— 有可解析 `Retry-After` 则
+  用钳制后的服务器值 —— 直至任务的 `--max-tries` 预算耗尽才弃源；当
+  每一个源都被节流时，任务等待钳制后的 `Retry-After` 并重新探测
+  （有界轮次）而非在首次回答即失败；节流族之外的 `4xx` 保持首次即弃
+  （上游 aria2 #2295/#1421）。AIMD 的 429-Throttled 缩减乘子与礼貌
+  等待并存。
+  降级单连接路径共享同一容忍度：降级流收到 429/503（以及任意
+  408/5xx）时重启该流（等待 = 钳制后的 `Retry-After` 或重启退避，
+  受重启预算约束；重启从零开始）而非在首次回答即失败 —— 其余 4xx
+  仍立即失败（上游 aria2 #2295/#1421/#1839/#1798/#1229/#1718、
+  PR#2004）。锚点：`taiji-http::retry`
+  （`parse_retry_after`/`clamp_retry_after`）、`taiji-http::transport`
+  （`HttpBodyTransport::fetch` 分类）、
+  `taiji-core::session::actor::http_task`
+  （`status_restartable`/`stream_restart`）；e2e 锚定测试 =
+  `http_retry_after_is_honored_between_attempts`（间隔 ≥900ms，被
+  服务器值替换）+ `http_throttle_without_retry_after_keeps_default_pace`
+  + `http_degraded_503_once_then_correct_completes` +
+  `http_degraded_429_waits_retry_after_then_completes` +
+  `http_degraded_403_fails_immediately` +
+  `http_degraded_persistent_503_fails_after_budget`。探测面锚点：
+  `taiji-http::probe`（`probe_throttle_backoff`、`probe_uri`/
+  `probe_uri_waiting` 中的有界阶梯、`classify` 的分类行）；e2e 锚定
+  测试 = `probe_429_with_retry_after_is_retried` +
+  `probe_throttle_ladder_is_bounded_by_max_tries` +
+  `probe_does_not_retry_4xx`（不变的确定性弃源）+
+  `http_probe_429_once_then_good_completes` +
+  `http_probe_404_drops_source_immediately`。
 - **Content-Disposition 命名（默认开启；aria2 有而 taiji 此前完全未实现
   的行为）**：无 `--out` 时，终响应的 `Content-Disposition` 头为下载命名
   —— 优先级 `--out` > 头名 > URL 名 > 回退（上游同法应用该头：

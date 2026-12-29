@@ -947,14 +947,17 @@ impl HttpArgs {
         // single slot + the `--https-proxy` dedicated slot + credential
         // folding; ambiguous input propagates as Err — see
         // [`HttpArgs::resolved_proxies`]) + the `--no-proxy` whole-value
-        // bypass (bypassed = a payload with zero proxy keys, direct
-        // connection).
+        // bypass: bypassed = the reserved `all-proxy=direct` value (the
+        // engine's explicit-direct marker — the environment proxy face
+        // stays off for this run and the connection is direct).
         let proxies = self.resolved_proxies()?;
         let bypassed = self
             .no_proxy
             .as_deref()
             .is_some_and(|v| !v.trim().is_empty());
-        if !bypassed {
+        if bypassed {
+            options.insert("all-proxy".to_string(), "direct".to_string());
+        } else {
             if let Some(p) = proxies.all_proxy {
                 options.insert("all-proxy".to_string(), p);
             }
@@ -1170,8 +1173,10 @@ impl HttpArgs {
     /// time: the two slots are sent COEXISTING (the `all-proxy` +
     /// `https-proxy` payload keys), and reqwest's first-match-wins with
     /// the dedicated slot registered first yields "dedicated > all > no
-    /// proxy". The `--no-proxy` bypass = the caller drops this resolution
-    /// result (a payload with zero proxy keys).
+    /// proxy". The `--no-proxy` bypass = the payload carries the
+    /// reserved `all-proxy=direct` marker instead of this resolution
+    /// (the engine's explicit-direct face; environment proxies stay
+    /// off for that run).
     pub(crate) fn resolved_proxies(&self) -> Result<ProxySlots, String> {
         let given = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
         // A single all-slot source (the batch-C rule unchanged).
@@ -3203,9 +3208,10 @@ mod tests {
     }
 
     /// Domain 2: the `--no-proxy` whole-value bypass — a non-empty value =
-    /// a payload with zero proxy keys (the dedicated slot and the all
-    /// slot bypassed together); the ambiguous-input validation still runs
-    /// (the bypass does not excuse bad input).
+    /// the reserved `all-proxy=direct` marker (the engine's explicit-
+    /// direct face: the dedicated slot stays out and the environment
+    /// proxy face is disabled for the run); the ambiguous-input
+    /// validation still runs (the bypass does not excuse bad input).
     #[test]
     fn d2_no_proxy_bypasses_all_slots() {
         let opts = opts_of(&[
@@ -3214,9 +3220,10 @@ mod tests {
             "--no-proxy=*",
         ])
         .unwrap_or_else(|e| panic!("{e}"));
-        assert!(
-            !opts.contains_key("all-proxy"),
-            "the bypass face = zero proxy keys"
+        assert_eq!(
+            opts.get("all-proxy").map(String::as_str),
+            Some("direct"),
+            "the bypass face = the explicit-direct marker"
         );
         assert!(!opts.contains_key("https-proxy"));
         // An empty string = the unset semantics (the aria2 blank face):

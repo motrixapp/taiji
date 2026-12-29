@@ -52,9 +52,12 @@ pub enum HttpError {
     /// `HttpResponse.cc` isRangeSatisfied → CANNOT_RESUME). The RPC
     /// numeric mapping draft lives in the taiji-rpc error mapping
     /// table (default HTTP_PROTOCOL_ERROR=22, with 404/401/502-504
-    /// exceptions).
+    /// exceptions). The wording is phase-neutral: the same variant
+    /// carries a probe-phase answer and a download-phase answer (the
+    /// degraded single-connection path classifies download statuses
+    /// through it too).
     #[error(
-        "taiji.http.unexpected_response: probe response outside the classification table (HTTP {status})"
+        "taiji.http.unexpected_response: response status outside the classification table (HTTP {status})"
     )]
     UnexpectedResponse {
         /// Raw response status code.

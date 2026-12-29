@@ -143,6 +143,50 @@ pub(crate) fn redact_uri(uri: &str) -> String {
     uri.split(['?', '#']).next().unwrap_or(uri).to_string()
 }
 
+/// The data plane's forced-encoding guard (upstream aria2 #1389 /
+/// PR#2268): a response whose `Content-Encoding` header is **still
+/// present** was not decoded — tower-http's Decompression strips the
+/// header only after it decoded, and it decodes only a first value
+/// byte-exactly `gzip` (the one enabled coding). Any other head
+/// (`deflate`, `br`, `zstd`, stacked codings, case/whitespace variants
+/// of gzip) passes through undecoded with the header intact, and the
+/// read loop would save the compressed bytes as the file. Returns the
+/// offending encoding tokens to name in the error; `None` = decoded or
+/// not encoded — the bytes are safe to write.
+///
+/// `identity` is a legitimate "no transformation" marker (RFC 9110
+/// §8.4.1 discourages but permits it) and never fails the task:
+/// tokens compare case-insensitively after trimming, and every header
+/// value line is tokenized on commas (a stacked `a, b` value).
+///
+/// Known blind spot: a response carrying two header lines whose FIRST
+/// value is byte-exactly `gzip` (a stacked coding layered over gzip)
+/// is decoded once and the whole multi-valued header is removed — the
+/// remaining layer is undetectable at the head and rides through
+/// (server-hostile shape; a stack implies the outer layer was named
+/// last, which contradicts the first value being gzip).
+pub(crate) fn undecodable_encoding(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let mut offending: Vec<String> = Vec::new();
+    for value in headers.get_all(reqwest::header::CONTENT_ENCODING) {
+        let Some(text) = value.to_str().ok() else {
+            offending.push("<opaque>".to_string());
+            continue;
+        };
+        for token in text.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            offending.push(token.to_string());
+        }
+    }
+    if offending.is_empty() {
+        None
+    } else {
+        Some(offending.join(", "))
+    }
+}
+
 /// Range-domain transport (grid path): GET `Range: bytes=start-end`
 /// → 206 validation → streamed chunks written to the sink (absolute
 /// offset advance).
@@ -376,6 +420,17 @@ impl HttpRangeTransport {
             return Err(e);
         }
         let seg_id = self.seg_id();
+        // Forced-encoding guard (see [`undecodable_encoding`]): the
+        // task fails naming the encoding instead of writing the
+        // undecoded bytes as the file.
+        if let Some(encoding) = undecodable_encoding(followed.response.headers()) {
+            let e = HttpError::Transport(format!(
+                "forced content-encoding {encoding} is not decodable \
+                 (the engine decodes gzip only); refusing to save the undecoded bytes"
+            ));
+            note_http_error(&e);
+            return Err(e);
+        }
         let mut off = seg.start;
         let mut resp = followed.response;
         // 206 start matches + length-dimension deviations tolerated by
@@ -519,6 +574,37 @@ impl SegmentTransport for HttpBodyTransport {
                 self.head.store(true, Ordering::Release);
                 let status = followed.response.status();
                 if !status.is_success() {
+                    // Classification aligned with the range transport
+                    // (the ranged grid path retries 5xx and honors
+                    // `Retry-After` — the degraded single stream
+                    // answers for the same source and gets the same
+                    // tolerance): 429/503 carrying a parseable
+                    // `Retry-After` → the wait rides the error (the
+                    // consumer clamps it); everything else keeps the
+                    // status error (the routing face decides
+                    // retryable-vs-final by the status — 408/429/5xx
+                    // retry, the rest of the 4xx family is the
+                    // source's answer). Through a proxy, a 502/504 is
+                    // the proxy's own silence
+                    // ([`HttpClient::status_error`] → Unreachable) and
+                    // keeps the network-wait path.
+                    if matches!(
+                        status.as_u16(),
+                        HTTP_TOO_MANY_REQUESTS | HTTP_SERVICE_UNAVAILABLE
+                    ) && let Some(after_secs) = followed
+                        .response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()))
+                    {
+                        let e = HttpError::RetryAfter {
+                            status: status.as_u16(),
+                            after_secs,
+                        };
+                        note_http_error(&e);
+                        return Err(e);
+                    }
                     let e = self
                         .client
                         .status_error(followed.final_url.as_str(), status.as_u16());
@@ -570,6 +656,18 @@ impl SegmentTransport for HttpBodyTransport {
                 // echo anchor, so any overrun contradicts the probe
                 // declaration and is not tolerated).
                 let cap = stream_cap(seg);
+                // Forced-encoding guard (see [`undecodable_encoding`] —
+                // the same face as the range transport): an undecodable
+                // forced coding fails the task naming the encoding
+                // instead of writing the compressed bytes as the file.
+                if let Some(encoding) = undecodable_encoding(resp.headers()) {
+                    let e = HttpError::Transport(format!(
+                        "forced content-encoding {encoding} is not decodable \
+                         (the engine decodes gzip only); refusing to save the undecoded bytes"
+                    ));
+                    note_http_error(&e);
+                    return Err(e);
+                }
                 let own_length = resp
                     .headers()
                     .get(reqwest::header::CONTENT_LENGTH)
@@ -723,6 +821,72 @@ mod tests {
                 len: crate::grid::MAX_TOTAL_LEN + 1
             }),
             MAX_UNBOUNDED_STREAM_BYTES
+        );
+    }
+
+    /// The forced-encoding guard table ([`undecodable_encoding`]):
+    /// absence and identity (case/whitespace tolerant, per-value
+    /// tokens) pass; deflate / br / zstd / case-or-whitespace-variant
+    /// gzip / stacked codings / opaque values fail, naming the
+    /// offending tokens.
+    #[test]
+    fn undecodable_encoding_table() {
+        let heads = |values: &[&str]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for v in values {
+                headers.append(
+                    reqwest::header::CONTENT_ENCODING,
+                    reqwest::header::HeaderValue::from_str(v)
+                        .unwrap_or_else(|e| panic!("header {v}: {e}")),
+                );
+            }
+            headers
+        };
+        // Decoded (header stripped by tower-http) or never encoded.
+        assert_eq!(undecodable_encoding(&heads(&[])), None);
+        // identity is a legitimate no-transformation marker (RFC 9110
+        // §8.4.1) in every spelling.
+        assert_eq!(undecodable_encoding(&heads(&["identity"])), None);
+        assert_eq!(undecodable_encoding(&heads(&["IDENTITY"])), None);
+        assert_eq!(undecodable_encoding(&heads(&[" identity "])), None);
+        assert_eq!(
+            undecodable_encoding(&heads(&["identity", "Identity"])),
+            None
+        );
+        // Undecodable forced codings — the header survived, so the
+        // bytes are still encoded.
+        assert_eq!(
+            undecodable_encoding(&heads(&["deflate"])).as_deref(),
+            Some("deflate")
+        );
+        assert_eq!(undecodable_encoding(&heads(&["br"])).as_deref(), Some("br"));
+        assert_eq!(
+            undecodable_encoding(&heads(&["zstd"])).as_deref(),
+            Some("zstd")
+        );
+        // Case/whitespace variants of gzip are NOT the byte-exact
+        // "gzip" tower-http decodes — still undecoded on the wire.
+        assert_eq!(
+            undecodable_encoding(&heads(&["GZIP"])).as_deref(),
+            Some("GZIP")
+        );
+        assert_eq!(
+            undecodable_encoding(&heads(&["gzip "])).as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(
+            undecodable_encoding(&heads(&["x-gzip"])).as_deref(),
+            Some("x-gzip")
+        );
+        // Stacked codings in one value: every non-identity token named.
+        assert_eq!(
+            undecodable_encoding(&heads(&["gzip, br"])).as_deref(),
+            Some("gzip, br")
+        );
+        // Two header lines.
+        assert_eq!(
+            undecodable_encoding(&heads(&["identity", "deflate"])).as_deref(),
+            Some("deflate")
         );
     }
 

@@ -438,7 +438,9 @@ const TLS_PEER_TEXT_MARKERS: &[&str] = &[
 /// The hyper wordings of a response that ended before it was complete:
 /// cut by a reset, closed cleanly short of its declared length (a proxy
 /// or a server going away), or a chunked body that stopped between its
-/// chunks.
+/// chunks. The last one is the connection pool's wording for a
+/// connection the peer closed before it was handed to the request: the
+/// request was never sent, so nothing spoke for the source.
 const RESET_TEXT_MARKERS: &[&str] = &[
     "connection reset",
     "connection abort",
@@ -446,6 +448,7 @@ const RESET_TEXT_MARKERS: &[&str] = &[
     "connection closed before message completed",
     "end of file before message length reached",
     "unexpected eof during chunk size line",
+    "connection was not ready",
 ];
 const TIMEOUT_TEXT_MARKERS: &[&str] = &["timed out", "timeout"];
 const REFUSED_TEXT_MARKERS: &[&str] = &["connection refused"];
@@ -1816,6 +1819,22 @@ mod tests {
         };
         assert_eq!(
             classify_error_chain(TransportHints::default(), &halfclosed),
+            TransportErrorClass::Reset
+        );
+        // Positive 7b: the connection pool hands out a connection the
+        // peer closed meanwhile (a connect-phase reset that lands after
+        // the accept): reqwest reports it as Canceled with hyper's
+        // "connection was not ready" and no io source on the chain, so
+        // neither the typed pass nor the connect hint sees it. Observed
+        // on Linux, where the worker booked it as the source's failure.
+        let not_ready = ChainLink {
+            display: "error sending request: client error (Canceled): operation \
+                      was canceled: connection was not ready"
+                .to_string(),
+            source: None,
+        };
+        assert_eq!(
+            classify_error_chain(TransportHints::default(), &not_ready),
             TransportErrorClass::Reset
         );
         // Positive 8: a body closed cleanly short of its declared

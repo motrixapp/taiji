@@ -3,7 +3,7 @@
 cargo-fuzz targets (a standalone workspace, outside the main repo's CI
 gate; the fuzz gate runs on the nightly cluster, zero crash tolerance).
 
-## Target registry (29; fully registered after the security-audit gap
+## Target registry (30; fully registered after the security-audit gap
 ## work and the media-line additions)
 
 | Target | Coverage | Seeds |
@@ -15,6 +15,7 @@ gate; the fuzz gate runs on the nightly cluster, zero crash tolerance).
 | `dht_persist` | dual parsers for the dht_state-owned BLOB | ✅ |
 | `emule_dat` | ipfilter rule round-trip + IpGuard assembly | ✅ |
 | `filetree` | v1/v2 file tree parsing + sanitization | ✅ |
+| `ftp_url` | FTP URI grammar: userinfo / bracketed IPv6 literal validation / ports / percent-encoded paths | ✅ |
 | `igd_device_xml` | IGD description XML (DTD rejection + depth precheck face) | ✅ |
 | `lsd_packet` | LSD BT-SEARCH packets | ✅ |
 | `magnet` | magnet URI parsing + structural invariants | ✅ |

@@ -592,6 +592,20 @@ Upstream anchor mapping:
   answer is not the end of the task: `probe_uri_waiting` books every
   attempt with the task's wait, and the task's driver probes again
   after a wait (`network.rs`).
+- No-range fallback (upstream aria2 #2051): a ranged probe answered
+  with a status a plain GET may not produce (`400`/`404`/`416`/`5xx`
+  out-of-table exits; not `401`/`403`/`407` — their own faces) is
+  retried ONCE without the `Range` header (`HttpClient::get_raw`,
+  raw probe plane), and the classification runs on that response's
+  no-range verdicts (`200` with Content-Length, `200` without). A
+  server that answered the ranged probe never sees the fallback: a
+  `416` whose `Content-Range` carried a verdict exits as BadRange or
+  the empty-file verdict, and throttle answers ride the bounded
+  throttle ladder. The probe throttling ladder itself (429/503 with a
+  clamped `Retry-After`, bare 408/429/5xx at the backoff floor,
+  bounded by `--max-tries`, the task re-probing while every source is
+  throttled) is upstream aria2 #2295/#1421 — a CDN that throttles the
+  first request of a batch must not fail every task of the batch.
 - Content-Range parsing covers the two RFC 7233 shapes; `bytes */*`
   and unparseable forms are outside the classification table.
 - The engine total-length cap (grid::MAX_TOTAL_LEN, 16 TiB) rejects
@@ -1192,6 +1206,65 @@ default 20).
   cancelled or failed extents discard buffered tail bytes without writing.
   Setting `false` restores 1:1 per-chunk pass-through.
 
+### Proxy surface
+
+The proxy face is resolved in one explicit step (`crate::proxy_env`);
+nothing about it is implicit any more:
+
+- Precedence per slot = the option face first (`--https-proxy` dedicated
+  slot, `--all-proxy` global slot), else the environment variable aria2
+  reads for that slot (`option_processing.cc`): `HTTPS_PROXY`/`https_proxy`,
+  `HTTP_PROXY`/`http_proxy` (the plain-HTTP scheme's own variable —
+  environment-only: the option face has no http-specific slot),
+  `ALL_PROXY`/`all_proxy`, with the upper-case spelling checked first (the
+  hyper-util matcher's order — a shell that exports both keeps behaving the
+  same; aria2 reads only the lower-case names, a registered deviation). The
+  fold happens at client assembly (`build_with_dns`, the one place every
+  taiji-http `ClientConfig` becomes a client), so the task path, the BT
+  webseed fetches and the media clients all resolve the same explicit,
+  validated face, and the resolved values are part of the shared-client
+  bucket key like any explicit value. The http-scheme variable registers
+  as its own slot after the https slot and before the global slot: a
+  plain-HTTP target prefers the scheme-specific variable over
+  `all_proxy` (aria2's per-scheme preference), and an https target never
+  matches it — with only `http_proxy` set, https goes direct (aria2 same
+  semantics).
+- Every environment value goes through the option face's scheme gate
+  (http/https only): a socks form or a malformed value is ignored with a
+  warning naming the variable — never a silent mis-dial, and the warning
+  carries the scheme/shape only, never the value (environment values
+  embed credentials in their userinfo). This closes the pre-fix defect
+  where reqwest's implicit matcher honored
+  `http_proxy`/`https_proxy`/`all_proxy`/`no_proxy` without any option
+  precedence and dialed a `socks5://` value as an HTTP CONNECT target (the
+  reqwest socks feature is off; upstream aria2 #1719/#1830/#153).
+- `no_proxy` rides reqwest's `NoProxy`, built with `NoProxy::from_string`
+  from the resolved `NO_PROXY`/`no_proxy` (the same injected seam as the
+  slots — no second real-environment read) and attached to every
+  registered proxy (host exemption on all slots). taiji compiles reqwest
+  without the macOS/Windows system-configuration proxy feature
+  (`default-features = false`), so there is no system-proxy source to
+  preserve — the only inheritance source is the environment.
+- When no slot applies, the builder calls `ClientBuilder::no_proxy`:
+  the implicit matcher is off, an unset slot means direct — never "consult
+  the environment implicitly". Registering any proxy would disable the
+  matcher anyway (reqwest's own rule), so the explicit close only makes the
+  no-proxy case behave like the proxied ones. The echo face reports
+  `all-proxy=direct` when the bypass is set, so a controller can tell
+  explicit-direct from unset.
+- The lookup is injected (`proxy_env::ProxyEnv`): `std::env::var` is unsafe
+  in edition 2024 and racy across parallel tests, so the resolver never
+  touches the process environment itself; the production adapter is
+  `RealProxyEnv` and every table test feeds a pure lookup. A run can
+  disable the environment face entirely (the reserved `all-proxy=direct`
+  value, sent by the CLI `--no-proxy` whole-value bypass): unset slots mean
+  direct for that run.
+- Remaining implicit face: the BT tracker announce client
+  (`taiji-bt/src/tracker/http.rs`) builds a raw `reqwest::Client` and
+  cannot use taiji-http (layering), so announces keep reqwest's implicit
+  environment matcher — declared in the deviations ledger
+  (`proxy-env-resolution`).
+
 ### Authentication boundary
 
 - Basic is pre-sent on the first hop. Digest is challenge-response: a
@@ -1255,7 +1328,11 @@ The classes that mean the request got no answer — the connection was
 not established, was refused, was reset or cut, timed out, or the
 name would not resolve for the moment — are carried typed as
 `HttpError::Unreachable` (`crate::network`, the worker's failure arm
-below); same code. `Other` is not counted.
+below); same code. A pooled connection the peer closed before it was
+handed to the request belongs to them too: hyper reports it as
+`connection was not ready` with no io error on the chain, which is how
+a connect-phase reset often arrives on Linux, and the text is what
+classifies it. `Other` is not counted.
 
 ### CA certificates
 
@@ -1562,26 +1639,34 @@ first-writer-wins within a rank, so two workers hitting different fatal
 faces on different sources inside one tick cannot race the consumption
 order; shadowed/superseded signals are logged, never silently dropped:
 
-- `Fatal::Protocol` (rank 2; `(HttpError, String)`) — deterministic
-  protocol contradictions: `RangeIgnored` (download-time 200 after
-  the probe confirmed range support = capability drift) and `BadRange`
-  (a 206 whose content-range echo start is mismatched, missing or
-  pathological; the client layer's `validate_range_echo` converges all
-  exits to BadRange). Both are code-8-family contradictions (the
-  isRangeSatisfied failure family): retrying only collects the same
-  response again, so the failure is terminal and never burns the
-  failure cap or backoff. End-point dimension deviation is excluded:
-  a start-matching long deviation is tolerated by the read loop
-  (over-send books success, under-send retries as partial progress),
-  keeping the fatal face narrowed to the start dimension. Multi-source
-  per-source isolation would need coordinator message extensions;
-  explicit failure is the fail-closed direction.
+- `Fatal::Protocol` (rank 2; `(HttpError, String)`) — terminal task
+  failure. The code-8 family (`RangeIgnored`: a download-time 200
+  after the probe confirmed range support; `BadRange`: a 206 whose
+  content-range echo start is mismatched, missing or pathological, all
+  exits of the client layer's `validate_range_echo`) is **not**
+  task-fatal on the first occurrence: both are source-level failures —
+  the extent is abandoned and re-leased, the answer books a protocol
+  failure in the source ledger, and the extent retries on a fresh
+  connection or another source under the existing failure budget (a
+  load balancer with one misbehaving edge no longer kills a
+  multi-mirror download; upstream aria2 #1344/#1954, PR#2222). The
+  first contradiction is recorded on the task (`WorkerOpts::
+  contradiction`); when the budget or the source set is later
+  exhausted, the driver's all-sources-removed close-outs — and the
+  single-source `--max-tries` arm, which still writes this slot — name
+  it with the canonical code and declared message instead of a bare
+  `no_source`. End-point dimension deviation is excluded: a
+  start-matching long deviation is tolerated by the read loop
+  (over-send books success, under-send retries as partial progress).
+  Any other error reaches this slot only through the single-source
+  exhaustion wording.
 - `Fatal::Restart` (rank 1): `PreconditionFailed` (412, If-Match
   rejected). 412 is a self-healing deterministic fact — the driver
   clears the bitmap and re-downloads from zero after a re-probe;
   unlike `Fatal::Protocol` it is not terminal.
 - `Fatal::NoSource` (rank 0): acquire returned NoSource with pool
-  slack — all sources removed; task-level failure.
+  slack — all sources removed; task-level failure (a recorded code-8
+  contradiction names the cause instead of `taiji.http.no_source`).
 
 ### Stolen extents and the heartbeat ring
 
@@ -1764,6 +1849,21 @@ The HTTP `SegmentTransport` implementations
   ends cleanly with the connection pooled (no pool-economics
   regression). The old `body overruns extent` rejection is retired
   on the Range face.
+- Forced-encoding guard (`undecodable_encoding`, upstream aria2
+  #1389 / PR#2268): a data-plane response (both transports) whose
+  `Content-Encoding` header is still present was not decoded —
+  tower-http strips the header only after decoding, and it decodes
+  only a first value byte-exactly `gzip`. Any other head (deflate, br,
+  zstd, stacked codings, case/whitespace variants of gzip) fails the
+  fetch naming the encoding instead of writing the compressed bytes as
+  the file. `identity` is a legitimate "no transformation" marker
+  (RFC 9110 §8.4.1) and passes; the probe's row-7 degradation already
+  routes a non-identity encoding to a single connection at planning
+  time, this guard is the download-time backstop for a server that
+  changes its answer after the probe. Known blind spot (documented on
+  the helper): a two-line header whose first value is byte-exactly
+  `gzip` decodes once and removes the whole multi-valued header — a
+  remaining stacked layer is undetectable at the head.
 - Unknown-length stream cap (`MAX_UNBOUNDED_STREAM_BYTES`, 1 TiB):
   identity streams have no amplification and real large files
   declare Content-Length or support Range; encoded amplification
@@ -1780,7 +1880,20 @@ The HTTP `SegmentTransport` implementations
   bound discipline (`body_stream_step` / `stream_cap`) the Range
   face has; its error shape keeps the `body overruns extent`
   Transport payload (no Range echo anchor exists, so any overrun
-  contradicts the probe declaration and is not tolerated).
+  contradicts the probe declaration and is not tolerated). The
+  response-head classification is the range transport's: 429/503
+  carrying `Retry-After` → the wait rides the error, everything else
+  keeps `client::status_error` (the wording is phase-neutral — a
+  download answer is not a probe answer). The consumer routes the
+  transient statuses (408/429/5xx, and the `RetryAfter` pair)
+  through the stream-restart path instead of failing on the first
+  response: the wait is the clamped `Retry-After` or the restart
+  backoff, counted in the existing restart budget, and a restart
+  begins at zero as always; every other 4xx (401/403/404/410, ...)
+  stays an immediate failure, and a proxied 502/504 keeps the
+  proxy's-own-silence wait. The degraded path therefore answers for
+  its source the way the ranged grid path does (upstream aria2
+  #2295/#1421/#1839/#1798/#1229/#1718, PR#2004).
 - The bound cuts both ways: a response that ends before the length
   the probe declared is a cut (`HttpError::Cut`, "response ended after
   N bytes, short of the M it stands for"), not a finished body. A

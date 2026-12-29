@@ -827,19 +827,21 @@ async fn spawn_drifting_origin(body: Arc<Vec<u8>>, data_status: u16) -> FlakyOri
 
 /// Positive case (the reference's "Expected partial, but received OK"
 /// -> STATUS_CANNOT_RESUME semantics): after the probe confirms range
-/// support (206), a 200 to a download-phase Range request fails the
-/// task **explicitly** with `taiji.http.range_ignored`, and there are
-/// **zero new data requests after the terminal state** (a fatal ends
-/// it immediately — no extent retry cap is burned; the first AIMD
-/// wave's connection count is not pinned, see the assertion note).
-/// Contrast with a probe-phase 200 (the origin honestly lacks Range ->
-/// single-connection degraded completion, as in the no-range
+/// support (206), a 200 to every download-phase Range request of a
+/// single-source task ends the task **explicitly** with
+/// `taiji.http.range_ignored` once the failure budget is exhausted
+/// (source-level retries first, then the canonical code and message),
+/// and there are **zero new data requests after the terminal state**
+/// (the fatal at budget exhaustion tears down immediately; the first
+/// AIMD wave's connection count is not pinned, see the assertion
+/// note). Contrast with a probe-phase 200 (the origin honestly lacks
+/// Range -> single-connection degraded completion, as in the no-range
 /// degradation tests such as
 /// `http_checksum_degraded_tee_verifies_without_reread`): probe phase
 /// = capability degradation; download phase = capability drift that
-/// fails explicitly (never a silent restart from zero, never a reward
-/// for lying — the design decision is documented in the
-/// `HttpRangeTransport::fetch` note).
+/// fails explicitly after the budget (never a silent restart from
+/// zero, never a reward for lying — the design decision is documented
+/// in the `HttpRangeTransport::fetch` note).
 #[tokio::test]
 async fn http_probe_confirmed_then_200_fails_explicitly() {
     let (handle, join) = SessionActor::spawn();
@@ -985,6 +987,1040 @@ async fn http_plain_404_keeps_retryable_unexpected_response_path() {
             "if an Error terminal is reached, 404's error family must be unexpected_response: {msg:?}"
         );
     }
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// First-drift origin: the probe (`bytes=0-0`) always gets a normal 206
+/// (the range-capable verdict holds). Data-plane Range requests are
+/// answered by `mode`: [`DriftMode::Once`] answers only the **first**
+/// data request with the anomaly and every later one correctly;
+/// [`DriftMode::Always`] answers every data request with the anomaly;
+/// [`DriftMode::EchoOffThen404`] answers the first with the echo
+/// anomaly and every later one `404` (the mixed-cause shape: the
+/// recorded contradiction is not the removal cause). The anomaly is a
+/// `206` whose Content-Range echo start is off by one (the `bad_range`
+/// shape) or a plain `200` with the full body (the `range_ignored`
+/// shape). Data-plane requests are counted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriftMode {
+    /// Anomaly on the first data request only.
+    Once,
+    /// Anomaly on every data request.
+    Always,
+    /// Echo anomaly on the first data request, `404` afterwards.
+    EchoOffThen404,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DriftAnomaly {
+    /// `206` with an echo start one past the requested start.
+    EchoOff,
+    /// `200` with the full body (Range ignored).
+    PlainOk,
+}
+
+struct DriftOrigin {
+    addr: std::net::SocketAddr,
+    data_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl DriftOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn data_request_count(&self) -> usize {
+        self.data_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_drift_origin(
+    body: Arc<Vec<u8>>,
+    mode: DriftMode,
+    anomaly: DriftAnomaly,
+) -> DriftOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let data_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let data_requests_t = Arc::clone(&data_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, data_requests) = (Arc::clone(&body), Arc::clone(&data_requests_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    let Some((s, e)) = range else { return };
+                    if s == 0 && e == 0 {
+                        // Probe: a normal 206 (the range-capable verdict).
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes 0-0/{total}\r\n\
+                             Accept-Ranges: bytes\r\nContent-Length: 1\r\n\r\n"
+                        );
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body[..1]).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    let count = {
+                        let mut q = data_requests.lock().unwrap_or_else(|p| p.into_inner());
+                        q.push(std::time::Instant::now());
+                        q.len()
+                    };
+                    let drift = match mode {
+                        DriftMode::Once => count == 1,
+                        DriftMode::Always => true,
+                        DriftMode::EchoOffThen404 => count == 1,
+                    };
+                    if drift {
+                        match anomaly {
+                            DriftAnomaly::EchoOff => {
+                                // 206 whose echo start is one past the
+                                // requested start (the validate_range_echo
+                                // contradiction — no byte is read).
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\n\
+                                     Content-Range: bytes {}-{}/{total}\r\n\
+                                     Content-Length: {}\r\n\r\n",
+                                    s + 1,
+                                    e + 1,
+                                    e - s + 1
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let slice = &body[(s + 1) as usize..=(e + 1) as usize];
+                                sock.write_all(slice).await.ok();
+                            }
+                            DriftAnomaly::PlainOk => {
+                                let resp =
+                                    format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body).await.ok();
+                            }
+                        }
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    // The mixed-cause mode: every data request after the
+                    // first is a deterministic 404 (the strike that
+                    // actually removes the source).
+                    if matches!(mode, DriftMode::EchoOffThen404) {
+                        sock.write_all(
+                            b"HTTP/1.1 404 Not Found
+                               Content-Length: 0
+Connection: close
+
+",
+                        )
+                        .await
+                        .ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    // Correct answer.
+                    let end = (e as usize).min(total as usize - 1);
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {s}-{end}/{total}\r\n\
+                         Accept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                        end as u64 - s + 1
+                    );
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body[s as usize..=end]).await.ok();
+                }
+            });
+        }
+    });
+    DriftOrigin {
+        addr,
+        data_requests,
+    }
+}
+
+/// A download-phase 206 whose echo start contradicts the request is a
+/// **source-level** failure, not a task-level one: the first data
+/// request is answered with a one-off echo mismatch and every later one
+/// correctly — the extent is abandoned and re-leased, the task
+/// **completes**, and the bytes on disk match the origin (the drifted
+/// response's bytes never reach disk; upstream aria2 #1344/#1954,
+/// PR#2222: one misbehaving answer must not kill the task).
+#[tokio::test]
+async fn http_bad_echo_once_then_correct_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-echo-once");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Once,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.completed_length,
+        body.len() as u64,
+        "the task completes despite the one-off echo mismatch"
+    );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body, "the drifted response's bytes never reach disk");
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A source that answers every data request with a contradicting echo
+/// is removed by the failure ledger while a healthy mirror finishes the
+/// task: the two-source task **completes through B** and the bytes
+/// match (aria2 fails the connection/URI and moves on — same shape).
+#[tokio::test]
+async fn http_bad_echo_mirror_removed_good_mirror_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-echo-mirror");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let a = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Always,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
+    // B answers correctly but slowly (32KiB chunks, 30ms spacing): the
+    // task stays alive long enough for A's failures to reach the
+    // ledger's removal threshold, so the takeover — not a race win —
+    // is what the assertion observes.
+    let b = spawn_mock_origin_full(Arc::new(body.clone()), true, true, false, None, true).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![a.url("f.bin"), b.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.completed_length,
+        body.len() as u64,
+        "the task completes through the healthy mirror"
+    );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    // Mirror A burned its failure budget (the ledger's removal
+    // threshold) while B was still working.
+    assert!(
+        a.data_request_count() >= 5,
+        "mirror A kept being asked until the ledger removed it: {}",
+        a.data_request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A single source that always answers with a contradicting echo ends
+/// the task when the failure budget is exhausted — with the canonical
+/// `taiji.http.bad_range` code and today's diagnostic message (the
+/// terminal face is preserved; only the retry stance changed).
+#[tokio::test]
+async fn http_always_bad_echo_single_source_fails_bad_range_after_budget() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-echo-single");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Always,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("taiji.http.bad_range"),
+        "budget exhaustion must still carry the bad_range code: {msg:?}"
+    );
+    // Source-level stance evidence: the extent is retried under the
+    // failure budget before the task ends (on the first-occurrence
+    // fatal the count would stay at the first wave's one round).
+    assert!(
+        origin.data_request_count() >= 10,
+        "a single always-bad source is retried under the failure budget before exhaustion: {}",
+        origin.data_request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The source-level stance holds for the `range_ignored` family too: a
+/// one-off download-phase 200 (after the probe confirmed ranges) does
+/// not kill the task — the extent is retried and the task completes
+/// with matching bytes.
+#[tokio::test]
+async fn http_range_ignored_once_then_correct_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-200-once");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Once,
+        DriftAnomaly::PlainOk,
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.completed_length,
+        body.len() as u64,
+        "the task completes despite the one-off download-phase 200"
+    );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body, "the 200's bytes never reach disk");
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mirror that answers every download-phase Range request with 200 is
+/// demoted and removed by the ledger; a healthy mirror completes the
+/// task (no silent restart from zero, no reward for lying — the lying
+/// source is simply removed).
+#[tokio::test]
+async fn http_range_ignored_mirror_removed_good_mirror_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-200-mirror");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let a = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Always,
+        DriftAnomaly::PlainOk,
+    )
+    .await;
+    // B answers correctly but slowly (32KiB chunks, 30ms spacing): the
+    // task stays alive long enough for A's failures to reach the
+    // ledger's removal threshold, so the takeover — not a race win —
+    // is what the assertion observes.
+    let b = spawn_mock_origin_full(Arc::new(body.clone()), true, true, false, None, true).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![a.url("f.bin"), b.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(
+        entry.completed_length,
+        body.len() as u64,
+        "the task completes through the healthy mirror"
+    );
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    // Mirror A burned its failure budget (the ledger's removal
+    // threshold) while B was still working.
+    assert!(
+        a.data_request_count() >= 5,
+        "the lying mirror kept being asked until the ledger removed it: {}",
+        a.data_request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A single always-200 source ends the task when the failure budget is
+/// exhausted — with the canonical `taiji.http.range_ignored` code and
+/// today's diagnostic message.
+#[tokio::test]
+async fn http_always_range_ignored_single_source_fails_after_budget() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-200-single");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::Always,
+        DriftAnomaly::PlainOk,
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("taiji.http.range_ignored"),
+        "budget exhaustion must still carry the range_ignored code: {msg:?}"
+    );
+    assert!(
+        origin.data_request_count() >= 10,
+        "a single always-200 source is retried under the failure budget before exhaustion: {}",
+        origin.data_request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Degraded-path origin: the probe (`Range: bytes=0-0`) is answered
+/// `200 OK` with **no Content-Length** (the unknown-length verdict →
+/// the degraded single-connection EOF-delimited path). Plain GETs are
+/// answered by a small script: a queue of (status, retry_after) pairs
+/// consumed in order, then a final `200` + full body + connection
+/// close. Every request head's arrival is timestamped.
+/// A FIFO of (status, Retry-After) answer steps (the data-GET script of
+/// the degraded-path origin and the probe script of the probe-script
+/// origin).
+type StatusScript = Arc<std::sync::Mutex<Vec<(u16, Option<String>)>>>;
+
+struct DegradedOrigin {
+    addr: std::net::SocketAddr,
+    requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl DegradedOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn request_times(&self) -> Vec<std::time::Instant> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_degraded_origin(body: Arc<Vec<u8>>, script: StatusScript) -> DegradedOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_t = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, requests, script) = (
+                Arc::clone(&body),
+                Arc::clone(&requests_t),
+                Arc::clone(&script),
+            );
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let lower = head.to_ascii_lowercase();
+                    if lower.contains("range: bytes=0-0") {
+                        // Probe: 200 with no Content-Length (chunked /
+                        // EOF-delimited verdict → the degraded path); the
+                        // probe face reads the head and drops the stream.
+                        let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body).await.ok();
+                        let _ = sock.shutdown().await;
+                    } else {
+                        requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        // Data GET: consume the script (FIFO); past its
+                        // end, the full body with a connection close.
+                        let step = {
+                            let mut q = script.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                            }
+                            None => {
+                                let mut resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n",
+                                    body.len()
+                                );
+                                resp.push_str("Connection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body).await.ok();
+                                let _ = sock.shutdown().await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    DegradedOrigin { addr, requests }
+}
+
+fn degraded_script(steps: Vec<(u16, Option<&str>)>) -> StatusScript {
+    Arc::new(std::sync::Mutex::new(
+        steps
+            .into_iter()
+            .map(|(s, ra)| (s, ra.map(str::to_string)))
+            .collect(),
+    ))
+}
+
+/// A degraded-path origin that answers every data GET with `503` (the
+/// persistent-throttle shape; the probe verdict is the same
+/// unknown-length 200 as [`spawn_degraded_origin`]).
+async fn spawn_degraded_origin_persistent_503(body: Arc<Vec<u8>>) -> DegradedOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests_t = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, requests) = (Arc::clone(&body), Arc::clone(&requests_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    if head.to_ascii_lowercase().contains("range: bytes=0-0") {
+                        let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    requests
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(std::time::Instant::now());
+                    let resp = "HTTP/1.1 503 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    DegradedOrigin { addr, requests }
+}
+
+/// The degraded single-connection path tolerates a transient status the
+/// ranged grid path already retries: the probe is answered 200 without a
+/// length (unknown → the degraded EOF-delimited stream), the first data
+/// GET gets `503`, later answers are correct — the stream is restarted
+/// instead of failing the task (upstream aria2 #2295/#1421/#1839/#1798/
+/// #1229/#1718, PR#2004). Fails on the first-occurrence fatal: the task
+/// dies with `taiji.http.unexpected_response` on the first 503.
+#[tokio::test]
+async fn http_degraded_503_once_then_correct_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-503");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin =
+        spawn_degraded_origin(Arc::new(body.clone()), degraded_script(vec![(503, None)])).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(
+        origin.request_count(),
+        2,
+        "one 503, then the restarted stream's 200"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `429` carrying `Retry-After` is honored on the degraded path too:
+/// the restart waits the clamped server value (here 1s) before the next
+/// stream, then the task completes.
+#[tokio::test]
+async fn http_degraded_429_waits_retry_after_then_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-429");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(429, Some("1"))]),
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    let times = origin.request_times();
+    assert_eq!(times.len(), 2, "one 429, then the restarted stream");
+    let gap = times[1].duration_since(times[0]);
+    assert!(
+        gap >= Duration::from_millis(900),
+        "the restart waited the clamped Retry-After (>= 900ms), got {gap:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `403` is an answered, deterministic refusal: the degraded path
+/// fails immediately (no stream restarts, no budget burn).
+#[tokio::test]
+async fn http_degraded_403_fails_immediately() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-403");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin =
+        spawn_degraded_origin(Arc::new(body.clone()), degraded_script(vec![(403, None)])).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("unexpected_response") || msg.contains("403"),
+        "a 403 fails with its status family: {msg:?}"
+    );
+    assert_eq!(
+        origin.request_count(),
+        1,
+        "a 403 is not retried on the degraded path"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A source that answers `503` to every stream attempt fails the task
+/// when the restart budget runs out — with the status family error (the
+/// phase-correct message names a response, not a probe).
+#[tokio::test]
+async fn http_degraded_persistent_503_fails_after_budget() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-503-persist");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin_persistent_503(Arc::new(body.clone())).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("unexpected_response") && msg.contains("503"),
+        "the budget exhaustion carries the status family and the phase-correct message: {msg:?}"
+    );
+    assert!(
+        !msg.contains("probe"),
+        "the download-phase message must not call the response a probe: {msg:?}"
+    );
+    assert!(
+        origin.request_count() >= 2,
+        "the 503 streams are restarted under the budget before exhaustion: {}",
+        origin.request_count()
+    );
 
     handle.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
@@ -9208,6 +10244,808 @@ async fn http_c1_byte_under_utf8_face_sanitizes_to_underscore() {
     );
 
     handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Probe-script origin: probe requests (`bytes=0-0`) consume a FIFO of
+/// raw status answers (each optionally carrying `Retry-After`); past
+/// the script's end the probe gets a correct segmentable 206 and data
+/// requests get correct 206 slices. Probe and data requests are both
+/// counted.
+struct ProbeScriptOrigin {
+    addr: std::net::SocketAddr,
+    probe_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl ProbeScriptOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn probe_count(&self) -> usize {
+        self.probe_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_probe_script_origin(
+    body: Arc<Vec<u8>>,
+    probes: Vec<(u16, Option<&str>)>,
+) -> ProbeScriptOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let probe_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probes: StatusScript = Arc::new(std::sync::Mutex::new(
+        probes
+            .into_iter()
+            .map(|(s, ra)| (s, ra.map(str::to_string)))
+            .collect(),
+    ));
+    let probe_requests_t = Arc::clone(&probe_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, probe_requests, probes) = (
+                Arc::clone(&body),
+                Arc::clone(&probe_requests_t),
+                Arc::clone(&probes),
+            );
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    // The probe face is a ranged request (bytes=0-0) or
+                    // a plain GET (the no-range fallback face): both
+                    // consume the script. A data-plane ranged request
+                    // gets a correct 206 slice.
+                    let Some((s, e)) = range else {
+                        probe_requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        let step = {
+                            let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                            None => {
+                                let mut resp =
+                                    format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n");
+                                resp.push_str("Connection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                        }
+                    };
+                    if s == 0 && e == 0 {
+                        probe_requests
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        // Probe: consume the script (FIFO); past its end,
+                        // a correct segmentable 206.
+                        let step = {
+                            let mut q = probes.lock().unwrap_or_else(|p| p.into_inner());
+                            if q.is_empty() {
+                                None
+                            } else {
+                                Some(q.remove(0))
+                            }
+                        };
+                        match step {
+                            Some((status, retry_after)) => {
+                                let mut resp = format!("HTTP/1.1 {status} X\r\n");
+                                if let Some(ra) = retry_after {
+                                    resp.push_str(&format!("Retry-After: {ra}\r\n"));
+                                }
+                                resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                            None => {
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\n\
+                                     Content-Range: bytes 0-0/{total}\r\n\
+                                     Accept-Ranges: bytes\r\nContent-Length: 1\r\n\r\n"
+                                );
+                                sock.write_all(resp.as_bytes()).await.ok();
+                                sock.write_all(&body[..1]).await.ok();
+                                let _ = sock.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                    // Data plane: a correct 206 slice.
+                    let end = (e as usize).min(total as usize - 1);
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {s}-{end}/{total}\r\n\
+                         Accept-Ranges: bytes\r\nContent-Length: {}\r\n\r\n",
+                        end as u64 - s + 1
+                    );
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body[s as usize..=end]).await.ok();
+                }
+            });
+        }
+    });
+    ProbeScriptOrigin {
+        addr,
+        probe_requests,
+    }
+}
+
+/// A probe answered `429` (with `Retry-After: 1`) once and correctly
+/// afterwards does not drop the source: the task completes (upstream
+/// aria2 #2295/#1421 — a CDN that throttles the first request of a
+/// batch must not fail every task of the batch on the spot). On the
+/// first-occurrence drop the task would end in `no_source`.
+#[tokio::test]
+async fn http_probe_429_once_then_good_completes() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-429");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_probe_script_origin(Arc::new(body.clone()), vec![(429, Some("1"))]).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(origin.probe_count(), 2, "one 429 probe, one good probe");
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A probe answered `404` still fails the single-source task with
+/// `no_source`: outside the throttle family (no ladder), but after the
+/// one no-range fallback (#2051) — two probe-phase requests total, and
+/// the source is dropped when the fallback 404s too.
+#[tokio::test]
+async fn http_probe_404_drops_source_immediately() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-404");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    // Two 404 steps: the ranged probe, then the one no-range fallback —
+    // both deterministic answers drop the source.
+    let origin =
+        spawn_probe_script_origin(Arc::new(body.clone()), vec![(404, None), (404, None)]).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("no_source"),
+        "a 404 probe drops the source and the task fails with no_source: {msg:?}"
+    );
+    assert_eq!(
+        origin.probe_count(),
+        2,
+        "no throttle ladder, but the one no-range fallback fires before the drop"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Encoded-origin: the probe (`bytes=0-0`) gets a correct 206; every
+/// data-plane Range request gets a correct 206 slice **with an extra
+/// raw header line** (`header`/`value`), the forced-encoding carrier.
+async fn spawn_force_encoded_origin(
+    body: Arc<Vec<u8>>,
+    header: Option<(&'static str, &'static str)>,
+) -> DriftOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let data_requests: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let data_requests_t = Arc::clone(&data_requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, data_requests) = (Arc::clone(&body), Arc::clone(&data_requests_t));
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                loop {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let range = head
+                        .to_ascii_lowercase()
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|v| {
+                            let (s, e) = v.trim().split_once('-')?;
+                            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+                        });
+                    let Some((s, e)) = range else { return };
+                    if s == 0 && e == 0 {
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\n\
+                             Content-Range: bytes 0-0/{total}\r\n\
+                             Accept-Ranges: bytes\r\nContent-Length: 1\r\n\r\n"
+                        );
+                        sock.write_all(resp.as_bytes()).await.ok();
+                        sock.write_all(&body[..1]).await.ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    data_requests
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(std::time::Instant::now());
+                    let end = (e as usize).min(total as usize - 1);
+                    let mut resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Content-Range: bytes {s}-{end}/{total}\r\n\
+                         Accept-Ranges: bytes\r\nContent-Length: {}\r\n",
+                        end as u64 - s + 1
+                    );
+                    if let Some((name, value)) = header {
+                        resp.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body[s as usize..=end]).await.ok();
+                }
+            });
+        }
+    });
+    DriftOrigin {
+        addr,
+        data_requests,
+    }
+}
+
+/// A forced, undecodable `Content-Encoding` is never written as the
+/// file (upstream aria2 #1389, PR#2268): the probe confirms the source,
+/// every data response carries `Content-Encoding: deflate` (not the
+/// byte-exact `gzip` the transport decodes) — the task **fails** and
+/// the final name never appears. On the unguarded face the compressed
+/// bytes were written and the task completed with a corrupt file.
+#[tokio::test]
+async fn http_forced_deflate_fails_without_a_completed_file() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-forced-deflate");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_force_encoded_origin(
+        Arc::new(body.clone()),
+        Some(("Content-Encoding", "deflate")),
+    )
+    .await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        msg.contains("forced content-encoding"),
+        "the failure names the encoding: {msg:?}"
+    );
+    assert!(
+        !dir.join("f.bin").exists(),
+        "a failed task's final name must not appear (no encoded file on disk)"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Range-allergic origin: any request carrying a `Range` header is
+/// answered `416` (no `Content-Range` — the out-of-table shape); a
+/// plain GET is answered `200` with Content-Length and the full body.
+struct RangeAllergicOrigin {
+    addr: std::net::SocketAddr,
+    ranged_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    plain_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+}
+
+impl RangeAllergicOrigin {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}/{}", self.addr, path)
+    }
+
+    fn ranged_count(&self) -> usize {
+        self.ranged_hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    fn plain_count(&self) -> usize {
+        self.plain_hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+}
+
+async fn spawn_range_allergic_origin(body: Arc<Vec<u8>>) -> RangeAllergicOrigin {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let ranged_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let plain_hits: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (ranged_t, plain_t) = (Arc::clone(&ranged_hits), Arc::clone(&plain_hits));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (body, ranged_hits, plain_hits) = (
+                Arc::clone(&body),
+                Arc::clone(&ranged_t),
+                Arc::clone(&plain_t),
+            );
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                // One request per connection: the answer closes it.
+                {
+                    let head = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buf.drain(..pos + 4).collect();
+                            break String::from_utf8_lossy(&head).into_owned();
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let total = body.len() as u64;
+                    let ranged = head.to_ascii_lowercase().contains("range: bytes=");
+                    if ranged {
+                        ranged_hits
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push(std::time::Instant::now());
+                        sock.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .ok();
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    plain_hits
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(std::time::Instant::now());
+                    let mut resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n");
+                    resp.push_str("Connection: close\r\n\r\n");
+                    sock.write_all(resp.as_bytes()).await.ok();
+                    sock.write_all(&body).await.ok();
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+    RangeAllergicOrigin {
+        addr,
+        ranged_hits,
+        plain_hits,
+    }
+}
+
+/// A server that rejects any Range header does not lose the source
+/// (upstream aria2 #2051): the ranged probe's 416 is retried ONCE
+/// without the Range header, the plain GET's 200 + Content-Length
+/// gives the no-range verdicts, and the task completes
+/// single-connection with matching bytes. On the pre-fallback face the
+/// 416 dropped the source and the single-source task failed with
+/// `no_source`.
+#[tokio::test]
+async fn http_range_allergic_probe_falls_back_to_plain_get() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-fallback");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_range_allergic_origin(Arc::new(body.clone())).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Complete)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    assert_eq!(entry.completed_length, body.len() as u64);
+    let got = std::fs::read(&entry.files[0].path).unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(got, body);
+    assert_eq!(
+        origin.ranged_count(),
+        1,
+        "the ranged probe is asked once (the 416 triggers the fallback); plain asks: {}",
+        origin.plain_count()
+    );
+    // Two plain GETs: the probe's no-range fallback plus the degraded
+    // single-connection download itself (the no-range verdict downloads
+    // plain).
+    assert_eq!(
+        origin.plain_count(),
+        2,
+        "fallback probe + degraded download"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The recorded contradiction must not decide the terminal when the
+/// removals trace to another cause: mirror A books ONE drifted echo
+/// (the contradiction record) and then 404s for every data request,
+/// mirror B 404s throughout — both sources are removed by the ledger
+/// for the **404 strikes**, and the task's terminal is the stable
+/// no-source close-out, never the mislabeled `taiji.http.bad_range`
+/// (a strike of another kind voids the record; the record is consumed
+/// only at the terminal, so the verdict does not depend on tick
+/// timing).
+#[tokio::test]
+async fn http_stale_contradiction_does_not_decide_the_terminal() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-b2-stale-record");
+    let body: Vec<u8> = (0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let a = spawn_drift_origin(
+        Arc::new(body.clone()),
+        DriftMode::EchoOffThen404,
+        DriftAnomaly::EchoOff,
+    )
+    .await;
+    let b = spawn_drifting_origin(Arc::new(body.clone()), 404).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![a.url("f.bin"), b.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    let mut stopped: Vec<TorrentStatusView> = Vec::new();
+    wait_until(async || {
+        stopped = status_list(
+            &call(
+                &handle,
+                SessionCommand::TellStopped {
+                    offset: 0,
+                    num: u32::MAX,
+                    keys: vec![],
+                },
+            )
+            .await,
+        );
+        stopped
+            .iter()
+            .any(|v| v.gid == gid && v.status == StatusKind::Error)
+    })
+    .await;
+
+    let entry = stopped
+        .iter()
+        .find(|v| v.gid == gid)
+        .unwrap_or_else(|| panic!("entry"));
+    let code = entry
+        .error_engine
+        .as_ref()
+        .map(|e| e.code.as_str())
+        .unwrap_or("");
+    assert_eq!(
+        code, "taiji.http.no_source",
+        "the removals trace to the 404 strikes: the terminal is the stable no_source"
+    );
+    let msg = entry.error_message.as_deref().unwrap_or_default();
+    assert!(
+        !msg.contains("bad_range"),
+        "the stale contradiction must not decide the terminal: {msg:?}"
+    );
+    // Both sources burned their budgets through the 404s (the drift
+    // strike and the ledger's removal threshold).
+    assert!(
+        a.data_request_count() >= 5 && b.data_request_count() >= 5,
+        "both mirrors were removed for the 404 strikes (a: {}, b: {})",
+        a.data_request_count(),
+        b.data_request_count()
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pause lands promptly while the probe sits in a throttle-ladder wait:
+/// a source answering `429` + `Retry-After: 1` keeps the probe ladder
+/// waiting ~1s per round (8+ scripted answers), and the task's cancel
+/// arm (the same select that carries the probe future) ends the wait at
+/// once — the Paused state arrives without finishing the ladder round.
+/// Pre-repair evidence: the wait face had no pin at all.
+#[tokio::test]
+async fn http_pause_is_prompt_during_a_probe_throttle_wait() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-probe-pause");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    // Enough 429 rounds that finishing the ladder would take far longer
+    // than the pause window the assertion allows.
+    let script: Vec<(u16, Option<&str>)> = (0..8).map(|_| (429u16, Some("1"))).collect();
+    let origin = spawn_probe_script_origin(Arc::new(body.clone()), script).await;
+
+    let gid = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+
+    // The ladder is inside its first throttled wait (two probes asked).
+    wait_until(async || origin.probe_count() >= 2).await;
+    let paused_at = std::time::Instant::now();
+    assert_eq!(
+        call(
+            &handle,
+            SessionCommand::Pause {
+                gid: gid.to_string()
+            }
+        )
+        .await,
+        Ok(CommandReply::Gid(gid))
+    );
+    // A paused task is listed by tellWaiting, not tellStopped
+    // (`where_is` sweeps every list).
+    wait_until(async || where_is(&handle, &gid).await == Some(StatusKind::Paused)).await;
+    let pause_landed = paused_at.elapsed();
+    assert!(
+        pause_landed <= Duration::from_secs(3),
+        "the pause must land promptly inside the throttled wait (one round waits 1s), \
+         got {pause_landed:?}"
+    );
+
+    handle.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Shutdown is prompt while the degraded single-connection path sits in
+/// a clamped `Retry-After` restart wait: the restart wait goes through
+/// the task's token (the same face as every other wait), so a `429`
+/// with `Retry-After: 10` does not hold the session for its full 10s —
+/// the driver's cancel arm breaks the wait and the close-out lands.
+/// Pre-repair evidence: the wait face had no pin at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_shutdown_is_prompt_during_a_degraded_retry_after_wait() {
+    let (handle, join) = SessionActor::spawn();
+    let dir = temp_dir("http-degraded-shutdown");
+    let body: Vec<u8> = (0..300 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let origin = spawn_degraded_origin(
+        Arc::new(body.clone()),
+        degraded_script(vec![(429, Some("10"))]),
+    )
+    .await;
+
+    let gid_of_task = gid_of(
+        &call(
+            &handle,
+            SessionCommand::AddUri {
+                uris: vec![origin.url("f.bin")],
+                options: BTreeMap::from([("dir".to_string(), dir.display().to_string())]),
+                position: None,
+            },
+        )
+        .await,
+    );
+    let _ = gid_of_task;
+
+    // The 429 was answered and the restart is inside its 10s wait.
+    wait_until(async || origin.request_count() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    handle.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= Duration::from_secs(8),
+        "shutdown must not wait out the clamped Retry-After (10s), took {elapsed:?}"
+    );
     let _ = tokio::time::timeout(Duration::from_secs(2), join).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -63,6 +63,8 @@
 #   (bt-default-legacy-dial)——元数据阶段 peer 连接接入会话加密策略后,
 #   把既有默认明文拨号形态登记成文;元数据阶段的 require 入站拒绝时机
 #   与引擎入站面及上游一致(识别即断、零字节应答),无需偏差条目。
+#   2026-12-28 扩 1 条 taiji-extension(proxy-env-resolution,环境代理显式解析:
+#   大小写双拼写优先序 + all-proxy=direct 保留值,与 aria2 的两处已声明差异)。
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -613,6 +615,14 @@
     扩展选项 --http-offline-wait(秒,默认 600,0=永不放弃——域名从未解析成功过的任务也一样;2026-12-06 起):HTTP 请求完全无人应答(连接被拒/未建立/超时/域名暂时不解析)不计入任何失败预算——任务保持 active、退避等待并从断点续传,只有连续无人应答超过该时长才以明确原因失败。aria2 无此选项:断网时的连接失败同样计入 --max-tries(默认 5),耗尽即判任务失败(taiji 修复前网格路径约一秒内、小文件路径约十四秒内失败),断点遗留,只能手动重试。带应答的失败仍按原预算计:状态码、TLS 握手中对端说了什么、代理拒绝隧道(407)。响应头到达后正文失败(HttpError::Cut)也算有应答,只是多源动态调度下不立即记账:断网瞬间在途连接同时被掐,协调器按 2s 窗口暂记(CUT_WINDOW),源持续被掐才每窗口记一次失败,成功、有应答的失败或无人应答都会清掉暂记;静态 worker、小文件 range 与单连接的重启预算没有账本,照旧按各自上限计每一次。任务整整一个该时长没有收到文件的一个字节时,下一次被掐同样以明确原因失败——只被掐、或被掐与无人应答交替的源既不会静默到耐心耗尽,也永远交不出字节,原先没有任何上界。经代理的明文 HTTP 收到 502/504 可能是代理自己到不了源,按无人应答等待(503 仍算源的回答)。
   refs: >-
     taiji-http/src/network.rs:1-27(module doc "Requests that get no answer");docs/design/http.md "Requests that get no answer" 与 network.rs 节;docs/design/core.md "Requests that get no answer"(探测/网格/小文件/单连接四条路径,断网中暂停);taiji-core/src/session/actor/mod.rs:888(HTTP_TASK_OPTION_TABLE 行);taiji/src/http.rs:166-171("aria2 has no such option");会话级测试 taiji-core/src/session/actor/tests/http_network.rs(http_task_waits_out_an_outage_and_resumes 等 27 项)与 taiji-http/tests/network_mock.rs(TLS 对端告警、代理隧道、经代理的网关状态 3 项)
+
+- id: proxy-env-resolution
+  kind: taiji-extension
+  where: "taiji/crates/taiji-http/src/proxy_env.rs:1-120"
+  what: >-
+    环境代理显式解析(2026-12-28 起;上游 aria2 #1719/#1830/#153):选项面未设置的代理槽位从环境解析——HTTPS 专用槽取 HTTPS_PROXY/https_proxy、明文 HTTP 专用槽取 HTTP_PROXY/http_proxy(环境独有槽:选项面无 http 专用槽,--http-proxy 声明不接受;明文目标按 aria2 的按 scheme 偏好先取 scheme 专名再落 all_proxy)、全局槽取 ALL_PROXY/all_proxy、排除列表取 NO_PROXY/no_proxy,每个值过选项面的 scheme 门(http/https 之外——socks 或畸形值——以命名变量的警告忽略,警告只含 scheme/形态绝不含值——环境值的 userinfo 携带凭据;绝不静默拨号),任何槽位未生效时隐式环境匹配器显式关闭(ClientBuilder::no_proxy;槽位未设=直连,绝不隐式查环境)。折叠点=客户端装配单点(taiji-http build_with_dns:任务、BT webseed、media 每一个 taiji-http ClientConfig 同一显式校验面;getOption 回显 all-proxy=direct 供控制器区分显式直连与未设)。与 aria2 的两处已声明差异:(1) 每个变量同时接受大写与小写拼写、大写优先(hyper-util 匹配器同序,修复前 reqwest 隐式继承即此行为,不静默缩水)——aria2 只读小写名;(2) 保留槽位值 all-proxy=direct=本次运行直连并禁用环境面(CLI --no-proxy 整值旁路发送它;aria2 无此值,其 --no-proxy 是本侧不解析的每主机列表)。剩余隐式面:BT tracker announce 客户端(taiji-bt/src/tracker/http.rs)自建裸 reqwest::Client、分层上不能用 taiji-http,announce 保持 reqwest 的隐式环境匹配器(同一环境下 announce 走代理、taiji-http 面显式解析——声明差异)。taiji 编译的 reqwest 不含 macOS/Windows 系统配置代理特性(default-features=false),无系统代理源需要保留——唯一继承源是环境变量。解析查找为注入式(ProxyEnv trait;std::env::var 在 edition 2024 为 unsafe 且跨并行测试有竞态,生产适配器 RealProxyEnv 之外全部纯表测试)。
+  refs: >-
+    taiji-http/src/proxy_env.rs(module doc;resolve/resolve_effective/apply_env_proxies/validate_proxy_url——拒绝理由只含 scheme/形态)与 taiji-http/src/client.rs(build_with_dns 折叠点、http 专用槽注册序 https>http>all、NoProxy::from_string);docs/design/http.md "Proxy surface" 节;docs/rpc-api-diff.md §"Proxy surface"(环境代理解析段)与中文 twin;hyper-util-0.1.21/src/client/proxy/matcher.rs:231-234(get_first_env 大写优先,含 HTTP_PROXY/http_proxy)与 :335-360(socks scheme 接受——reqwest socks feature 关闭时被当 HTTP CONNECT 目标拨出的误拨路径);aria2-1.37.0/src/option_processing.cc:263-267(http_proxy/https_proxy/ftp_proxy/all_proxy/no_proxy 仅在选项未设时读取,裸 getenv 小写);reqwest-0.13.5/src/async_impl/client.rs:310,417-419(auto_sys_proxy 默认开、注册任一代理即关);纯表测试 taiji-http/src/proxy_env.rs(both spellings 含 http_proxy/socks 忽略/no_proxy 原样/仅填未设槽/拒绝理由不含值)与会话级 taiji-core/src/session/actor/tests/http.rs(a_direct_proxy_value_marks_the_run_direct)与回显 taiji-core/src/session/actor/tests/options.rs(direct_bypass_echoes_all_proxy_direct)
 
 # ------------------------------------------------------------------------------
 # kind: fold(2 条)—— 多相位折叠共用一个状态词(行态域零新增,投影面声明)

@@ -614,8 +614,18 @@ pub(super) struct HttpTaskOpts {
     /// (reqwest evaluates multiple proxies first-match-wins by
     /// registration order; the `Proxy::https` matcher only intercepts
     /// https targets). `None` = unset (https targets fall to the
-    /// global slot, semantics unchanged).
+    /// global slot, then the environment via the explicit resolution
+    /// face — `proxy_env`; aria2 reads `HTTPS_PROXY`/`https_proxy`
+    /// only when the option is unset).
     pub proxy_https: Option<String>,
+    /// The run's explicit-direct face (the CLI `--no-proxy` bypass /
+    /// an explicitly empty proxy value): environment proxies are not
+    /// consulted at all — unset slots mean direct, never "inherit the
+    /// environment". Default false = unset slots resolve from the
+    /// environment (`HTTPS_PROXY`/`https_proxy`, `ALL_PROXY`/
+    /// `all_proxy`, `NO_PROXY`/`no_proxy`, every value through the
+    /// option face's scheme gate).
+    pub proxy_env_disabled: bool,
     /// `--referer` (the Referer header value): projected onto the task's
     /// `RequestCtx.referer`, carried by the client on every hop (probe
     /// and fetch share the same seam). `None` = not sent.
@@ -814,6 +824,7 @@ impl Default for HttpTaskOpts {
             retry: RetryPolicy::default(),
             proxy: None,
             proxy_https: None,
+            proxy_env_disabled: false,
             referer: None,
             accept_gzip: false,
             auth: None,
@@ -870,7 +881,14 @@ impl HttpTaskOpts {
     /// client-layer default). The CA path is passed through as-is (ordering
     /// resolves in the client layer's `build_transport`:
     /// `accept_invalid_certs` set means the CA file is ignored —
-    /// `--check-certificate=false` wins, aria2 semantics).
+    /// `--check-certificate=false` wins, aria2 semantics). The proxy
+    /// slots unset by the option face resolve from the environment at
+    /// client assembly (`build_with_dns` — the one place every
+    /// taiji-http `ClientConfig` becomes a client, so the webseed and
+    /// media faces resolve identically) unless this run disabled the
+    /// environment face ([`Self::proxy_env_disabled`], the CLI
+    /// `--no-proxy` bypass / an explicitly empty proxy value — carried
+    /// as [`ClientConfig::env_proxies_disabled`]).
     pub(super) fn to_client_config(&self) -> ClientConfig {
         ClientConfig {
             read_timeout: self.read_timeout,
@@ -878,6 +896,7 @@ impl HttpTaskOpts {
             retry: self.retry.clone(),
             proxy: self.proxy.clone(),
             proxy_https: self.proxy_https.clone(),
+            env_proxies_disabled: self.proxy_env_disabled,
             // Transparent-decompression switch (`--http-accept-gzip`):
             // true = no identity header (reqwest negotiates and
             // decompresses on the data plane); default false = the
@@ -950,6 +969,7 @@ impl HttpTaskOpts {
             write_coalesce: self.write_coalesce,
             limiter,
             write_buf_pool: Arc::new(taiji_http::coalesce::WriteBufPool::default()),
+            contradiction: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -2128,6 +2148,17 @@ async fn drive_attempt(
     let mut to_probe: Vec<usize> = (0..run.uris.len()).collect();
     let mut first_round = true;
     let mut rounds = 0u32;
+    // Bounded re-probe rounds while every source is throttled (the
+    // task-level half of the probe face's throttle ladder — the probe
+    // itself already retried within its capped budget): the rounds take
+    // the same hard clamp as the probe ladder (a smaller bound — the
+    // two levels share the knob, and an uncapped product would let an
+    // always-throttling origin multiply the attempts). Past the bound
+    // the sources drop and the merge failure fails the task.
+    const TASK_PROBE_THROTTLE_MAX_ROUNDS: u32 = 4;
+    let throttle_rounds_bound = taiji_http::probe::probe_throttle_round_cap(&run.opts.retry)
+        .clamp(1, TASK_PROBE_THROTTLE_MAX_ROUNDS);
+    let mut throttle_rounds: u32 = 0;
     let plan = loop {
         for &i in &to_probe {
             let uri = &run.uris[i];
@@ -2153,6 +2184,15 @@ async fn drive_attempt(
                 Err(e) if net.is_loss(e) => {
                     debug!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
                         uri = %redact_uri(uri), "probe got no answer");
+                }
+                Err(e)
+                    if taiji_http::probe::probe_throttle_backoff(e, &run.opts.retry).is_some() =>
+                {
+                    // A throttling answer keeps the source for a
+                    // re-probe (the merge arm below waits the clamped
+                    // Retry-After); it is not dropped on the spot.
+                    debug!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
+                        uri = %redact_uri(uri), "probe throttled");
                 }
                 Err(e) => {
                     warn!(target: "taiji::core::http", gid = %gid_hex, code = e.code(),
@@ -2216,6 +2256,49 @@ async fn drive_attempt(
                     .collect();
                 first_round = false;
                 if net.wait(backoff, Some(&run.token)).await.is_none() {
+                    return cancelled_row(run, &mirror, &pause).await;
+                }
+            }
+            // Nothing usable and every failure is a throttling answer or
+            // network silence: wait the clamped Retry-After and ask
+            // again, instead of failing the task on the first throttled
+            // response (upstream aria2 #2295/#1421). Bounded rounds;
+            // past the bound the sources drop into the fail face below.
+            Err(_)
+                if throttle_rounds < throttle_rounds_bound
+                    && probed.iter().all(|p| match p.outcome.as_ref() {
+                        Err(err) => {
+                            net.is_loss(err)
+                                || taiji_http::probe::probe_throttle_backoff(err, &run.opts.retry)
+                                    .is_some()
+                        }
+                        Ok(_) => false,
+                    }) =>
+            {
+                throttle_rounds += 1;
+                // The longest wait the throttled sources asked for
+                // (clamped); silence rides along.
+                let wait = probed
+                    .iter()
+                    .filter_map(|p| p.outcome.as_ref().err())
+                    .filter_map(|err| {
+                        taiji_http::probe::probe_throttle_backoff(err, &run.opts.retry)
+                    })
+                    .max()
+                    .unwrap_or_else(|| NetworkWait::backoff_for(1));
+                info!(target: "taiji::core::http", gid = %gid_hex,
+                    wait_ms = wait.as_millis() as u64,
+                    "every source throttled; waiting out the service window");
+                for &i in &to_probe {
+                    live.set_source_state(i, super::super::HttpSourceState::Waiting);
+                }
+                to_probe = to_probe
+                    .iter()
+                    .copied()
+                    .filter(|&i| probed[i].outcome.as_ref().is_err())
+                    .collect();
+                first_round = false;
+                if net.wait(wait, Some(&run.token)).await.is_none() {
                     return cancelled_row(run, &mirror, &pause).await;
                 }
             }
@@ -2642,7 +2725,7 @@ async fn drive_degraded(
             .await
             .map(|m| m.len() > 0)
             .unwrap_or(false);
-        match stream_restart(net, error, received, &mut restarts) {
+        match stream_restart(net, error, received, &mut restarts, &run.opts.retry) {
             Ok(wait) => {
                 info!(target: "taiji::core::http", gid = %gid_hex,
                     "stream ended early; restarting from zero");
@@ -2746,7 +2829,11 @@ async fn degraded_stream(
     net: &NetworkWait,
 ) -> Result<(u64, HandlesClosed), HttpDriveError> {
     let ended = |e: HttpError| {
-        if stream_was_cut(net, &e) {
+        if stream_was_cut(net, &e) || status_restartable(&e) {
+            // A cut and an answered transient status are both the
+            // restartable face ([`stream_restart`] tells them apart:
+            // the status restart waits the clamped Retry-After or the
+            // restart backoff, counted in the budget).
             HttpDriveError::Ended(StreamStop::Lost(e))
         } else {
             drive_failure(e)
@@ -2896,15 +2983,58 @@ impl StreamRestarts {
     }
 }
 
+/// Whether a single-connection stream failed with an answered, transient
+/// status the ranged grid path already retries (429/503 carrying
+/// `Retry-After` → [`HttpError::RetryAfter`]; other 408/429/5xx → the
+/// status error): the degraded path honors the same tolerance instead of
+/// failing on the first response (upstream aria2 #2295/#1421/#1839/#1798/
+/// #1229/#1718, PR#2004 — the grid path retries 5xx and honors
+/// `Retry-After`). Every other 4xx (401/403/404/410, ...) is a
+/// deterministic answer and stays an immediate failure; through a proxy,
+/// a 502/504 is the proxy's own silence ([`HttpError::Unreachable`]) and
+/// keeps the network-wait path.
+fn status_restartable(e: &HttpError) -> bool {
+    match e {
+        HttpError::RetryAfter { .. } => true,
+        HttpError::UnexpectedResponse { status } => matches!(*status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
 /// What follows a single-connection stream that ended early with no
 /// verdict from the source: how long to wait before starting it again,
-/// or the error the task fails with.
+/// or the error the task fails with. An answered transient status (see
+/// [`status_restartable`]) restarts too: the wait is the clamped
+/// `Retry-After` or the restart backoff, counted in the restart budget —
+/// a source that keeps answering 503 ends the task at the budget's end.
 fn stream_restart(
     net: &NetworkWait,
     error: HttpError,
     received: bool,
     restarts: &mut StreamRestarts,
+    retry_policy: &taiji_http::retry::RetryPolicy,
 ) -> Result<Duration, HttpError> {
+    let status_wait = match &error {
+        HttpError::RetryAfter { after_secs, .. } => Some(taiji_http::retry::clamp_retry_after(
+            *after_secs,
+            retry_policy,
+        )),
+        _ if status_restartable(&error) => Some(Duration::from_millis(200)),
+        _ => None,
+    };
+    if let Some(wait) = status_wait {
+        // The source answered (a status, not silence): the stretch
+        // without an answer ends, and the restart is counted.
+        net.note_answer();
+        if !restarts.cut() {
+            return Err(HttpError::Unreachable(format!(
+                "{error}; the stream was answered with a transient status {} times, each \
+                 restarted",
+                restarts.cut
+            )));
+        }
+        return Ok(taiji_http::retry::fuzz_delay(wait));
+    }
     if received || matches!(error, HttpError::Cut(_)) {
         // The stream had an answer - its head, at least: the stretch
         // without one starts over, and the restart is counted - unless
@@ -3004,7 +3134,10 @@ async fn download_eof_stream(
             ))));
         }
         r = fetch => r.map_err(|e| {
-            if stream_was_cut(net, &e) {
+            if stream_was_cut(net, &e) || status_restartable(&e) {
+                // Same restartable face as the DegradedJob path (the
+                // caller's [`stream_restart`] waits the clamped
+                // Retry-After or the restart backoff for a status).
                 HttpDriveError::Ended(StreamStop::Lost(e))
             } else {
                 drive_failure(e)
@@ -4042,16 +4175,32 @@ async fn drive_segmented(
                 // zero (self-healing, not terminal).
                 Fatal::Restart => DriveStop::ContentRestart,
                 // Task-level negative close-out: a worker hit the
-                // all-sources-removed face (acquire -> `NoSource`).
-                Fatal::NoSource => {
-                    fail(
-                        run.persist.as_ref(),
-                        mirror,
-                        EngineFailure::bare("taiji.http.no_source"),
-                        "all sources removed with work remaining".into(),
-                    )
-                    .await
-                }
+                // all-sources-removed face (acquire -> `NoSource`). A
+                // recorded code-8 contradiction names the cause — taken
+                // here (the terminal face), never on the wakes before
+                // it, and only after the workers' strike bookkeeping
+                // has voided it for any removal not traced to the
+                // contradiction (see `worker::void_contradiction`).
+                Fatal::NoSource => match worker_opts.take_contradiction() {
+                    Some((error, message)) => {
+                        fail(
+                            run.persist.as_ref(),
+                            mirror,
+                            EngineFailure::of_http_error(&error),
+                            message,
+                        )
+                        .await
+                    }
+                    None => {
+                        fail(
+                            run.persist.as_ref(),
+                            mirror,
+                            EngineFailure::bare("taiji.http.no_source"),
+                            "all sources removed with work remaining".into(),
+                        )
+                        .await
+                    }
+                },
             };
         }
         // Handle closing (close-out order): once all workers exit,
@@ -4075,15 +4224,19 @@ async fn drive_segmented(
             // ledger emptied) and the grid is not full: an explicit failure
             // (never pretend it could complete). Although all workers have
             // exited, the `.part` occupancy handles are still released
-            // synchronously via the unified teardown.
+            // synchronously via the unified teardown. A recorded code-8
+            // contradiction names the cause (taken here, at the terminal;
+            // the workers' strike bookkeeping voids it when any removal
+            // traced to another failure kind).
             teardown_segmented!();
-            return fail(
-                run.persist.as_ref(),
-                mirror,
-                EngineFailure::bare("taiji.http.no_source"),
-                "all workers exited before completion".into(),
-            )
-            .await;
+            let (failure, message) = match worker_opts.take_contradiction() {
+                Some((error, message)) => (EngineFailure::of_http_error(&error), message),
+                None => (
+                    EngineFailure::bare("taiji.http.no_source"),
+                    "all workers exited before completion".into(),
+                ),
+            };
+            return fail(run.persist.as_ref(), mirror, failure, message).await;
         }
         // Debounced snapshot (fsync-before-land guaranteed by the pipeline;
         // a failure stays dirty with backoff, the task is not interrupted).
@@ -4626,23 +4779,18 @@ async fn drive_small(
                             return (idx, Ok(()));
                         }
                         Err(e) => {
-                            // Deterministic protocol contradictions do not
-                            // burn the retry cap — once and done (the grid
-                            // worker's fatal semantics). RangeIgnored = a
-                            // mid-download 200 (capability drift). A 412 =
-                            // content changed (a retry would 412 again — the
-                            // outer loop clears progress and re-probes from
-                            // zero). BadRange = the mid-download 206 echo
-                            // mismatching the request — the same
-                            // deterministic contradiction family, terminal
-                            // failure (it does not enter the 412
-                            // ContentRestart channel).
-                            if matches!(
-                                e,
-                                HttpError::RangeIgnored
-                                    | HttpError::PreconditionFailed
-                                    | HttpError::BadRange
-                            ) {
+                            // A 412 (content changed) is terminal at once
+                            // — the outer loop clears progress and
+                            // re-probes from zero. The code-8
+                            // contradictions (RangeIgnored / BadRange)
+                            // are **source-level** failures now (the
+                            // grid arm's stance): no byte of the
+                            // contradicting response reached disk, so the
+                            // range is retried under the attempt budget
+                            // and fails the task with its canonical code
+                            // only when the budget runs out (upstream
+                            // aria2 #1344/#1954, PR#2222).
+                            if matches!(e, HttpError::PreconditionFailed) {
                                 return (idx, Err(e));
                             }
                             turns += 1;
@@ -5191,20 +5339,17 @@ async fn small_batch_worker(
                     taken.attempts
                 };
                 let item = taken.get();
-                // RangeIgnored fast-terminal — a deterministic protocol
-                // contradiction does not burn the retry cap (the per-item
-                // path's rule; the grid arm's fatal is the same idea). A 412
-                // (PreconditionFailed) is judged the same way — a retry
-                // would 412 again; the outer loop clears progress and
-                // re-probes from zero. BadRange (the mid-download 206 echo
-                // mismatching the request) likewise — the same
-                // deterministic contradiction family, once and done as a
-                // terminal failure (it does not enter the 412
-                // ContentRestart channel).
-                if matches!(
-                    e,
-                    HttpError::RangeIgnored | HttpError::PreconditionFailed | HttpError::BadRange
-                ) || attempts >= SMALL_PATH_FAILURE_CAP
+                // A 412 (PreconditionFailed) is terminal at once — a
+                // retry would 412 again; the outer loop clears progress
+                // and re-probes from zero. The code-8 contradictions
+                // (RangeIgnored / BadRange, the mid-download 200 /
+                // echo-mismatch family) are **source-level** failures
+                // now (the grid arm's stance): no byte of the
+                // contradicting response reached disk, so the item goes
+                // back and is retried under the attempt budget — the
+                // file aborts with the canonical code only when the
+                // budget runs out (upstream aria2 #1344/#1954, PR#2222).
+                if matches!(e, HttpError::PreconditionFailed) || attempts >= SMALL_PATH_FAILURE_CAP
                 {
                     batch.abort_with(&item.owner, AbortCause::Failed(e.to_string()));
                     warn!(target: "taiji::core::http", gid = %gid, range = item.idx,
@@ -7454,6 +7599,41 @@ mod tests {
         assert_eq!(folded.referer.as_deref(), Some("https://ref.example/"));
     }
 
+    /// The explicit-direct marker (the CLI `--no-proxy` bypass): the
+    /// reserved `direct` value is accepted, clears the slot, and
+    /// disables the environment-proxy face for the run; a real option
+    /// value keeps the environment face on.
+    #[test]
+    fn a_direct_proxy_value_marks_the_run_direct() {
+        use super::super::http_task_runtime_options;
+        let opts_of = |pairs: &[(&str, &str)]| {
+            http_task_runtime_options(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                &HttpTaskOpts::default(),
+            )
+            .unwrap_or_else(|e| panic!("opts: {e}"))
+        };
+        // `direct` = direct connection, environment face off.
+        let opts = opts_of(&[("all-proxy", "direct")]);
+        assert_eq!(opts.proxy, None);
+        assert!(
+            opts.proxy_env_disabled,
+            "the reserved direct value disables the environment face"
+        );
+        // A real value keeps the environment face on (unset slots
+        // resolve from the environment via taiji_http::proxy_env —
+        // table-tested there with an injected lookup).
+        let opts = opts_of(&[("all-proxy", "http://p.test:8080")]);
+        assert_eq!(opts.proxy.as_deref(), Some("http://p.test:8080"));
+        assert!(!opts.proxy_env_disabled);
+        // Either slot's direct value marks the run.
+        let opts = opts_of(&[("https-proxy", "DIRECT")]);
+        assert!(opts.proxy_env_disabled && opts.proxy_https.is_none());
+    }
+
     /// The config_json payload round-trip (creation-time persisted items
     /// survive default-value changes).
     #[test]
@@ -8765,6 +8945,7 @@ mod tests {
     #[test]
     fn stream_restart_follows_the_task_wait_or_the_restart_budget() {
         let net = NetworkWait::new(Duration::from_secs(600), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         // No answer: the first wait of the ladder, and no restart
         // counted.
@@ -8773,6 +8954,7 @@ mod tests {
             HttpError::Unreachable("connection refused".into()),
             false,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
         assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8786,6 +8968,7 @@ mod tests {
             HttpError::Cut("end of file before message length reached".into()),
             false,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
         assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8801,6 +8984,7 @@ mod tests {
                 HttpError::Cut("connection reset".into()),
                 true,
                 &mut restarts,
+                &retry_policy,
             )
             .unwrap_or_else(|gave_up| panic!("{gave_up}"));
             assert!(wait >= Duration::from_millis(200) && wait <= Duration::from_millis(250));
@@ -8812,6 +8996,7 @@ mod tests {
             HttpError::Cut("connection reset".into()),
             true,
             &mut restarts,
+            &retry_policy,
         )
         .err()
         .unwrap_or_else(|| panic!("a stream cut this often is not an outage"));
@@ -8828,26 +9013,27 @@ mod tests {
     #[test]
     fn a_cut_followed_by_silence_is_given_back() {
         let net = NetworkWait::new(Duration::from_secs(600), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         let cut = HttpError::Cut("connection reset".into());
         let silent = HttpError::Unreachable("connection refused".into());
         // An outage: cut, then no answer.
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts, &retry_policy);
         assert_eq!(
             restarts.counted, 0,
             "the outage's cut is not the source's doing"
         );
         assert_eq!(restarts.cut, 1);
         // The silence goes on: nothing left to give back.
-        let _ = stream_restart(&net, silent.clone(), false, &mut restarts);
+        let _ = stream_restart(&net, silent.clone(), false, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 0);
         // Two cuts with the network answering in between, then silence:
         // only the last cut is given back.
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 2);
-        let _ = stream_restart(&net, silent, false, &mut restarts);
+        let _ = stream_restart(&net, silent, false, &mut restarts, &retry_policy);
         assert_eq!(restarts.counted, 1, "the first cut was answered after all");
         assert_eq!(restarts.cut, 3);
         // The silence goes on after that too: the first cut stays counted.
@@ -8856,6 +9042,7 @@ mod tests {
             HttpError::Unreachable("connection refused".into()),
             false,
             &mut restarts,
+            &retry_policy,
         );
         assert_eq!(restarts.counted, 1);
     }
@@ -8900,12 +9087,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_that_is_only_cut_gives_up_after_the_patience() {
         let net = NetworkWait::new(Duration::from_millis(300), false);
+        let retry_policy = taiji_http::retry::RetryPolicy::default();
         let mut restarts = StreamRestarts::default();
         let cut = HttpError::Cut("connection reset".into());
-        let _ = stream_restart(&net, cut.clone(), true, &mut restarts);
-        assert!(stream_restart(&net, cut.clone(), true, &mut restarts).is_ok());
+        let _ = stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy);
+        assert!(stream_restart(&net, cut.clone(), true, &mut restarts, &retry_policy).is_ok());
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let over = stream_restart(&net, cut, true, &mut restarts)
+        let over = stream_restart(&net, cut, true, &mut restarts, &retry_policy)
             .err()
             .unwrap_or_else(|| panic!("nothing arrived for the patience"));
         assert_eq!(
@@ -8920,6 +9108,7 @@ mod tests {
             HttpError::Cut("connection reset".into()),
             true,
             &mut restarts,
+            &retry_policy,
         )
         .unwrap_or_else(|gave_up| panic!("{gave_up}"));
     }

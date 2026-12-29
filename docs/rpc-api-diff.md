@@ -266,7 +266,42 @@ Native magnet selection adds `taiji.getTorrentMetadata` and `taiji.confirmTorren
   rejected; proxy authentication via URL userinfo (the `--*-proxy-user/passwd`
   family not accepted); no FTP-over-HTTP proxying. The session-global face of
   both keys is an accepted-value no-op row (no global proxy-default consume
-  seam — see the taiji-only echo keys entries above).
+  seam — see the taiji-only echo keys entries above). The reserved slot value
+  `direct` = a direct connection with the environment-proxy face disabled for
+  that run (the CLI `--no-proxy` whole-value bypass sends it; aria2 has no
+  such value — its `--no-proxy` is a per-host list, unparsed here).
+  The reserved slot value `direct` echoes verbatim on `getOption`
+  (`all-proxy=direct`) when the bypass is set, so a controller can tell
+  explicit-direct from unset.
+  **Environment-proxy resolution** (upstream aria2 #1719/#1830/#153): a proxy
+  slot unset by the option face resolves from the environment in one explicit
+  step — `HTTPS_PROXY`/`https_proxy` for the dedicated slot,
+  `HTTP_PROXY`/`http_proxy` for the plain-HTTP scheme (an environment-only
+  slot: the option face has no http-specific slot; a plain-HTTP target
+  prefers the scheme-specific variable over `all_proxy`, aria2's per-scheme
+  preference), `ALL_PROXY`/`all_proxy` for the global slot, `NO_PROXY`/
+  `no_proxy` as the exclusion list (aria2 `option_processing.cc` reads each
+  variable only when the option is unset; unlike aria2, the upper-case
+  spelling is checked first and accepted — hyper-util matcher parity,
+  registered as `proxy-env-resolution` in the deviations ledger). Every
+  environment value passes the option face's scheme gate: a socks or
+  malformed value is ignored with a warning naming the variable — never
+  silently dialed, and the warning carries the scheme/shape only, never the
+  value (environment values embed credentials in their userinfo; the
+  pre-fix face inherited the reqwest matcher implicitly, so
+  `ALL_PROXY=socks5://…` was dialed as an HTTP CONNECT target). When nothing
+  applies, the implicit environment matcher is switched off
+  (`ClientBuilder::no_proxy`): an unset slot means direct, never "consult
+  the environment implicitly". The fold runs at client assembly
+  (`build_with_dns`), so every taiji-http transport — task, BT webseed,
+  media — resolves the same face; the BT tracker announce client builds a
+  raw `reqwest::Client` (layering: it cannot use taiji-http) and keeps
+  reqwest's implicit matcher, declared in the same ledger row. Anchors:
+  `taiji_http::proxy_env` (`resolve`/`resolve_effective`/`apply_env_proxies`,
+  the injected lookup), `taiji_http::client::build_with_dns` (the fold, the
+  slot registration order https > http > all, the `NoProxy::from_string`
+  face), `taiji-core::session::actor::http_task`
+  (`HttpTaskOpts::proxy_env_disabled` projection).
 - **`ca-certificate` accepted (the task-level CA surface)**: a path to a PEM CA
   file; a task-level root **replaces** the platform trust store (aria2's replace
   semantics, not append), effective on both HTTPS/FTPS; accepted under the same key
@@ -1080,42 +1115,64 @@ differences all fall under the following entries:
   download-phase Range request** (B2; a taiji behavior tightening; probe-phase
   semantics unchanged): when a **download-phase** chunking/resume Range request —
   after the probe has confirmed range support (206 + `Content-Range`) — receives a
-  200 OK → an explicit task-level failure (the canonical code
-  `taiji.http.range_ignored`), terminal on the first occurrence, not burning the
-  extent retry cap; the fetch rejects before reading the response body (a 200's
-  bytes never reach disk — zero risk of misaligned overwrites). The semantic source
-  cross-validates Android Download Manager's `executeDownload` "Expected partial,
-  but received OK" → STATUS_CANNOT_RESUME. Same code slot as the **probe-phase**
-  200 (spec §4.2 decision-table rows 3/4: an origin honestly not supporting Range →
-  single-connection downgrade) but a different meaning: probe phase = capability
-  determination downgrade; download phase = a contradiction with the confirmed
-  capability (capability drift / lying) — no silent restart from zero, no downgrade
-  to a single connection (a full re-download that discards all bitmap progress
-  would mask the protocol contradiction; without a `--checksum` backstop, trusting
-  a lying server's full body carries a data-correctness risk). The RPC numeric
-  surface is finalized as 8 (CANNOT_RESUME, the same slot as `taiji.http.bad_range`
-  — the aria2 isRangeSatisfied failure family); the decision landed: one added arm
-  in `try_http_numeric_code` + a synchronized mapping-table doc row (the
-  numeric-surface e2e anchored test =
+  200 OK, the fetch rejects before reading the response body (a 200's bytes never
+  reach disk — zero risk of misaligned overwrites) and the answer books a
+  **source-level** failure: the extent is abandoned and re-leased, retried on a
+  fresh connection or another source under the existing failure budget, and the
+  source walks the existing demote/remove ledger. A load balancer with one
+  misbehaving edge therefore no longer kills a multi-mirror download (upstream
+  aria2 #1344/#1954, PR#2222: fail the connection/URI and move on). When the
+  budget or the source set is exhausted, the task fails with the canonical code
+  `taiji.http.range_ignored` and the declared diagnostic message — a single
+  source that keeps answering 200 still ends the task with it. The guarantee
+  is scoped to the strike that ends the task: the canonical code lands when
+  the last budget error (single source) or the removal strikes (multi source)
+  are the contradiction — a source that lies for a while and then fails
+  differently (a 404 from the same origin) exhausts the budget with the other
+  family's code, and a mixed ledger voids the recorded contradiction (the
+  stable `no_source` close-out). The declared rule that there is **no silent
+  restart from zero** is unchanged: no downgrade to a single connection, no
+  full re-download that discards bitmap progress. The
+  semantic source cross-validates Android Download Manager's `executeDownload`
+  "Expected partial, but received OK" → STATUS_CANNOT_RESUME. Same code slot as
+  the **probe-phase** 200 (spec §4.2 decision-table rows 3/4: an origin honestly
+  not supporting Range → single-connection downgrade) but a different meaning:
+  probe phase = capability determination downgrade; download phase = a
+  contradiction with the confirmed capability (capability drift / lying). The
+  RPC numeric surface is finalized as 8 (CANNOT_RESUME, the same slot as
+  `taiji.http.bad_range` — the aria2 isRangeSatisfied failure family); the
+  decision landed: one added arm in `try_http_numeric_code` + a synchronized
+  mapping-table doc row (the numeric-surface e2e anchored test =
   `range_ignored_numeric_surface_is_cannot_resume`, also entered into the
   `http_failure_numeric_end_to_end_production_chain` full-code production chain
   list). Anchors: `taiji-http::error` (`HttpError::RangeIgnored`),
-  `taiji-core::session::actor::http_task` (`WorkerRig::fatal_engine`, the
-  `HttpRangeTransport::fetch` 200 determination); e2e anchored tests =
-  `http_probe_confirmed_then_200_fails_explicitly` (Error after exactly 1 data
-  request) + `http_plain_404_keeps_retryable_unexpected_response_path`.
+  `taiji-http::worker` (`record_contradiction`, the failure arm's ledger
+  booking; the single-source exhaustion face), the `HttpRangeTransport::fetch`
+  200 determination; e2e anchored tests = `http_range_ignored_once_then_correct_completes`,
+  `http_range_ignored_mirror_removed_good_mirror_completes`,
+  `http_always_range_ignored_single_source_fails_after_budget`,
+  `batch_group_range_ignored_requeues_and_completes` +
+  `http_plain_404_keeps_retryable_unexpected_response_path` (the unchanged
+  retryable contrast).
   **A 206 echo mismatch is judged the same way (C2)**: when a **download-phase**
   response is a 206 but its `Content-Range` echo does not match the requested range
   (`taiji.http.bad_range` — every exit of taiji-http's `validate_range_echo`:
   misalignment / missing / unparseable), it belongs to the same code-8 family of
-  deterministic protocol contradictions as range_ignored: fatal, terminal on the
-  first occurrence, not burning the extent retry cap (before the fix it went
-  through the ordinary failure arm and burned the cap on retries), and the final
-  name never appears; the terminal failure does **not** enter the 412
-  content-restart channel (an echo mismatch is a protocol contradiction, not
-  content drift). e2e anchored test =
-  `batch_group_bad_range_echo_fails_fast_single_request` (Error after exactly 1
-  data request, the canonical code reached directly).
+  deterministic protocol contradictions and takes the same **source-level**
+  stance: no byte of that response reaches disk, the extent is abandoned and
+  re-leased, the answer books a protocol failure in the ledger, and the task
+  fails with the canonical `taiji.http.bad_range` code and message only when the
+  budget or the source set is exhausted **on the contradiction** (the last
+  error, or all removal strikes, of the code-8 family; a later different
+  failure ends the task with its own family — the boundary stated at the B2
+  bullet above). The 412 content-restart channel is untouched — an echo
+  mismatch is a protocol contradiction, not content drift.
+  e2e anchored tests = `http_bad_echo_once_then_correct_completes`,
+  `http_bad_echo_mirror_removed_good_mirror_completes`,
+  `http_always_bad_echo_single_source_fails_bad_range_after_budget`,
+  `batch_group_bad_range_echo_requeues_and_completes`,
+  `p86_start_mismatch_fails_bad_range_after_budget` (the batch path's budget
+  exhaustion).
   **Length-dimension relaxation (the abdm-1 decision)**: the previous bullet's
   fast-fail surface narrows to the **start dimension** — when a 206 echo's
   **start matches the requested start**, a body length (Content-Length or the
@@ -1145,8 +1202,10 @@ differences all fall under the following entries:
   tests = `p86_over_delivery_reads_needed_and_closes_early` (Done + exactly 2
   requests + origin filler writes cannot punch through) +
   `p86_short_delivery_completes_via_existing_retry` (Done completed via retry) +
-  the regression anchors `p86_start_mismatch_keeps_bad_range_fast_fail` /
-  `p86_plain_200_keeps_range_ignored_fast_fail`.
+  the regression anchors `p86_start_mismatch_fails_bad_range_after_budget` /
+  `p86_plain_200_fails_range_ignored_after_budget` (the start judgment does not
+  erode under the source-level stance: the canonical codes land at the budget's
+  end).
 - **429/503 `Retry-After` honored + clamped** (B3; a taiji capability extension;
   aria2 does not read Retry-After and applies only a fixed exponential backoff):
   the `Retry-After` response header of 429/503 (both the seconds and HTTP-date
@@ -1156,12 +1215,36 @@ differences all fall under the following entries:
   backoff pace (throttling waits = a server protocol signal), and `--retry-wait`
   does not override the server value (client backoff parameters and server protocol
   signals are different domains); without the header the default pace is unchanged.
-  A probe-phase 429 still stops on the first occurrence (probing has no backoff
-  loop). The AIMD 429-Throttled reduction multiplier coexists with the polite wait.
-  Anchors: `taiji-http::retry` (`parse_retry_after`/`clamp_retry_after`); e2e
-  anchored tests = `http_retry_after_is_honored_between_attempts` (the interval
+  A probe answered `429`/`503` (and a bare `408`/`5xx`) is retried with its
+  backoff — a clamped `Retry-After` wins — up to the task's `--max-tries`
+  budget before the source is dropped, and a task whose every source is
+  throttled waits the clamped `Retry-After` and re-probes (bounded rounds)
+  instead of failing on the first response; `4xx` outside the throttle family
+  keeps the first-occurrence drop (upstream aria2 #2295/#1421). The AIMD
+  429-Throttled reduction multiplier coexists with the polite wait.
+  The degraded single-connection path shares the tolerance: a 429/503 (and any
+  408/5xx) answered to the degraded stream restarts the stream (wait = the
+  clamped `Retry-After` or the restart backoff, bounded by the restart budget;
+  the restart begins at zero) instead of failing on the first response — every
+  other 4xx stays an immediate failure (upstream aria2 #2295/#1421/#1839/#1798/
+  #1229/#1718, PR#2004). Anchors: `taiji-http::retry`
+  (`parse_retry_after`/`clamp_retry_after`), `taiji-http::transport`
+  (`HttpBodyTransport::fetch` classification), `taiji-core::session::actor::
+  http_task` (`status_restartable`/`stream_restart`); e2e anchored tests =
+  `http_retry_after_is_honored_between_attempts` (the interval
   ≥900ms, replaced by the server value) +
-  `http_throttle_without_retry_after_keeps_default_pace`.
+  `http_throttle_without_retry_after_keeps_default_pace` +
+  `http_degraded_503_once_then_correct_completes` +
+  `http_degraded_429_waits_retry_after_then_completes` +
+  `http_degraded_403_fails_immediately` +
+  `http_degraded_persistent_503_fails_after_budget`. Anchors (probe face):
+  `taiji-http::probe` (`probe_throttle_backoff`, the bounded ladder in
+  `probe_uri`/`probe_uri_waiting`, the classification rows in `classify`);
+  e2e anchored tests = `probe_429_with_retry_after_is_retried` +
+  `probe_throttle_ladder_is_bounded_by_max_tries` +
+  `probe_does_not_retry_4xx` (the unchanged deterministic drop) +
+  `http_probe_429_once_then_good_completes` +
+  `http_probe_404_drops_source_immediately`.
 - **Content-Disposition naming (on by default; an aria2 behavior taiji had not
   implemented at all)**: the terminal response's `Content-Disposition` header names
   the download when no `--out` was given — precedence `--out` > header name > URL

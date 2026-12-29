@@ -697,6 +697,12 @@ Fork authority = upstream `SessionSerializer.cc` (write) / `UriListParser.cc`
   read side also tolerates TAB). Cumulative options (e.g. `header`) are
   written as multiple lines with the same key (`writeOption` splits values
   on `\n`, one line each) — parsing preserves order and duplicates.
+- User-Agent precedence across the two channels: the dedicated
+  `user-agent` option wins over any `User-Agent` line among the `header`
+  entries; with the option unset, the FIRST case-insensitive header line
+  wins and later duplicates are dropped — a request carries exactly one
+  User-Agent value (stacked values make strict HTTP/2 servers reject the
+  request; upstream aria2 #2272).
 - Lines starting with `#` are comments (the read side skips them). The
   line format is one segment per task for the fork; input with more than
   one URI line is not this format (a second URI line is ignored, never

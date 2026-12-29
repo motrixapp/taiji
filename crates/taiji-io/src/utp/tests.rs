@@ -20,10 +20,10 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::udp_demux::{InboundPacket, OutboundPacket};
-use crate::utp::conn::{self, ConnSpec, DriverChannels, Role};
-use crate::utp::listener::{UtpListenerHandle, UtpStream, spawn_with_sink};
+use crate::utp::conn::{self, ConnSpec, DriverChannels, Role, RouteRegistration};
+use crate::utp::listener::{CONNECT_ID_DRAWS, UtpListenerHandle, UtpStream, spawn_with_sink};
 use crate::utp::packet::{self, Header, PacketType};
-use crate::utp::{State, UtpConfig, UtpError};
+use crate::utp::{ConnKey, Route, RouteTable, State, UtpConfig, UtpError};
 
 // ---- Test infrastructure ----
 
@@ -1179,15 +1179,12 @@ async fn paced_wire_forward(
 }
 
 /// Two listeners over one paced A->B bottleneck (the B->A return
-/// direction stays clean — acks are not the contended resource). The
-/// loop's cancellation token comes back with the handles so a caller
-/// can tear a whole lot down (see
-/// [`deal_two_flow_lot`]).
+/// direction stays clean — acks are not the contended resource).
 async fn build_paced_loop(
     tick_budget: usize,
     tick: Duration,
     greedy_pct: u32,
-) -> (UtpListenerHandle, UtpListenerHandle, CancellationToken) {
+) -> (UtpListenerHandle, UtpListenerHandle) {
     let mut cfg = UtpConfig::default();
     // Same relaxed LEDBAT target as build_loop (in-process scheduling
     // noise vs BEP-29 CCONTROL_TARGET; the vector tests pin the
@@ -1219,46 +1216,7 @@ async fn build_paced_loop(
         },
         0xfeed_face,
     ));
-    (ha, hb, token)
-}
-
-/// One handshake lot for
-/// [`two_utp_flows_share_paced_bottleneck_without_starvation`]: build
-/// the paced loop, fire the two connects, take both accepts. `None` =
-/// the lot is torn (see the test) — the fixtures are released and the
-/// caller deals again.
-async fn deal_two_flow_lot(
-    tick_budget: usize,
-) -> Option<(
-    UtpListenerHandle,
-    UtpListenerHandle,
-    CancellationToken,
-    UtpStream,
-    UtpStream,
-    UtpStream,
-    UtpStream,
-)> {
-    let (ha, mut hb, token) = build_paced_loop(tick_budget, Duration::from_millis(10), 0).await;
-    let a1 = ha.connect(PEER_B);
-    let a2 = ha.connect(PEER_B);
-    let b1 = tokio::time::timeout(Duration::from_secs(10), hb.accept())
-        .await
-        .expect_ok()
-        .expect_ok();
-    match tokio::time::timeout(Duration::from_secs(10), hb.accept()).await {
-        Ok(b2) => Some((ha, hb, token, a1, a2, b1, b2.expect_ok())),
-        Err(_) => {
-            // Torn lot: cancel and drop so this lot's tasks unwind on
-            // their own channels before the next deal.
-            token.cancel();
-            drop(b1);
-            drop(a1);
-            drop(a2);
-            drop(hb);
-            drop(ha);
-            None
-        }
-    }
+    (ha, hb)
 }
 
 /// Sharing trend, two concurrent uTP flows through ONE shared paced
@@ -1272,39 +1230,20 @@ async fn deal_two_flow_lot(
 #[tokio::test]
 async fn two_utp_flows_share_paced_bottleneck_without_starvation() {
     const TICK_BUDGET: usize = 24 * 1024;
-    // The two connects draw their 16-bit receive conn_ids at random
-    // (BEP-29 "connection_id": the initiator picks). One lot in 65536 the
-    // draws collide, and then the handshake cannot complete: B demuxes a
-    // SYN by (source, conn_id + 1), and every SYN starts seq_nr = 1, so a
-    // colliding second SYN is indistinguishable from a retransmission of
-    // the first and is folded into the first connection — no second
-    // accept. On A the second registration overwrote the first at the
-    // shared route key, and the first driver's teardown removes that
-    // shared route, so both connects die of a closed route before a
-    // single SYN retransmit could even arm. The wire is never the loser:
-    // both SYNs always ride the same paced tick (delivered back-to-back
-    // in instrumented runs — both accepts 14-21 ms apart, unchanged under
-    // a 4x-loaded host), and the retransmit schedule (first retry 1 s)
-    // never comes into play. The draw is the only loser, so a torn lot is
-    // torn down and dealt again with fresh draws — bounded, and every
-    // claim below is enforced on the lot that completes the handshake.
-    const HANDSHAKE_LOTS: usize = 3;
-    let mut deals_left = HANDSHAKE_LOTS;
-    let (_ha, _hb, a1, a2, b1, b2) = loop {
-        match deal_two_flow_lot(TICK_BUDGET).await {
-            Some((ha, hb, _token, a1, a2, b1, b2)) => break (ha, hb, a1, a2, b1, b2),
-            None => {
-                deals_left -= 1;
-                assert!(
-                    deals_left > 0,
-                    "no two-flow handshake lot completed in {HANDSHAKE_LOTS} deals"
-                );
-            }
-        }
-    };
+    let (ha, mut hb) = build_paced_loop(TICK_BUDGET, Duration::from_millis(10), 0).await;
     // Distinct sizes distinguish the two flows' payloads.
     let payload_a: Vec<u8> = (0..256 * 1024).map(|i| (i * 7 + 3) as u8).collect();
     let payload_b: Vec<u8> = (0..192 * 1024).map(|i| (i * 13 + 1) as u8).collect();
+    let a1 = ha.connect(PEER_B);
+    let a2 = ha.connect(PEER_B);
+    let b1 = tokio::time::timeout(Duration::from_secs(10), hb.accept())
+        .await
+        .expect_ok()
+        .expect_ok();
+    let b2 = tokio::time::timeout(Duration::from_secs(10), hb.accept())
+        .await
+        .expect_ok()
+        .expect_ok();
 
     // Progress-observing readers: byte counters are sampled when the
     // first flow completes (the no-starvation trend face).
@@ -1399,7 +1338,7 @@ async fn ledbat_flow_yields_but_survives_greedy_competitor() {
     const TICK_BUDGET: usize = 32 * 1024;
     const PAYLOAD: usize = 512 * 1024;
     let run_once = |greedy_pct: u32| async move {
-        let (ha, mut hb, _token) =
+        let (ha, mut hb) =
             build_paced_loop(TICK_BUDGET, Duration::from_millis(10), greedy_pct).await;
         let payload = vec![0xA5u8; PAYLOAD];
         let mut a = ha.connect(PEER_B);
@@ -1473,6 +1412,188 @@ async fn route_table_cleanup_on_close() {
         assert!(Instant::now() < deadline, "route-table entry not removed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---- Route keys: one connection per (peer, receive id) ----
+
+/// Accept one inbound connection within the usual test budget.
+async fn accept_bounded(listener: &mut UtpListenerHandle) -> UtpStream {
+    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect_ok()
+        .expect_ok()
+}
+
+/// Read exactly `buf.len()` bytes within the usual test budget.
+async fn read_bounded(stream: &mut UtpStream, buf: &mut [u8]) {
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(buf))
+        .await
+        .expect_ok()
+        .expect_ok();
+}
+
+/// Regression: two outbound connects to one peer must not share a route
+/// key. The receive id is the initiator's 16-bit draw (BEP-29 "connection
+/// setup": "conn_id_recv = rand") and the route table is keyed by (peer,
+/// id) — the demux key. Equal draws used to make the second registration
+/// overwrite the first connection's route: the first driver lost its
+/// inbound channel, and its teardown removed the key the second
+/// connection held by then, so both connects died before a single SYN
+/// retransmit could repair anything. A connect now redraws while a live
+/// route to the peer holds its draw.
+#[tokio::test]
+async fn connect_redraws_a_receive_id_a_live_route_holds() {
+    let (ha, mut hb) = build_loop(
+        WirePolicy {
+            loss_pct: 0,
+            dup_pct: 0,
+            reorder: false,
+        },
+        WirePolicy {
+            loss_pct: 0,
+            dup_pct: 0,
+            reorder: false,
+        },
+    )
+    .await;
+    const TAKEN: u16 = 0x1234;
+    const FRESH: u16 = 0x5678;
+    let dialer = ha.connect_half();
+    let mut a1 = dialer.connect_with(PEER_B, || TAKEN);
+    let mut b1 = accept_bounded(&mut hb).await;
+
+    // The second connect draws the taken id first.
+    let draws = std::cell::Cell::new(0);
+    let mut a2 = dialer.connect_with(PEER_B, || {
+        draws.set(draws.get() + 1);
+        if draws.get() == 1 { TAKEN } else { FRESH }
+    });
+    let mut b2 = accept_bounded(&mut hb).await;
+    assert_eq!(
+        draws.get(),
+        2,
+        "the taken id is redrawn, the free one is kept"
+    );
+    assert_eq!(
+        ha.routed_connections(),
+        2,
+        "each connection holds its own route"
+    );
+
+    // Both connections carry their own stream, the first one included.
+    let first = b"first connection";
+    let second = b"second connection";
+    a1.write_all(first).await.expect_ok();
+    a2.write_all(second).await.expect_ok();
+    let mut got = vec![0u8; first.len()];
+    read_bounded(&mut b1, &mut got).await;
+    assert_eq!(got, first);
+    let mut got = vec![0u8; second.len()];
+    read_bounded(&mut b2, &mut got).await;
+    assert_eq!(got, second);
+
+    // The first connection's graceful close (both FINs) takes back its own
+    // route only: the second keeps carrying after it.
+    a1.shutdown().await.expect_ok();
+    let mut eof = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), b1.read_to_end(&mut eof))
+        .await
+        .expect_ok()
+        .expect_ok();
+    b1.shutdown().await.expect_ok();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ha.routed_connections() != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the closed connection's route was not removed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    a2.write_all(second).await.expect_ok();
+    let mut got = vec![0u8; second.len()];
+    read_bounded(&mut b2, &mut got).await;
+    assert_eq!(got, second);
+}
+
+/// A connect whose every draw is held by a live route to the peer is
+/// refused the way one at the table cap is: an immediately-failed stream,
+/// no route registered, no driver spawned — never a registration on a
+/// taken key.
+#[tokio::test]
+async fn connect_refused_when_every_draw_is_taken() {
+    let (ha, mut hb) = build_loop(
+        WirePolicy {
+            loss_pct: 0,
+            dup_pct: 0,
+            reorder: false,
+        },
+        WirePolicy {
+            loss_pct: 0,
+            dup_pct: 0,
+            reorder: false,
+        },
+    )
+    .await;
+    const TAKEN: u16 = 0x1234;
+    let dialer = ha.connect_half();
+    let mut a1 = dialer.connect_with(PEER_B, || TAKEN);
+    let mut b1 = accept_bounded(&mut hb).await;
+
+    let draws = std::cell::Cell::new(0);
+    let mut refused = dialer.connect_with(PEER_B, || {
+        draws.set(draws.get() + 1);
+        TAKEN
+    });
+    assert_eq!(
+        draws.get(),
+        CONNECT_ID_DRAWS as usize,
+        "the connect gives up after its bounded draws"
+    );
+    assert_eq!(
+        ha.routed_connections(),
+        1,
+        "a refused connect must not take the live route's key"
+    );
+    match refused.write(b"x").await {
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe),
+        Ok(n) => panic!("a refused connect must fail immediately, wrote {n} bytes"),
+    }
+
+    // The live connection is untouched.
+    let payload = b"still up";
+    a1.write_all(payload).await.expect_ok();
+    let mut got = vec![0u8; payload.len()];
+    read_bounded(&mut b1, &mut got).await;
+    assert_eq!(got, payload);
+}
+
+/// Teardown removes only the route the connection registered: an entry a
+/// later connection put on the same key stays, the connection's own goes.
+#[test]
+fn route_removal_is_owner_checked() {
+    use std::sync::{Arc, Mutex};
+
+    let table: RouteTable = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let key: ConnKey = (PEER_B, 0x1234);
+    let (tx, _rx) = mpsc::channel(1);
+    let route: Route = Arc::new(tx);
+    let registration = RouteRegistration::new(&table, key, &route);
+    table.lock().expect_ok().insert(key, Arc::clone(&route));
+
+    // Another connection's entry on the same key is left alone.
+    let (tx_other, _rx_other) = mpsc::channel(1);
+    let other: Route = Arc::new(tx_other);
+    table.lock().expect_ok().insert(key, Arc::clone(&other));
+    registration.remove();
+    assert!(Arc::ptr_eq(
+        table.lock().expect_ok().get(&key).expect_ok(),
+        &other
+    ));
+
+    // Its own entry goes.
+    table.lock().expect_ok().insert(key, Arc::clone(&route));
+    registration.remove();
+    assert!(table.lock().expect_ok().is_empty());
 }
 
 /// State enum completeness (the five states; guards against silent breakage by future edits).

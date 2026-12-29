@@ -60,10 +60,13 @@ mod tests;
 // listener module docs).
 pub use listener::{UtpConnectHalf, UtpListenerHandle, UtpStream};
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 pub use crate::udp_demux::{InboundPacket, OutboundPacket};
 
@@ -257,6 +260,18 @@ impl UtpConfig {
 /// conn_id header"). Inbound packets look up the table by the header
 /// conn_id: the ID the peer sends with = our receive ID.
 pub type ConnKey = (SocketAddr, u16);
+
+/// One route: the connection's inbound sender. Shared so that a
+/// connection's registration can recognize its own table entry on removal.
+pub(crate) type Route = Arc<mpsc::Sender<InboundPacket>>;
+
+/// The route table: one entry per live connection, removed by its driver
+/// on exit (or, for a driver that exited without deregistering, by the
+/// listener's next delivery attempt to it). The key is the demux key, so
+/// two connections to one peer never share an entry — a registration only
+/// ever lands on a free key (an outbound connect redraws its receive id
+/// until it has one).
+pub(crate) type RouteTable = Arc<Mutex<HashMap<ConnKey, Route>>>;
 
 /// Monotonic clock: microseconds since process start (BEP-29
 /// "timestamp_microseconds" wants high resolution close to send time; the

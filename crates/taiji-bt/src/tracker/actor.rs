@@ -2984,19 +2984,43 @@ mod tests {
 
     /// Failure fast-forward ("a DNS failure does not wait for the
     /// timeout"): the first wave = a cap's worth of instantly-failing
-    /// trackers (closed local ports, connect refused fails immediately);
-    /// once the results settle the same wave refills with the remainder
-    /// (a good tracker) — no idle timeout wait inside the capped
-    /// batch.
+    /// trackers (refusers that close every accepted connection — the
+    /// transport twin of a closed port's connect-refused, minus the
+    /// re-bindable port: see below); once the results settle the same
+    /// wave refills with the remainder (a good tracker) — no idle
+    /// timeout wait inside the capped batch.
     #[tokio::test]
     async fn failure_fast_forward_refills_cap_wave() {
-        // Create ANNOUNCE_MAX_IN_FLIGHT closed ports (bind then drop).
-        let mut closed = Vec::new();
+        // ANNOUNCE_MAX_IN_FLIGHT refusers: listeners that stay bound for
+        // the whole test — the port cannot be re-bound by another test's
+        // listener in the window between the drop and the actor's dial
+        // (bind-then-drop left exactly that window: on a loaded machine
+        // an ephemeral port was owned by a foreign listener when dialled,
+        // the announce connected instead of failing at once and the
+        // twelfth instant failure never landed within the deadline, CI
+        // 2026-12-29: 11 != 12) — and each closes every accepted
+        // connection at once, a reset or a premature close: either way
+        // the announce fails before any response, as against a closed
+        // port.
+        let mut refuser_addrs = Vec::new();
+        let mut refusers = Vec::new();
         for _ in 0..ANNOUNCE_MAX_IN_FLIGHT {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .unwrap_or_else(|e| panic!("bind: {e}"));
-            closed.push(l.local_addr().unwrap_or_else(|e| panic!("{e}")));
+            refuser_addrs.push(l.local_addr().unwrap_or_else(|e| panic!("{e}")));
+            refusers.push(tokio::spawn(async move {
+                loop {
+                    match l.accept().await {
+                        // Fail the announce at once.
+                        Ok((conn, _)) => drop(conn),
+                        // An accept error must not end the task: returning
+                        // would drop the listener and free the port this
+                        // fixture holds.
+                        Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    }
+                }
+            }));
         }
         let good = MockTracker::start(move |_path| {
             let mut body = Vec::from(&b"d8:intervali60e5:peersle"[..]);
@@ -3004,7 +3028,7 @@ mod tests {
             ("200 OK".into(), body)
         })
         .await;
-        let mut tiers: Vec<(usize, String)> = closed
+        let mut tiers: Vec<(usize, String)> = refuser_addrs
             .iter()
             .enumerate()
             .map(|(t, a)| (t, format!("http://{a}/announce")))
@@ -3023,7 +3047,7 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("{e}"));
 
-        actor.tick(Instant::now()).await; // first wave = a cap's worth of closed
+        actor.tick(Instant::now()).await; // first wave = a cap's worth of refusers
         // The failures land as their tasks come back — on a loaded machine
         // not all of them within one pump — and the good tracker follows
         // once a failure advances the wave: pump until both have landed.
@@ -3055,6 +3079,9 @@ mod tests {
         );
         assert_eq!(actor.last_ok_url.as_deref(), Some(good.url().as_str()));
         for t in good.tasks {
+            t.abort();
+        }
+        for t in refusers {
             t.abort();
         }
     }
